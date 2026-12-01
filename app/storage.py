@@ -19,19 +19,28 @@ def validate_blob_url(blob_url: str) -> str:
     return blob_url
 
 
-def put_encrypted_blob(pathname: str, encrypted_contents: bytes) -> str:
+def put_encrypted_blob(
+    pathname: str,
+    encrypted_contents: bytes,
+    ttl_days: int | None = None,
+) -> str:
     if not config.BLOB_READ_WRITE_TOKEN:
         raise RuntimeError("BLOB_READ_WRITE_TOKEN is required for Vercel Blob storage.")
+    if ttl_days is not None and not 1 <= ttl_days <= 730:
+        raise ValueError("Vercel Blob TTL must be between 1 and 730 days.")
     url = f"{BLOB_API}/{quote(pathname, safe='/')}"
+    headers = {
+        "Authorization": f"Bearer {config.BLOB_READ_WRITE_TOKEN}",
+        "x-api-version": "13" if ttl_days is not None else "7",
+        "x-content-type": "application/octet-stream",
+        "x-vercel-blob-access": "private",
+    }
+    if ttl_days is not None:
+        headers["x-ttl-days"] = str(ttl_days)
     response = httpx.put(
         url,
         content=encrypted_contents,
-        headers={
-            "Authorization": f"Bearer {config.BLOB_READ_WRITE_TOKEN}",
-            "x-api-version": "7",
-            "x-content-type": "application/octet-stream",
-            "x-vercel-blob-access": "private",
-        },
+        headers=headers,
         timeout=30,
     )
     response.raise_for_status()

@@ -31,7 +31,7 @@
     .landing-site { min-height: 100vh; background: #f7f8f4; }
     .landing-nav { min-height: 74px; padding: 12px clamp(18px, 5vw, 76px); display: flex; align-items: center; justify-content: space-between; gap: 18px; background: #fbfcf9; }
     .landing-nav .brand { margin: 0; padding: 0; }
-    .landing-nav-links { display: flex; align-items: center; gap: 18px; }6
+    .landing-nav-links { display: flex; align-items: center; gap: 18px; }
     .landing-actions { display: flex; align-items: center; gap: 8px; }
     .landing-nav-links a { color: #4e5b53; font-size: 11px; font-weight: 600; text-decoration: none; }
     .landing-nav-links a:hover { color: var(--green); }
@@ -295,6 +295,9 @@
     .resident-contact { margin-top: 3px; color: var(--muted); font-size: 10px; }
     .room-pill { padding: 4px 7px; border-radius: 4px; color: var(--green); background: var(--mint); font-size: 10px; font-weight: 700; }
     .table-empty { padding: 26px 18px; color: var(--muted); font-size: 11px; text-align: center; }
+    .resident-pagination { padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10px; }
+    .resident-pagination-actions { display: flex; gap: 8px; }
+    .resident-pagination .secondary-button { min-height: 32px; padding: 0 10px; }
     .exit-button { padding: 5px 8px; border: 1px solid #ead6ce; border-radius: 4px; color: #a35137; background: white; font-size: 10px; font-weight: 600; }
     .exit-button:hover { background: var(--orange-light); }
     .payment-unpaid { color: #a35137; font-weight: 700; }
@@ -766,7 +769,7 @@
           </div>
         </section>
         <section class="section residents-section" aria-labelledby="residents-title">
-          <div class="section-head"><div><h2 class="section-title" id="residents-title">Current residents</h2><div class="section-subtitle" id="resident-count">No active residents</div></div><div class="table-tools"><div class="search-wrap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5" stroke-linecap="round"/></svg><input class="search" id="resident-search" type="search" placeholder="Find a resident" aria-label="Find a resident"></div><button class="text-button" type="button" data-goto="residents">View all</button></div></div>
+          <div class="section-head"><div><h2 class="section-title" id="residents-title">Current residents</h2><div class="section-subtitle" id="resident-count">No active residents</div></div><div class="table-tools"><div class="search-wrap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5" stroke-linecap="round"/></svg><input class="search" id="resident-search" type="search" placeholder="Search this page" aria-label="Search residents on this page"></div><button class="text-button" type="button" data-goto="residents">View all</button></div></div>
           <div id="resident-table"></div>
         </section>
       </section>
@@ -790,7 +793,7 @@
           </div>
         </section>
         <section class="section">
-          <div class="section-head"><div><h2 class="section-title">Current residents</h2><div class="section-subtitle" id="resident-count-all">No active residents</div></div><div class="table-tools"><div class="search-wrap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5" stroke-linecap="round"/></svg><input class="search" id="resident-search-all" type="search" placeholder="Find a resident" aria-label="Find a resident"></div></div></div><div id="resident-table-all"></div>
+          <div class="section-head"><div><h2 class="section-title">Current residents</h2><div class="section-subtitle" id="resident-count-all">No active residents</div></div><div class="table-tools"><div class="search-wrap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5" stroke-linecap="round"/></svg><input class="search" id="resident-search-all" type="search" placeholder="Search this page" aria-label="Search residents on this page"></div></div></div><div id="resident-table-all"></div><div class="resident-pagination" id="resident-pagination" aria-live="polite"></div>
         </section>
       </section>
 

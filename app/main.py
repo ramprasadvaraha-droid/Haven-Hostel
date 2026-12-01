@@ -2917,11 +2917,14 @@ async def _send_whatsapp_message(to: str, message: str) -> None:
         response.raise_for_status()
 
 
-async def _send_whatsapp_template_message(to: str, message: str) -> None:
+async def _send_whatsapp_template_message(
+    to: str,
+    template_name: str,
+    language: str,
+    parameters: list[str],
+) -> None:
     if not config.WHATSAPP_ACCESS_TOKEN or not config.WHATSAPP_PHONE_NUMBER_ID:
         raise HTTPException(status_code=503, detail="WhatsApp Cloud API credentials are not configured.")
-    if not config.WHATSAPP_BROADCAST_TEMPLATE:
-        raise HTTPException(status_code=503, detail="An approved WhatsApp broadcast template is not configured.")
     url = f"https://graph.facebook.com/{config.WHATSAPP_API_VERSION}/{config.WHATSAPP_PHONE_NUMBER_ID}/messages"
     async with httpx.AsyncClient(timeout=15) as client:
         response = await client.post(
@@ -2932,12 +2935,15 @@ async def _send_whatsapp_template_message(to: str, message: str) -> None:
                 "to": to,
                 "type": "template",
                 "template": {
-                    "name": config.WHATSAPP_BROADCAST_TEMPLATE,
-                    "language": {"code": config.WHATSAPP_BROADCAST_LANGUAGE},
+                    "name": template_name,
+                    "language": {"code": language},
                     "components": [
                         {
                             "type": "body",
-                            "parameters": [{"type": "text", "text": message}],
+                            "parameters": [
+                                {"type": "text", "text": parameter}
+                                for parameter in parameters
+                            ],
                         }
                     ],
                 },
@@ -2946,14 +2952,42 @@ async def _send_whatsapp_template_message(to: str, message: str) -> None:
         response.raise_for_status()
 
 
-def _payment_reminder_message(recipient: sqlite3.Row) -> str:
-    due_date = date.fromisoformat(recipient["payment_due_date"]).strftime("%d %b %Y").lstrip("0")
+def _payment_reminder_template_parameters(recipient: sqlite3.Row) -> list[str]:
+    due_date = date.fromisoformat(recipient["payment_due_date"])
     amount = Decimal(recipient["amount_due_paise"]) / 100
-    return (
-        f"Hello {decrypt_text(recipient['name_ciphertext'])}, our records show an outstanding hostel payment of "
-        f"₹{amount:,.2f}, due on {due_date}. Please complete payment at your earliest convenience. "
-        f"If you have already paid, please disregard this reminder. Thank you, {recipient['hostel_name']}."
-    )
+    return [
+        decrypt_text(recipient["name_ciphertext"]),
+        recipient["hostel_name"],
+        f"{amount:,.2f}",
+        due_date.strftime("%B %Y"),
+        due_date.strftime("%d %b %Y").lstrip("0"),
+    ]
+
+
+def _whatsapp_delivery_failure_reason(error: Exception) -> str:
+    if isinstance(error, httpx.HTTPStatusError):
+        try:
+            response_body = error.response.json()
+        except ValueError:
+            response_body = {}
+        provider_error = response_body.get("error") if isinstance(response_body, dict) else None
+        if isinstance(provider_error, dict):
+            error_data = provider_error.get("error_data")
+            details = error_data.get("details") if isinstance(error_data, dict) else None
+            message = details or provider_error.get("error_user_msg") or provider_error.get("message")
+            code = provider_error.get("code")
+            if message and code:
+                return f"Meta error {code}: {' '.join(str(message).split())[:250]}"
+            if message:
+                return f"Meta error: {' '.join(str(message).split())[:250]}"
+            if code:
+                return f"Meta error {code}."
+        return f"WhatsApp API returned HTTP {error.response.status_code}."
+    if isinstance(error, HTTPException):
+        return str(error.detail)[:250]
+    if isinstance(error, httpx.TimeoutException):
+        return "WhatsApp API request timed out; check delivery status before retrying."
+    return f"WhatsApp API request failed ({type(error).__name__})."
 
 
 @app.get("/api/webhook/whatsapp")
@@ -4079,17 +4113,28 @@ def update_resident_whatsapp_consent(
 
 @app.get("/api/whatsapp/broadcast-status")
 def whatsapp_broadcast_status(staff: dict[str, str] = Depends(require_admin_read)) -> dict[str, object]:
-    missing = []
+    broadcast_missing = []
     if not config.WHATSAPP_ACCESS_TOKEN or not config.WHATSAPP_PHONE_NUMBER_ID:
-        missing.append("WhatsApp Cloud API credentials")
+        broadcast_missing.append("WhatsApp Cloud API credentials")
     if not config.WHATSAPP_BROADCAST_TEMPLATE:
-        missing.append("an approved WhatsApp broadcast template")
+        broadcast_missing.append("an approved WhatsApp broadcast template")
+    reminder_missing = []
+    if not config.WHATSAPP_ACCESS_TOKEN or not config.WHATSAPP_PHONE_NUMBER_ID:
+        reminder_missing.append("WhatsApp Cloud API credentials")
+    if not config.WHATSAPP_PAYMENT_REMINDER_TEMPLATE:
+        reminder_missing.append("an approved payment reminder template")
     return {
-        "ready": not missing,
+        "ready": not broadcast_missing,
         "reason": (
             "WhatsApp broadcasts are ready."
-            if not missing
-            else f"Sending is disabled until you configure {' and '.join(missing)}."
+            if not broadcast_missing
+            else f"Sending is disabled until you configure {' and '.join(broadcast_missing)}."
+        ),
+        "payment_reminders_ready": not reminder_missing,
+        "payment_reminders_reason": (
+            "WhatsApp payment reminders are ready."
+            if not reminder_missing
+            else f"Sending is disabled until you configure {' and '.join(reminder_missing)}."
         ),
     }
 
@@ -4135,15 +4180,23 @@ async def send_whatsapp_broadcast(
             async with semaphore:
                 await _send_whatsapp_template_message(
                     _whatsapp_recipient_number(decrypt_text(recipient["mobile_ciphertext"])),
-                    message,
+                    config.WHATSAPP_BROADCAST_TEMPLATE,
+                    config.WHATSAPP_BROADCAST_LANGUAGE,
+                    [message],
                 )
         except (httpx.HTTPError, HTTPException) as error:
+            reason = _whatsapp_delivery_failure_reason(error)
             logger.warning(
-                "WhatsApp broadcast delivery failed for resident %s (%s).",
+                "WhatsApp broadcast delivery failed for resident %s (%s): %s",
                 recipient["id"],
                 type(error).__name__,
+                reason,
             )
-            return False, {"id": recipient["id"], "name": decrypt_text(recipient["name_ciphertext"])}
+            return False, {
+                "id": recipient["id"],
+                "name": decrypt_text(recipient["name_ciphertext"]),
+                "reason": reason,
+            }
         return True, None
 
     delivery_results = await asyncio.gather(*(send_one(recipient) for recipient in recipients))
@@ -4177,10 +4230,10 @@ async def send_whatsapp_payment_reminders(
 ) -> dict[str, object]:
     if not config.WHATSAPP_ACCESS_TOKEN or not config.WHATSAPP_PHONE_NUMBER_ID:
         raise HTTPException(status_code=503, detail="WhatsApp Cloud API credentials are not configured.")
-    if not config.WHATSAPP_BROADCAST_TEMPLATE:
+    if not config.WHATSAPP_PAYMENT_REMINDER_TEMPLATE:
         raise HTTPException(
             status_code=503,
-            detail="An approved WhatsApp broadcast template must be configured before sending.",
+            detail="An approved WhatsApp payment reminder template must be configured before sending.",
         )
 
     today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
@@ -4228,20 +4281,28 @@ async def send_whatsapp_payment_reminders(
             async with semaphore:
                 await _send_whatsapp_template_message(
                     _whatsapp_recipient_number(decrypt_text(recipient["mobile_ciphertext"])),
-                    _payment_reminder_message(recipient),
+                    config.WHATSAPP_PAYMENT_REMINDER_TEMPLATE,
+                    config.WHATSAPP_PAYMENT_REMINDER_LANGUAGE,
+                    _payment_reminder_template_parameters(recipient),
                 )
         except (httpx.HTTPError, HTTPException) as error:
+            reason = _whatsapp_delivery_failure_reason(error)
             logger.warning(
-                "WhatsApp payment reminder delivery failed for resident %s (%s).",
+                "WhatsApp payment reminder delivery failed for resident %s (%s): %s",
                 recipient["id"],
                 type(error).__name__,
+                reason,
             )
             with database.transaction() as connection:
                 connection.execute(
                     "DELETE FROM whatsapp_payment_reminders WHERE resident_id = ? AND sent_date = ?",
                     (recipient["id"], sent_date),
                 )
-            return False, {"id": recipient["id"], "name": decrypt_text(recipient["name_ciphertext"])}
+            return False, {
+                "id": recipient["id"],
+                "name": decrypt_text(recipient["name_ciphertext"]),
+                "reason": reason,
+            }
         return True, None
 
     delivery_results = await asyncio.gather(*(send_one(recipient) for recipient in recipients))

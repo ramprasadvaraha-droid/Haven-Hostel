@@ -15,6 +15,7 @@ from app.storage import put_encrypted_blob, read_encrypted_object
 
 
 BACKUP_TABLES = tuple(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", database.SCHEMA))
+POSTGRES_BACKUP_TTL_DAYS = 30
 
 
 def _verify_sqlite_database(contents: bytes) -> None:
@@ -107,9 +108,6 @@ def create_backup() -> Path | str:
 
 
 def create_postgres_backup() -> str:
-    with database.transaction() as connection:
-        database.write_audit(connection, None, "backup.created", "backup")
-
     snapshot: dict[str, list[dict[str, object]]] = {}
     with database.read_connection() as connection:
         for table in BACKUP_TABLES:
@@ -145,13 +143,19 @@ def create_postgres_backup() -> str:
         )
 
     encrypted_archive = encrypt_bytes(archive_buffer.getvalue())
-    backup_url = put_encrypted_blob(f"hostel-backups/hostel-{timestamp}.backup", encrypted_archive)
+    backup_url = put_encrypted_blob(
+        f"hostel-backups/hostel-{timestamp}.backup",
+        encrypted_archive,
+        ttl_days=POSTGRES_BACKUP_TTL_DAYS,
+    )
     stored_archive = read_encrypted_object(backup_url)
     _verify_encrypted_archive(
         stored_archive,
         {"database.json", "document-manifest.json", *document_files},
         set(BACKUP_TABLES),
     )
+    with database.transaction() as connection:
+        database.write_audit(connection, None, "backup.created", "backup")
     return backup_url
 
 

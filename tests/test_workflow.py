@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
+from PIL import Image
 
 import httpx
 
@@ -20,13 +21,21 @@ from app import retention as retention_module
 from app.backup import BACKUP_TABLES, create_backup, create_postgres_backup
 from app.database import POSTGRES_SCHEMA, prepare_postgres_statement
 from app.main import app, due_date_after_one_month
-from app.security import decrypt_bytes, decrypt_text, encrypt_text, hash_password, password_policy_error, verify_password
+from app.security import decrypt_bytes, decrypt_text, encrypt_text, hash_address, hash_password, password_policy_error, verify_password
 from app.storage import read_document, save_encrypted_document
 from app.manage import reset_password
 
 
-PERSON_PNG = b"\x89PNG\r\n\x1a\n" + b"test-person-image-payload"
-AADHAAR_PNG = b"\x89PNG\r\n\x1a\n" + b"test-aadhaar-image-payload"
+def make_test_png(color: tuple[int, int, int], size: tuple[int, int] = (2, 2)) -> bytes:
+    image = Image.new("RGB", size, color)
+    output = BytesIO()
+    image.save(output, format="PNG", optimize=True)
+    image.close()
+    return output.getvalue()
+
+
+PERSON_PNG = make_test_png((72, 112, 82))
+AADHAAR_PNG = make_test_png((112, 82, 72))
 ADMIN_PASSWORD = "test-only-strong-password"
 
 
@@ -34,6 +43,7 @@ ADMIN_PASSWORD = "test-only-strong-password"
 def isolate_tests_from_production(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(config, "DATABASE_URL", "")
     monkeypatch.setattr(config, "BLOB_READ_WRITE_TOKEN", "")
+    monkeypatch.setattr(config, "CRON_SECRET", "")
     monkeypatch.setattr(config, "VERCEL_DEPLOYMENT", False)
     monkeypatch.setenv("HOSTEL_ENCRYPTION_KEY", Fernet.generate_key().decode("ascii"))
 
@@ -138,6 +148,10 @@ def test_floor_metadata_migration_preserves_existing_layout(tmp_path: Path, monk
         )
         connection.execute("DROP INDEX IF EXISTS resident_retention_checkout")
         connection.execute("DROP INDEX IF EXISTS registration_pending_retention")
+        connection.execute("DROP INDEX IF EXISTS active_resident_owner_joining_order")
+        connection.execute("DROP INDEX IF EXISTS active_resident_owner_room")
+        connection.execute("DROP TRIGGER IF EXISTS resident_owner_id_required_insert")
+        connection.execute("DROP TRIGGER IF EXISTS resident_owner_id_required_update")
         for table in ("residents", "registration_applications"):
             for column in (
                 "emergency_contact_ciphertext",
@@ -148,7 +162,12 @@ def test_floor_metadata_migration_preserves_existing_layout(tmp_path: Path, monk
             ):
                 connection.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
         connection.execute("ALTER TABLE residents DROP COLUMN aadhaar_last4_only")
-        connection.execute("DELETE FROM schema_migrations WHERE version IN (8, 9, 10, 11, 15, 16, 17)")
+        connection.execute("ALTER TABLE residents DROP COLUMN owner_id")
+        connection.execute("DROP INDEX IF EXISTS active_booking_source_ip_reservation")
+        connection.execute("ALTER TABLE bookings DROP COLUMN source_ip_hash")
+        connection.execute(
+            "DELETE FROM schema_migrations WHERE version IN (8, 9, 10, 11, 15, 16, 17, 18, 19)"
+        )
     with database.transaction() as connection:
         connection.execute(
             "INSERT INTO staff (id, owner_id, username, password_hash, role, created_at) "
@@ -208,6 +227,9 @@ def test_floor_metadata_migration_preserves_existing_layout(tmp_path: Path, monk
         }
         migration = connection.execute("SELECT 1 FROM schema_migrations WHERE version = 16").fetchone()
         roster_migration = connection.execute("SELECT 1 FROM schema_migrations WHERE version = 17").fetchone()
+        booking_migration = connection.execute("SELECT 1 FROM schema_migrations WHERE version = 18").fetchone()
+        tenant_migration = connection.execute("SELECT 1 FROM schema_migrations WHERE version = 19").fetchone()
+        booking_columns = {row[1] for row in connection.execute("PRAGMA table_info(bookings)").fetchall()}
     assert "emergency_contact_relationship_ciphertext" in resident_columns
     assert "retention_purging_at" in resident_columns
     assert "emergency_contact_relationship_ciphertext" in application_columns
@@ -215,6 +237,10 @@ def test_floor_metadata_migration_preserves_existing_layout(tmp_path: Path, monk
     assert migration
     assert "aadhaar_last4_only" in resident_columns
     assert roster_migration
+    assert "source_ip_hash" in booking_columns
+    assert booking_migration
+    assert "owner_id" in resident_columns
+    assert tenant_migration
 
 
 def test_dashboard_returns_five_latest_checkins_and_checkouts(logged_in_client):
@@ -237,6 +263,75 @@ def test_dashboard_returns_five_latest_checkins_and_checkouts(logged_in_client):
 
     assert [item["room"] for item in checkins] == [f"IN-{index}" for index in range(6, 1, -1)]
     assert [item["room"] for item in checkouts] == [f"OUT-{index}" for index in range(6, 1, -1)]
+
+
+def test_dashboard_and_resident_list_paginate_without_losing_aggregate_counts(logged_in_client):
+    client, _ = logged_in_client
+    active_count = 53
+    unpaid_count = 0
+    reminder_eligible_count = 0
+    with database.transaction() as connection:
+        for index in range(active_count):
+            room_id = f"page-room-{index:02}"
+            resident_id = f"page-resident-{index:02}"
+            joining_date = (date(2026, 1, 1) + timedelta(days=index)).isoformat()
+            payment_status = "unpaid" if index % 2 == 0 else "paid"
+            whatsapp_opt_in = int(index % 3 == 0)
+            amount_due_paise = 12_500 if payment_status == "unpaid" else 0
+            unpaid_count += payment_status == "unpaid"
+            reminder_eligible_count += payment_status == "unpaid" and bool(whatsapp_opt_in)
+            connection.execute(
+                "INSERT INTO rooms (id, floor_id, room_number, share_count, created_at) "
+                "VALUES (?, ?, ?, 1, ?)",
+                (room_id, "test-floor-1", f"P-{index:02}", joining_date),
+            )
+            connection.execute(
+                "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, room_id, bed_number, "
+                "joining_date, payment_due_date, payment_status, amount_due_paise, whatsapp_opt_in, "
+                "created_by, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    resident_id,
+                    "admin-id",
+                    encrypt_text(f"Page Resident {index:02}"),
+                    encrypt_text(f"+91987654{index:04}"),
+                    room_id,
+                    joining_date,
+                    "2026-02-01",
+                    payment_status,
+                    amount_due_paise,
+                    whatsapp_opt_in,
+                    "admin-id",
+                    f"{joining_date}T00:00:00+00:00",
+                ),
+            )
+
+    dashboard = client.get("/api/dashboard").json()
+    assert len(dashboard["residents"]) == 50
+    assert dashboard["resident_pagination"] == {
+        "limit": 50,
+        "offset": 0,
+        "total": active_count,
+        "has_previous": False,
+        "has_next": True,
+    }
+    assert dashboard["summary"]["occupied"] == active_count
+    assert dashboard["summary"]["unpaid_count"] == unpaid_count
+    assert dashboard["summary"]["outstanding_paise"] == unpaid_count * 12_500
+    assert dashboard["summary"]["reminder_eligible_count"] == reminder_eligible_count
+    assert dashboard["residents"][0]["id"] == "page-resident-52"
+    assert dashboard["rooms"][0]["available_beds"] == 4
+
+    second_page = client.get("/api/residents?offset=50").json()
+    assert [resident["id"] for resident in second_page["residents"]] == [
+        "page-resident-02",
+        "page-resident-01",
+        "page-resident-00",
+    ]
+    assert second_page["pagination"]["has_previous"] is True
+    assert second_page["pagination"]["has_next"] is False
+    clamped_page = client.get("/api/dashboard?resident_offset=500").json()["resident_pagination"]
+    assert clamped_page["offset"] == 50
+    assert client.get("/api/residents?limit=101").status_code == 422
 
 
 @pytest.mark.parametrize(
@@ -290,6 +385,32 @@ def test_private_blob_download_uses_read_write_token(monkeypatch: pytest.MonkeyP
 
     assert storage.read_document("https://store.private.blob.vercel-storage.com/secure-file.enc") == PERSON_PNG
     assert request_details["headers"] == {"Authorization": "Bearer test-blob-token", "x-api-version": "7"}
+
+
+def test_blob_backup_upload_has_private_access_and_expiry(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(config, "BLOB_READ_WRITE_TOKEN", "test-blob-token")
+    request_details: dict[str, object] = {}
+
+    class BlobResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, str]:
+            return {"url": "https://store.private.blob.vercel-storage.com/backup.enc"}
+
+    def fake_put(url: str, content: bytes, headers: dict[str, str], timeout: int) -> BlobResponse:
+        request_details.update({"url": url, "content": content, "headers": headers, "timeout": timeout})
+        return BlobResponse()
+
+    monkeypatch.setattr(storage.httpx, "put", fake_put)
+
+    storage.put_encrypted_blob("hostel-backups/backup.enc", b"encrypted", ttl_days=30)
+
+    assert request_details["headers"]["x-vercel-blob-access"] == "private"
+    assert request_details["headers"]["x-ttl-days"] == "30"
+    assert request_details["headers"]["x-api-version"] == "13"
+    with pytest.raises(ValueError, match="between 1 and 730"):
+        storage.put_encrypted_blob("hostel-backups/backup.enc", b"encrypted", ttl_days=731)
 
 
 def test_blob_upload_requires_private_access(monkeypatch: pytest.MonkeyPatch):
@@ -385,7 +506,8 @@ def test_postgres_backup_contains_all_tables_and_application_documents(monkeypat
             return stored_backups[location]
         return encrypted_documents[location]
 
-    def fake_put(pathname: str, encrypted_contents: bytes) -> str:
+    def fake_put(pathname: str, encrypted_contents: bytes, ttl_days: int | None = None) -> str:
+        assert ttl_days == backup_module.POSTGRES_BACKUP_TTL_DAYS
         backup_url = f"https://store.private.blob.vercel-storage.com/{pathname}"
         stored_backups[backup_url] = encrypted_contents
         return backup_url
@@ -408,12 +530,113 @@ def test_postgres_backup_contains_all_tables_and_application_documents(monkeypat
     assert set(BACKUP_TABLES) == declared_tables
 
 
+def test_vercel_startup_requires_persistent_storage_and_secrets(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(config, "VERCEL_DEPLOYMENT", True)
+    monkeypatch.setattr(config, "DATABASE_URL", "")
+    monkeypatch.setattr(config, "BLOB_READ_WRITE_TOKEN", "")
+    monkeypatch.setattr(config, "CRON_SECRET", "")
+    monkeypatch.setattr(config, "COOKIE_SECURE", False)
+    monkeypatch.delenv("HOSTEL_ENCRYPTION_KEY", raising=False)
+
+    with pytest.raises(
+        RuntimeError,
+        match="DATABASE_URL, BLOB_READ_WRITE_TOKEN, HOSTEL_ENCRYPTION_KEY, CRON_SECRET, HOSTEL_COOKIE_SECURE=true",
+    ):
+        main_module.validate_vercel_configuration()
+
+
+@pytest.mark.parametrize(
+    ("database_url", "cron_secret", "expected_error"),
+    [
+        ("postgresql://configured", "too-short", "CRON_SECRET (at least 32 characters)"),
+        ("sqlite:///tmp/hostel.sqlite3", "x" * 32, "DATABASE_URL (PostgreSQL URL)"),
+    ],
+)
+def test_vercel_startup_rejects_weak_or_ephemeral_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    database_url: str,
+    cron_secret: str,
+    expected_error: str,
+):
+    monkeypatch.setattr(config, "VERCEL_DEPLOYMENT", True)
+    monkeypatch.setattr(config, "DATABASE_URL", database_url)
+    monkeypatch.setattr(config, "BLOB_READ_WRITE_TOKEN", "test-blob-token")
+    monkeypatch.setattr(config, "CRON_SECRET", cron_secret)
+    monkeypatch.setattr(config, "COOKIE_SECURE", True)
+    monkeypatch.setenv("HOSTEL_ENCRYPTION_KEY", Fernet.generate_key().decode("ascii"))
+
+    with pytest.raises(RuntimeError, match=re.escape(expected_error)):
+        main_module.validate_vercel_configuration()
+
+
+def test_content_security_policy_disallows_inline_scripts(logged_in_client):
+    client, _ = logged_in_client
+
+    response = client.get("/")
+
+    script_policy = next(
+        directive for directive in response.headers["Content-Security-Policy"].split(";")
+        if directive.strip().startswith("script-src ")
+    )
+    assert "'unsafe-inline'" not in script_policy
+    assert "tesseract.js@7.0.0/dist/" in script_policy
+    assert "tesseract.js-core@7.0.0/" in script_policy
+
+
+def test_scheduled_backup_requires_auth_and_persistent_postgres(
+    logged_in_client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    client, _ = logged_in_client
+    monkeypatch.setattr(config, "CRON_SECRET", "test-cron-secret")
+    headers = {"Authorization": "Bearer test-cron-secret"}
+
+    assert client.get("/api/cron/backup").status_code == 401
+    assert client.get("/api/cron/backup", headers=headers).status_code == 503
+
+    monkeypatch.setattr(config, "DATABASE_URL", "postgresql://configured")
+    monkeypatch.setattr(config, "BLOB_READ_WRITE_TOKEN", "test-blob-token")
+    monkeypatch.setattr(main_module, "create_backup", lambda: "https://private-backup-url")
+    response = client.get("/api/cron/backup", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
 def test_vercel_function_route_serves_frontend_shell():
     with TestClient(app) as client:
         response = client.get("/api/index")
         assert response.status_code == 200
         assert "text/html" in response.headers["content-type"]
         assert "Haven Hostel" in response.text
+
+
+@pytest.mark.parametrize("invalid_kind", ["malformed", "mime_mismatch", "too_many_pixels"])
+def test_resident_image_upload_rejects_invalid_images(logged_in_client, invalid_kind: str):
+    client, csrf = logged_in_client
+    if invalid_kind == "malformed":
+        image = b"\x89PNG\r\n\x1a\nnot-an-image"
+        filename, media_type = "person.png", "image/png"
+    elif invalid_kind == "mime_mismatch":
+        image = PERSON_PNG
+        filename, media_type = "person.jpg", "image/jpeg"
+    else:
+        image = make_test_png((10, 20, 30), (4001, 3000))
+        filename, media_type = "person.png", "image/png"
+
+    response = client.post(
+        "/api/residents",
+        data=resident_form(),
+        files={
+            "person_photo": (filename, image, media_type),
+            "aadhaar_photo": resident_uploads()["aadhaar_photo"],
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    assert response.status_code == 422
+    with database.read_connection() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM residents").fetchone()[0] == 0
 
 
 def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tmp_path: Path):
@@ -1014,12 +1237,32 @@ def test_whatsapp_broadcast_requires_template_configuration(logged_in_client, mo
     assert status.status_code == 200
     assert status.json()["ready"] is False
     assert "approved WhatsApp broadcast template" in status.json()["reason"]
+    assert status.json()["payment_reminders_ready"] is False
+    assert "approved payment reminder template" in status.json()["payment_reminders_reason"]
     response = client.post(
         "/api/whatsapp/broadcast",
         json={"hostel_id": "test-hostel", "message": "Hostel announcement"},
         headers={"X-CSRF-Token": csrf},
     )
     assert response.status_code == 503
+
+
+def test_whatsapp_delivery_failure_reason_includes_meta_code_and_details():
+    response = httpx.Response(
+        400,
+        json={
+            "error": {
+                "code": 132000,
+                "error_data": {"details": "Number of parameters does not match."},
+            }
+        },
+        request=httpx.Request("POST", "https://graph.facebook.com/messages"),
+    )
+    error = httpx.HTTPStatusError("Bad Request", request=response.request, response=response)
+
+    assert main_module._whatsapp_delivery_failure_reason(error) == (
+        "Meta error 132000: Number of parameters does not match."
+    )
 
 
 def test_resident_whatsapp_consent_can_be_recorded_and_withdrawn(logged_in_client):
@@ -1085,8 +1328,8 @@ def test_whatsapp_broadcast_sends_only_to_active_opted_in_guests(logged_in_clien
     monkeypatch.setattr(config, "WHATSAPP_BROADCAST_LANGUAGE", "en")
     sent = []
 
-    async def fake_send(to: str, message: str) -> None:
-        sent.append((to, message))
+    async def fake_send(to: str, template_name: str, language: str, parameters: list[str]) -> None:
+        sent.append((to, template_name, language, parameters))
 
     monkeypatch.setattr(main_module, "_send_whatsapp_template_message", fake_send)
     response = client.post(
@@ -1098,7 +1341,9 @@ def test_whatsapp_broadcast_sends_only_to_active_opted_in_guests(logged_in_clien
     assert response.json()["recipient_count"] == 1
     assert response.json()["sent_count"] == 1
     assert response.json()["failed_count"] == 0
-    assert sent == [("919876543210", "Water maintenance at 3 PM.")]
+    assert sent == [
+        ("919876543210", "hostel_announcement", "en", ["Water maintenance at 3 PM."])
+    ]
 
 
 def test_whatsapp_payment_reminders_send_only_to_opted_in_unpaid_guests_with_alternate_day_cooldown(
@@ -1107,6 +1352,7 @@ def test_whatsapp_payment_reminders_send_only_to_opted_in_unpaid_guests_with_alt
 ):
     client, csrf = logged_in_client
     headers = {"X-CSRF-Token": csrf}
+    unpaid_resident_id = None
     for bed_number, name, payment_status, opted_in in (
         (2, "Unpaid Opted In", "unpaid", "true"),
         (3, "Unpaid Opted Out", "unpaid", "false"),
@@ -1125,14 +1371,17 @@ def test_whatsapp_payment_reminders_send_only_to_opted_in_unpaid_guests_with_alt
             headers=headers,
         )
         assert response.status_code == 201
+        if name == "Unpaid Opted In":
+            unpaid_resident_id = response.json()["id"]
 
     monkeypatch.setattr(config, "WHATSAPP_ACCESS_TOKEN", "test-token")
     monkeypatch.setattr(config, "WHATSAPP_PHONE_NUMBER_ID", "test-phone-id")
-    monkeypatch.setattr(config, "WHATSAPP_BROADCAST_TEMPLATE", "payment_reminder")
+    monkeypatch.setattr(config, "WHATSAPP_PAYMENT_REMINDER_TEMPLATE", "rent_reminder")
+    monkeypatch.setattr(config, "WHATSAPP_PAYMENT_REMINDER_LANGUAGE", "en_US")
     sent = []
 
-    async def fake_send(to: str, message: str) -> None:
-        sent.append((to, message))
+    async def fake_send(to: str, template_name: str, language: str, parameters: list[str]) -> None:
+        sent.append((to, template_name, language, parameters))
 
     monkeypatch.setattr(main_module, "_send_whatsapp_template_message", fake_send)
 
@@ -1147,9 +1396,18 @@ def test_whatsapp_payment_reminders_send_only_to_opted_in_unpaid_guests_with_alt
     }
     assert len(sent) == 1
     assert sent[0][0] == "919876543210"
-    assert "Hello Unpaid Opted In" in sent[0][1]
-    assert "₹1,250.50" in sent[0][1]
-    assert "Thank you, Test Hostel." in sent[0][1]
+    assert sent[0][1:3] == ("rent_reminder", "en_US")
+    assert sent[0][3][:3] == ["Unpaid Opted In", "Test Hostel", "1,250.50"]
+    with database.read_connection() as connection:
+        payment_due_date = connection.execute(
+            "SELECT payment_due_date FROM residents WHERE id = ?",
+            (unpaid_resident_id,),
+        ).fetchone()["payment_due_date"]
+    due_date = date.fromisoformat(payment_due_date)
+    assert sent[0][3][3:] == [
+        due_date.strftime("%B %Y"),
+        due_date.strftime("%d %b %Y").lstrip("0"),
+    ]
 
     with database.transaction() as connection:
         sent_date = connection.execute(
@@ -1957,7 +2215,9 @@ def test_fixed_room_database_migrates_without_losing_residents(tmp_path: Path, m
     with database.read_connection() as connection:
         owner = connection.execute("SELECT owner_id FROM staff WHERE id = ?", ("legacy-admin",)).fetchone()
         hostel_owner = connection.execute("SELECT owner_id FROM hostels WHERE id = ?", ("legacy-hostel",)).fetchone()
-        resident = connection.execute("SELECT room_id, bed_number FROM residents WHERE id = ?", ("legacy-resident",)).fetchone()
+        resident = connection.execute(
+            "SELECT owner_id, room_id, bed_number FROM residents WHERE id = ?", ("legacy-resident",)
+        ).fetchone()
         room = connection.execute("SELECT share_count FROM rooms WHERE id = ?", ("101",)).fetchone()
         foreign_key_errors = connection.execute("PRAGMA foreign_key_check").fetchall()
         bed_constraint = connection.execute(
@@ -1966,6 +2226,7 @@ def test_fixed_room_database_migrates_without_losing_residents(tmp_path: Path, m
 
     assert resident["room_id"] == "101"
     assert resident["bed_number"] == 1
+    assert resident["owner_id"] == "legacy-admin"
     assert owner["owner_id"] == "legacy-admin"
     assert hostel_owner["owner_id"] == "legacy-admin"
     assert room["share_count"] == 4
@@ -2049,6 +2310,12 @@ def test_booking_reserves_room_and_confirmation_creates_resident(logged_in_clien
     assert created.status_code == 201
     booking_id = created.json()["booking_id"]
     assert created.json()["room_no"] == "101"
+    with database.read_connection() as connection:
+        stored_booking = connection.execute(
+            "SELECT phone_hash, source_ip_hash FROM bookings WHERE id = ?", (booking_id,)
+        ).fetchone()
+    assert stored_booking["phone_hash"] != "+919876543210"
+    assert stored_booking["source_ip_hash"]
     assert client.get("/api/vacancy/live", params={"hostel_id": "test-hostel"}).json()["vacant_count"] == 0
 
     dashboard = client.get("/api/dashboard").json()
@@ -2074,11 +2341,142 @@ def test_booking_reserves_room_and_confirmation_creates_resident(logged_in_clien
     assert dashboard["summary"]["available"] == 3
     assert dashboard["bookings"] == []
     with database.read_connection() as connection:
-        booking = connection.execute("SELECT status FROM bookings WHERE id = ?", (booking_id,)).fetchone()
+        booking = connection.execute(
+            "SELECT status, source_ip_hash FROM bookings WHERE id = ?", (booking_id,)
+        ).fetchone()
         resident = connection.execute("SELECT name_ciphertext, mobile_ciphertext FROM residents WHERE id = ?", (confirmed.json()["resident_id"],)).fetchone()
     assert booking["status"] == "joined"
+    assert booking["source_ip_hash"] is None
     assert "Booking Resident" not in resident["name_ciphertext"]
     assert "9876543210" not in resident["mobile_ciphertext"]
+
+
+def test_public_booking_rate_limits_by_phone(logged_in_client):
+    client, _ = logged_in_client
+    no_match = {
+        "name": "No Match",
+        "sharing_needed": 20,
+        "visit_time": "6pm",
+        "hostel_id": "test-hostel",
+    }
+
+    for _ in range(main_module.PUBLIC_BOOKING_PHONE_RATE_LIMIT):
+        response = client.post(
+            "/api/bookings/create",
+            json={**no_match, "phone": "+919876543210"},
+        )
+        assert response.status_code == 409
+    phone_limited = client.post(
+        "/api/bookings/create",
+        json={**no_match, "phone": "+919876543210"},
+    )
+    assert phone_limited.status_code == 429
+    assert int(phone_limited.headers["Retry-After"]) > 0
+
+
+def test_public_booking_rate_limits_by_ip(logged_in_client):
+    client, _ = logged_in_client
+    no_match = {
+        "name": "No Match",
+        "sharing_needed": 20,
+        "visit_time": "6pm",
+        "hostel_id": "test-hostel",
+    }
+    for attempt in range(main_module.PUBLIC_BOOKING_IP_RATE_LIMIT):
+        response = client.post(
+            "/api/bookings/create",
+            json={**no_match, "phone": f"+9198765{attempt:05d}"},
+        )
+        assert response.status_code == 409
+    ip_limited = client.post(
+        "/api/bookings/create",
+        json={**no_match, "phone": "+919876599999"},
+    )
+    assert ip_limited.status_code == 429
+    assert int(ip_limited.headers["Retry-After"]) > 0
+
+
+def test_public_booking_caps_active_holds_by_phone_and_ip(logged_in_client):
+    client, _ = logged_in_client
+    with database.transaction() as connection:
+        for index in range(4):
+            connection.execute(
+                "INSERT INTO rooms (id, floor_id, room_number, share_count, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    f"room-{index + 102}",
+                    "test-floor-1",
+                    str(index + 102),
+                    4,
+                    "2026-01-01T00:00:00+00:00",
+                ),
+            )
+
+    def create_hold(phone: str):
+        return client.post(
+            "/api/bookings/create",
+            json={
+                "name": "Hold",
+                "phone": phone,
+                "visit_time": "6pm",
+                "hostel_id": "test-hostel",
+            },
+        )
+
+    first = create_hold("+919876543210")
+    assert first.status_code == 201
+    phone_limited = create_hold("+919876543210")
+    assert phone_limited.status_code == 429
+    assert int(phone_limited.headers["Retry-After"]) > 0
+
+    for attempt in range(1, main_module.PUBLIC_BOOKING_MAX_ACTIVE_PER_IP):
+        assert create_hold(f"+9198765{attempt:05d}").status_code == 201
+    ip_limited = create_hold("+919876599999")
+    assert ip_limited.status_code == 429
+    assert int(ip_limited.headers["Retry-After"]) > 0
+
+
+def test_vercel_booking_ip_uses_platform_forwarded_header(logged_in_client, monkeypatch: pytest.MonkeyPatch):
+    client, _ = logged_in_client
+    monkeypatch.setattr(config, "VERCEL_DEPLOYMENT", True)
+    response = client.post(
+        "/api/bookings/create",
+        headers={
+            "x-vercel-forwarded-for": "198.51.100.10",
+            "x-forwarded-for": "203.0.113.99",
+        },
+        json={
+            "name": "No Match",
+            "phone": "+919876543210",
+            "sharing_needed": 20,
+            "visit_time": "6pm",
+            "hostel_id": "test-hostel",
+        },
+    )
+    assert response.status_code == 409
+    with database.read_connection() as connection:
+        ip_counter = connection.execute(
+            "SELECT request_count FROM booking_rate_limits WHERE scope = 'ip' AND subject_hash = ?",
+            (hash_address("public-booking-ip:198.51.100.10"),),
+        ).fetchone()
+        spoofed_counter = connection.execute(
+            "SELECT request_count FROM booking_rate_limits WHERE scope = 'ip' AND subject_hash = ?",
+            (hash_address("public-booking-ip:203.0.113.99"),),
+        ).fetchone()
+    assert ip_counter["request_count"] == 1
+    assert spoofed_counter is None
+
+    missing_ip = client.post(
+        "/api/bookings/create",
+        json={
+            "name": "No Match",
+            "phone": "+919876543211",
+            "sharing_needed": 20,
+            "visit_time": "6pm",
+            "hostel_id": "test-hostel",
+        },
+    )
+    assert missing_ip.status_code == 503
 
 
 def test_booking_budget_filter_and_cancel_release_room(logged_in_client):
@@ -2113,6 +2511,11 @@ def test_booking_budget_filter_and_cancel_release_room(logged_in_client):
     cancelled = client.delete(f"/api/bookings/{matched.json()['booking_id']}", headers=headers)
     assert cancelled.status_code == 200
     assert client.get("/api/vacancy/live", params={"hostel_id": "test-hostel"}).json()["vacant_count"] == 2
+    with database.read_connection() as connection:
+        cancelled_booking = connection.execute(
+            "SELECT source_ip_hash FROM bookings WHERE id = ?", (matched.json()["booking_id"],)
+        ).fetchone()
+    assert cancelled_booking["source_ip_hash"] is None
 
 
 def test_expired_booking_releases_room_and_cannot_be_confirmed(logged_in_client):
@@ -2139,6 +2542,40 @@ def test_expired_booking_releases_room_and_cannot_be_confirmed(logged_in_client)
         json={"name": "New Visit", "phone": "+919876543211", "visit_time": "8pm", "hostel_id": "test-hostel"},
     )
     assert rebooked.status_code == 201
+
+
+def test_retention_cleanup_clears_expired_booking_identifiers(logged_in_client):
+    client, _ = logged_in_client
+    booking = client.post(
+        "/api/bookings/create",
+        json={
+            "name": "Expired Booking",
+            "phone": "+919876543210",
+            "visit_time": "7pm",
+            "hostel_id": "test-hostel",
+        },
+    )
+    assert booking.status_code == 201
+    booking_id = booking.json()["booking_id"]
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE bookings SET reservation_expires_at = ? WHERE id = ?",
+            ("2000-01-01T00:00:00+00:00", booking_id),
+        )
+        connection.execute(
+            "UPDATE booking_rate_limits SET window_start = ?",
+            ("2000-01-01T00:00:00+00:00",),
+        )
+
+    retention_module.purge_expired_records(now=datetime.now(timezone.utc))
+
+    with database.read_connection() as connection:
+        expired_booking = connection.execute(
+            "SELECT source_ip_hash FROM bookings WHERE id = ?", (booking_id,)
+        ).fetchone()
+        counter_count = connection.execute("SELECT COUNT(*) FROM booking_rate_limits").fetchone()[0]
+    assert expired_booking["source_ip_hash"] is None
+    assert counter_count == 0
 
 
 def test_qr_generation_and_signed_whatsapp_booking_flow(logged_in_client, monkeypatch: pytest.MonkeyPatch):

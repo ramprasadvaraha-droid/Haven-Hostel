@@ -173,6 +173,17 @@ def purge_expired_records(now: datetime | None = None) -> dict[str, int | str]:
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff = _three_months_before(current).isoformat()
     stale_claim = (current - PURGE_CLAIM_TIMEOUT).isoformat()
+    rate_limit_cutoff = (current - timedelta(days=1)).isoformat()
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE bookings SET source_ip_hash = NULL WHERE source_ip_hash IS NOT NULL "
+            "AND status = 'visit_booked' AND cancelled_at IS NULL AND reservation_expires_at <= ?",
+            (current.isoformat(),),
+        )
+        connection.execute(
+            "DELETE FROM booking_rate_limits WHERE window_start < ?",
+            (rate_limit_cutoff,),
+        )
     with database.read_connection() as connection:
         residents = [
             row["id"]

@@ -27,7 +27,7 @@
   const purposeInput = $('#purpose-of-stay-input');
   const purposeOtherInput = $('#purpose-other-input');
   const purposeOtherField = $('#purpose-other-field');
-  const state = { user: null, summary: null, rooms: [], residents: [], activity: [], bookings: null, newBookingIds: new Set(), platform: null, roomTypeCharges: [], roomChargeExtraShareCounts: {}, registrations: null, whatsappBroadcastStatus: null };
+  const state = { user: null, summary: null, rooms: [], residents: [], residentPagination: { limit: 50, offset: 0, total: 0 }, activity: [], bookings: null, newBookingIds: new Set(), platform: null, roomTypeCharges: [], roomChargeExtraShareCounts: {}, registrations: null, whatsappBroadcastStatus: null };
   let rosterImportRows = [];
   let tesseractScriptPromise;
   let csrfToken = '';
@@ -501,17 +501,21 @@
   }
 
   function renderResidents() {
-    const countText = `${state.residents.length} active resident${state.residents.length === 1 ? '' : 's'}`;
-    $('#resident-count').textContent = state.residents.length ? countText : 'No active residents';
-    $('#resident-count-all').textContent = state.residents.length ? countText : 'No active residents';
-    const reminderCount = state.residents.filter(resident =>
-      resident.payment_status === 'unpaid' && resident.amount_due_paise > 0 && resident.whatsapp_opt_in).length;
+    const total = state.residentPagination.total;
+    const countText = `${total} active resident${total === 1 ? '' : 's'}`;
+    $('#resident-count').textContent = total ? countText : 'No active residents';
+    $('#resident-count-all').textContent = total ? countText : 'No active residents';
+    const reminderCount = state.summary.reminder_eligible_count;
     const reminderButton = $('#send-payment-reminders');
-    reminderButton.disabled = !state.whatsappBroadcastStatus?.ready || reminderCount === 0;
+    reminderButton.disabled = !state.whatsappBroadcastStatus?.payment_reminders_ready || reminderCount === 0;
     reminderButton.textContent = `Send reminders (${reminderCount})`;
-    reminderButton.title = state.whatsappBroadcastStatus?.reason || 'Only unpaid residents who opted in to WhatsApp are included.';
+    reminderButton.title = state.whatsappBroadcastStatus?.payment_reminders_reason || 'Only unpaid residents who opted in to WhatsApp are included.';
     $('#resident-table').innerHTML = residentRows($('#resident-search').value);
     $('#resident-table-all').innerHTML = residentRows($('#resident-search-all').value);
+    const { limit, offset } = state.residentPagination;
+    const first = total ? offset + 1 : 0;
+    const last = Math.min(offset + state.residents.length, total);
+    $('#resident-pagination').innerHTML = `<span>Showing ${first}–${last} of ${total} residents</span><div class="resident-pagination-actions"><button class="secondary-button" type="button" data-resident-offset="${Math.max(0, offset - limit)}" ${offset === 0 ? 'disabled' : ''}>Previous</button><button class="secondary-button" type="button" data-resident-offset="${offset + limit}" ${offset + state.residents.length >= total ? 'disabled' : ''}>Next</button></div>`;
   }
 
   function newRosterRow(fields = {}) {
@@ -690,6 +694,8 @@
       tesseractScriptPromise = new Promise((resolve, reject) => {
         const script = document.createElement('script');
         script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js';
+        script.integrity = 'sha384-2BQ3U3OdKOb0Uczxqr41I9UvZkzr4V9Hv8uSzMMZAlmhsFClvdZX5wi5fDCzG+tM';
+        script.crossOrigin = 'anonymous';
         script.onload = () => window.Tesseract
           ? resolve(window.Tesseract)
           : reject(new Error('The on-device OCR library did not load.'));
@@ -724,6 +730,9 @@
     try {
       const tesseract = await loadTesseract();
       worker = await tesseract.createWorker('eng', 1, {
+        workerPath: 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/worker.min.js',
+        corePath: 'https://cdn.jsdelivr.net/npm/tesseract.js-core@7.0.0/',
+        langPath: 'https://tessdata.projectnaptha.com/4.0.0',
         logger: message => {
           if (message.status === 'recognizing text') {
             $('#roster-import-status').textContent = `Reading the image on this device (${Math.round(message.progress * 100)}%).`;
@@ -754,8 +763,7 @@
       : '<option value="">No active hostels</option>';
     if (state.hostels.some(hostel => hostel.id === previousHostel)) hostelSelect.value = previousHostel;
 
-    const eligibleCount = state.residents.filter(resident =>
-      resident.hostel_id === hostelSelect.value && resident.whatsapp_opt_in).length;
+    const eligibleCount = state.summary.whatsapp_opt_in_by_hostel[hostelSelect.value] || 0;
     $('#whatsapp-broadcast-count').textContent = `${eligibleCount} opted-in guest${eligibleCount === 1 ? '' : 's'}`;
     $('#whatsapp-broadcast-status').textContent = state.whatsappBroadcastStatus?.reason
       || 'Could not verify WhatsApp broadcast setup.';
@@ -951,8 +959,12 @@
   }
 
   async function refreshDashboard() {
+    const params = new URLSearchParams({
+      resident_limit: String(state.residentPagination.limit),
+      resident_offset: String(state.residentPagination.offset),
+    });
     const [dashboard, bookings] = await Promise.all([
-      apiRequest('/api/dashboard'),
+      apiRequest(`/api/dashboard?${params}`),
       apiRequest('/api/bookings'),
     ]);
     const [registrations, whatsappBroadcastStatus] = dashboard.user.role === 'admin'
@@ -966,6 +978,7 @@
     state.roomTypeCharges = dashboard.room_type_charges || [];
     state.rooms = dashboard.rooms;
     state.residents = dashboard.residents;
+    state.residentPagination = dashboard.resident_pagination;
     state.activity = dashboard.activity;
     const priorBookingIds = new Set((state.bookings || []).map(booking => booking.id));
     state.newBookingIds = new Set(bookings.filter(booking => !priorBookingIds.has(booking.id)).map(booking => booking.id));
@@ -981,6 +994,22 @@
     renderBookings();
     renderRegistrationWorkspace();
     renderQrHostels();
+  }
+
+  async function loadResidentPage(offset) {
+    const params = new URLSearchParams({
+      limit: String(state.residentPagination.limit),
+      offset: String(offset),
+    });
+    try {
+      const page = await apiRequest(`/api/residents?${params}`);
+      state.residents = page.residents;
+      state.residentPagination = page.pagination;
+      renderResidents();
+      renderRosterImport();
+    } catch (error) {
+      showToast(error.message);
+    }
   }
 
   function renderLayoutDraft() {
@@ -1272,8 +1301,7 @@
       event.preventDefault();
       const hostelId = $('#whatsapp-broadcast-hostel').value;
       const hostel = state.hostels.find(item => item.id === hostelId);
-      const eligibleCount = state.residents.filter(resident =>
-        resident.hostel_id === hostelId && resident.whatsapp_opt_in).length;
+      const eligibleCount = state.summary.whatsapp_opt_in_by_hostel[hostelId] || 0;
       if (!hostel || !eligibleCount) {
         renderWhatsAppBroadcast();
         return;
@@ -1301,7 +1329,10 @@
           ? `Sent ${result.sent_count} of ${result.recipient_count}; failed for ${failures.map(resident => resident.name).join(', ')}. Check delivery status before retrying.`
           : `Sent to ${result.sent_count} opted-in guest${result.sent_count === 1 ? '' : 's'}.`;
         $('#whatsapp-broadcast-status').textContent = outcome;
-        showToast(failures.length ? `Broadcast completed with ${failures.length} delivery failure${failures.length === 1 ? '' : 's'}.` : 'WhatsApp announcement sent.');
+        const failureReason = failures.find(resident => resident.reason)?.reason;
+        showToast(failures.length
+          ? `Broadcast completed with ${failures.length} delivery failure${failures.length === 1 ? '' : 's'}${failureReason ? ` · ${failureReason}` : ''}.`
+          : 'WhatsApp announcement sent.');
       } catch (error) {
         showToast(error.message);
       } finally {
@@ -1782,6 +1813,11 @@
     }
   });
   document.addEventListener('click', async event => {
+    const residentPageButton = event.target.closest('[data-resident-offset]');
+    if (residentPageButton && !residentPageButton.disabled) {
+      await loadResidentPage(Number(residentPageButton.dataset.residentOffset));
+    }
+
     const floorCountButton = event.target.closest('[data-floor-count-change]');
     if (floorCountButton) {
       const floorCountInput = $('#layout-floor-count');
@@ -2162,6 +2198,8 @@
           body: JSON.stringify({ enabled }),
         });
         resident.whatsapp_opt_in = enabled;
+        const optInCounts = state.summary.whatsapp_opt_in_by_hostel;
+        optInCounts[resident.hostel_id] = Math.max(0, (optInCounts[resident.hostel_id] || 0) + (enabled ? 1 : -1));
         renderResidents();
         renderWhatsAppBroadcast();
         showToast(enabled ? `${resident.name} opted in to WhatsApp updates.` : `${resident.name} opted out of WhatsApp updates.`);
@@ -2191,7 +2229,8 @@
           result.skipped_count ? `skipped ${result.skipped_count} already reminded today or yesterday` : '',
           result.failed_count ? `${result.failed_count} failed` : '',
         ].filter(Boolean).join(' · ');
-        showToast(summary);
+        const failureReason = result.failed_residents?.find(resident => resident.reason)?.reason;
+        showToast(failureReason ? `${summary} · ${failureReason}` : summary);
       } catch (error) {
         showToast(error.message);
       } finally {

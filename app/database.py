@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS room_type_charges (
 );
 CREATE TABLE IF NOT EXISTS residents (
     id TEXT PRIMARY KEY,
+    owner_id TEXT REFERENCES staff(id),
     name_ciphertext TEXT NOT NULL,
     mobile_ciphertext TEXT NOT NULL,
     emergency_contact_ciphertext TEXT,
@@ -128,6 +129,8 @@ CREATE TABLE IF NOT EXISTS residents (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS active_bed_assignment
 ON residents(room_id, bed_number) WHERE checked_out_at IS NULL;
+CREATE INDEX IF NOT EXISTS active_resident_joining_order
+ON residents(joining_date DESC, created_at DESC, id DESC) WHERE checked_out_at IS NULL;
 CREATE TABLE IF NOT EXISTS resident_roster_imports (
     id TEXT PRIMARY KEY,
     hostel_id TEXT NOT NULL UNIQUE REFERENCES hostels(id),
@@ -180,6 +183,8 @@ CREATE TABLE IF NOT EXISTS registration_applications (
 );
 CREATE INDEX IF NOT EXISTS registration_application_hostel_status
 ON registration_applications(hostel_id, status, submitted_at DESC);
+CREATE INDEX IF NOT EXISTS registration_application_resident_terms
+ON registration_applications(resident_id, terms_accepted_at DESC) WHERE resident_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS bookings (
     id TEXT PRIMARY KEY,
     owner_id TEXT NOT NULL REFERENCES staff(id),
@@ -187,6 +192,7 @@ CREATE TABLE IF NOT EXISTS bookings (
     student_name TEXT,
     phone TEXT NOT NULL,
     phone_hash TEXT NOT NULL,
+    source_ip_hash TEXT,
     sharing_needed INTEGER CHECK (sharing_needed BETWEEN 1 AND 20),
     budget INTEGER CHECK (budget >= 0),
     status TEXT NOT NULL CHECK (status IN ('enquiry', 'visit_booked', 'joined')),
@@ -206,6 +212,16 @@ CREATE INDEX IF NOT EXISTS booking_room_reservation ON bookings(room_id_reserved
 CREATE INDEX IF NOT EXISTS booking_phone_lookup ON bookings(phone_hash, hostel_id, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS active_room_reservation ON bookings(room_id_reserved)
 WHERE status = 'visit_booked' AND cancelled_at IS NULL;
+CREATE INDEX IF NOT EXISTS active_booking_phone_reservation ON bookings(phone_hash, reservation_expires_at)
+WHERE status = 'visit_booked' AND cancelled_at IS NULL;
+CREATE TABLE IF NOT EXISTS booking_rate_limits (
+    scope TEXT NOT NULL CHECK (scope IN ('ip', 'phone')),
+    subject_hash TEXT NOT NULL,
+    window_start TEXT NOT NULL,
+    request_count INTEGER NOT NULL CHECK (request_count > 0),
+    PRIMARY KEY (scope, subject_hash)
+);
+CREATE INDEX IF NOT EXISTS booking_rate_limit_window ON booking_rate_limits(window_start);
 CREATE TABLE IF NOT EXISTS documents (
     id TEXT PRIMARY KEY,
     resident_id TEXT NOT NULL REFERENCES residents(id),
@@ -510,6 +526,53 @@ def initialize_database() -> None:
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (17, ?) ON CONFLICT DO NOTHING",
                 (now,),
             )
+            migration_eighteen = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 18"
+            ).fetchone()
+            if not migration_eighteen:
+                connection.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS source_ip_hash TEXT")
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS active_booking_source_ip_reservation "
+                    "ON bookings(source_ip_hash, reservation_expires_at) "
+                    "WHERE status = 'visit_booked' AND cancelled_at IS NULL AND source_ip_hash IS NOT NULL"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (18, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            migration_nineteen = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 19"
+            ).fetchone()
+            if not migration_nineteen:
+                connection.execute(
+                    "ALTER TABLE residents ADD COLUMN IF NOT EXISTS owner_id TEXT REFERENCES staff(id)"
+                )
+                connection.execute(
+                    "UPDATE residents SET owner_id = ("
+                    "SELECT hostel.owner_id FROM rooms room "
+                    "JOIN floors floor ON floor.id = room.floor_id "
+                    "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+                    "WHERE room.id = residents.room_id) WHERE owner_id IS NULL"
+                )
+                missing_resident_owners = connection.execute(
+                    "SELECT COUNT(*) FROM residents WHERE owner_id IS NULL"
+                ).fetchone()[0]
+                if missing_resident_owners:
+                    raise RuntimeError("Cannot assign tenant owners to all existing residents.")
+                connection.execute("ALTER TABLE residents ALTER COLUMN owner_id SET NOT NULL")
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS active_resident_owner_joining_order "
+                    "ON residents(owner_id, joining_date DESC, created_at DESC, id DESC) "
+                    "WHERE checked_out_at IS NULL"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS active_resident_owner_room "
+                    "ON residents(owner_id, room_id, bed_number) WHERE checked_out_at IS NULL"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (19, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
         return
     with read_connection() as connection:
         existing_tables = {
@@ -884,6 +947,68 @@ def initialize_database() -> None:
                     )
                 connection.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (17, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            migration_eighteen = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 18"
+            ).fetchone()
+            if not migration_eighteen:
+                booking_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(bookings)").fetchall()
+                }
+                if "source_ip_hash" not in booking_columns:
+                    connection.execute("ALTER TABLE bookings ADD COLUMN source_ip_hash TEXT")
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS active_booking_source_ip_reservation "
+                    "ON bookings(source_ip_hash, reservation_expires_at) "
+                    "WHERE status = 'visit_booked' AND cancelled_at IS NULL AND source_ip_hash IS NOT NULL"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (18, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            migration_nineteen = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 19"
+            ).fetchone()
+            if not migration_nineteen:
+                resident_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(residents)").fetchall()
+                }
+                if "owner_id" not in resident_columns:
+                    connection.execute("ALTER TABLE residents ADD COLUMN owner_id TEXT REFERENCES staff(id)")
+                connection.execute(
+                    "UPDATE residents SET owner_id = ("
+                    "SELECT hostel.owner_id FROM rooms room "
+                    "JOIN floors floor ON floor.id = room.floor_id "
+                    "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+                    "WHERE room.id = residents.room_id) WHERE owner_id IS NULL"
+                )
+                missing_resident_owners = connection.execute(
+                    "SELECT COUNT(*) FROM residents WHERE owner_id IS NULL"
+                ).fetchone()[0]
+                if missing_resident_owners:
+                    raise RuntimeError("Cannot assign tenant owners to all existing residents.")
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS active_resident_owner_joining_order "
+                    "ON residents(owner_id, joining_date DESC, created_at DESC, id DESC) "
+                    "WHERE checked_out_at IS NULL"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS active_resident_owner_room "
+                    "ON residents(owner_id, room_id, bed_number) WHERE checked_out_at IS NULL"
+                )
+                connection.execute(
+                    "CREATE TRIGGER IF NOT EXISTS resident_owner_id_required_insert "
+                    "BEFORE INSERT ON residents WHEN NEW.owner_id IS NULL "
+                    "BEGIN SELECT RAISE(ABORT, 'residents.owner_id is required'); END"
+                )
+                connection.execute(
+                    "CREATE TRIGGER IF NOT EXISTS resident_owner_id_required_update "
+                    "BEFORE UPDATE OF owner_id ON residents WHEN NEW.owner_id IS NULL "
+                    "BEGIN SELECT RAISE(ABORT, 'residents.owner_id is required'); END"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (19, ?)",
                     (datetime.now(timezone.utc).isoformat(),),
                 )
             connection.execute(
