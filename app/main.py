@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import ipaddress
 import logging
+import os
 import re
 import secrets
 import smtplib
@@ -19,13 +20,15 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 import httpx
+from PIL import Image, ImageOps, UnidentifiedImageError
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from app import config, database
+from app.backup import create_backup
 from app.security import decrypt_text, encrypt_bytes, encrypt_text, hash_address, hash_password, password_policy_error
 from app.security import hash_session_token, new_token, password_hasher, verify_password
 from app.storage import (
@@ -38,12 +41,16 @@ from app.storage import (
 from app.retention import purge_expired_records
 
 
-IMAGE_SIGNATURES = {
-    "image/jpeg": lambda data: data.startswith(b"\xff\xd8\xff"),
-    "image/png": lambda data: data.startswith(b"\x89PNG\r\n\x1a\n"),
-    "image/webp": lambda data: len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP",
-}
+IMAGE_FORMATS = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}
 REGISTRATION_TERMS_VERSION = "hostel-rules-v1"
+RESIDENT_PAGE_SIZE = 50
+RESIDENT_PAGE_MAX = 100
+PUBLIC_BOOKING_RATE_WINDOW = timedelta(minutes=15)
+PUBLIC_BOOKING_IP_RATE_LIMIT = 10
+PUBLIC_BOOKING_PHONE_RATE_LIMIT = 3
+PUBLIC_BOOKING_MAX_ACTIVE_PER_IP = 5
+PUBLIC_BOOKING_MAX_ACTIVE_PER_PHONE = 1
+MAX_IMAGE_PIXELS = 12_000_000
 
 
 class LoginRequest(BaseModel):
@@ -217,6 +224,7 @@ class RosterImportRequest(BaseModel):
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    validate_vercel_configuration()
     if config.DATABASE_URL:
         if not config.BLOB_READ_WRITE_TOKEN:
             raise RuntimeError("BLOB_READ_WRITE_TOKEN is required when DATABASE_URL is configured.")
@@ -233,6 +241,29 @@ app.mount("/static", StaticFiles(directory=config.ROOT_DIR / "static"), name="st
 logger = logging.getLogger(__name__)
 
 
+def validate_vercel_configuration() -> None:
+    if not config.VERCEL_DEPLOYMENT:
+        return
+    required_settings = {
+        "DATABASE_URL": config.DATABASE_URL,
+        "BLOB_READ_WRITE_TOKEN": config.BLOB_READ_WRITE_TOKEN,
+        "HOSTEL_ENCRYPTION_KEY": os.environ.get("HOSTEL_ENCRYPTION_KEY", "").strip(),
+        "CRON_SECRET": config.CRON_SECRET,
+    }
+    missing_settings = [name for name, value in required_settings.items() if not value]
+    if config.DATABASE_URL and urlparse(config.DATABASE_URL).scheme not in {"postgres", "postgresql"}:
+        missing_settings.append("DATABASE_URL (PostgreSQL URL)")
+    if config.CRON_SECRET and len(config.CRON_SECRET) < 32:
+        missing_settings.append("CRON_SECRET (at least 32 characters)")
+    if not config.COOKIE_SECURE:
+        missing_settings.append("HOSTEL_COOKIE_SECURE=true")
+    if missing_settings:
+        raise RuntimeError(
+            "Vercel deployment requires configured persistent storage, encryption, cron, and secure-cookie "
+            f"settings: {', '.join(missing_settings)}."
+        )
+
+
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
     response = await call_next(request)
@@ -241,11 +272,14 @@ async def security_headers(request: Request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; "
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' "
+        "https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/ "
+        "https://cdn.jsdelivr.net/npm/tesseract.js-core@7.0.0/; "
         "worker-src 'self' blob:; style-src 'self' 'unsafe-inline' "
         "https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; "
         "img-src 'self' data: https://images.unsplash.com; "
-        "connect-src 'self' https://cdn.jsdelivr.net https://tessdata.projectnaptha.com; "
+        "connect-src 'self' https://cdn.jsdelivr.net/npm/tesseract.js-core@7.0.0/ "
+        "https://tessdata.projectnaptha.com/4.0.0/; "
         "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
     )
     if request.url.path.startswith("/api/"):
@@ -279,8 +313,7 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.get("/api/cron/retention")
-def run_retention_cleanup(request: Request) -> dict[str, object]:
+def authorize_cron_request(request: Request) -> None:
     if not config.CRON_SECRET:
         raise HTTPException(status_code=503, detail="CRON_SECRET is not configured.")
     if not hmac.compare_digest(
@@ -288,6 +321,11 @@ def run_retention_cleanup(request: Request) -> dict[str, object]:
         f"Bearer {config.CRON_SECRET}",
     ):
         raise HTTPException(status_code=401, detail="Invalid cron authorization.")
+
+
+@app.get("/api/cron/retention")
+def run_retention_cleanup(request: Request) -> dict[str, object]:
+    authorize_cron_request(request)
     result = purge_expired_records()
     if result["cleanup_failures"]:
         logger.error(
@@ -299,6 +337,19 @@ def run_retention_cleanup(request: Request) -> dict[str, object]:
             detail="Some expired documents could not be deleted; the next scheduled run will retry.",
         )
     return result
+
+
+@app.get("/api/cron/backup")
+def run_scheduled_backup(request: Request) -> dict[str, str]:
+    authorize_cron_request(request)
+    if not config.DATABASE_URL or not config.BLOB_READ_WRITE_TOKEN:
+        raise HTTPException(
+            status_code=503,
+            detail="Scheduled backups require persistent Postgres and private Blob storage.",
+        )
+    create_backup()
+    logger.info("Scheduled encrypted Postgres backup completed and verified.")
+    return {"status": "ok"}
 
 
 def is_loopback_request(request: Request) -> bool:
@@ -824,14 +875,47 @@ async def read_optional_image(upload: UploadFile | None, label: str) -> tuple[by
             detail="Secure document storage is not configured. Contact the administrator.",
         )
     media_type = (upload.content_type or "").lower()
-    signature_check = IMAGE_SIGNATURES.get(media_type)
-    if not signature_check:
+    expected_format = IMAGE_FORMATS.get(media_type)
+    if not expected_format:
         raise HTTPException(status_code=422, detail=f"{label} must be a JPEG, PNG, or WebP image.")
     contents = await upload.read(config.MAX_DOCUMENT_BYTES + 1)
     if not contents or len(contents) > config.MAX_DOCUMENT_BYTES:
         raise HTTPException(status_code=413, detail=f"{label} must be 5 MB or smaller.")
-    if not signature_check(contents):
-        raise HTTPException(status_code=422, detail=f"{label} is not a valid {media_type.split('/')[-1].upper()} image.")
+    try:
+        with Image.open(BytesIO(contents)) as image:
+            if image.format != expected_format:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"{label} is not a valid {media_type.split('/')[-1].upper()} image.",
+                )
+            width, height = image.size
+            if width < 1 or height < 1 or width * height > MAX_IMAGE_PIXELS:
+                raise HTTPException(status_code=422, detail=f"{label} exceeds the supported image dimensions.")
+            image.verify()
+        with Image.open(BytesIO(contents)) as image:
+            image.load()
+            normalized = ImageOps.exif_transpose(image)
+            if expected_format == "JPEG":
+                sanitized = normalized.convert("RGB")
+                save_options = {"quality": 88, "optimize": True}
+            else:
+                has_alpha = "A" in normalized.getbands() or "transparency" in normalized.info
+                sanitized = normalized.convert("RGBA" if has_alpha else "RGB")
+                save_options = {"optimize": True}
+                if expected_format == "WEBP":
+                    save_options = {"quality": 85, "method": 4}
+            output = BytesIO()
+            sanitized.save(output, format=expected_format, **save_options)
+            contents = output.getvalue()
+    except HTTPException:
+        raise
+    except (Image.DecompressionBombError, OSError, ValueError, UnidentifiedImageError) as error:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{label} is not a valid {media_type.split('/')[-1].upper()} image.",
+        ) from error
+    if len(contents) > config.MAX_DOCUMENT_BYTES:
+        raise HTTPException(status_code=413, detail=f"{label} must be 5 MB or smaller.")
     return contents, media_type
 
 
@@ -878,31 +962,125 @@ def serialize_resident(row: sqlite3.Row, documents: list[dict[str, str]]) -> dic
     }
 
 
-@app.get("/api/dashboard")
-def dashboard(staff: dict[str, str] = Depends(current_staff)) -> dict[str, object]:
-    with database.read_connection() as connection:
-        rows = connection.execute(
-            "SELECT resident.*, room.room_number, floor.floor_number, hostel.id AS hostel_id, "
-            "hostel.name AS hostel_name, "
-            "(SELECT MAX(application.terms_accepted_at) FROM registration_applications application "
-            "WHERE application.resident_id = resident.id) AS terms_accepted_at "
-            "FROM residents resident "
+def _resident_page(
+    connection: sqlite3.Connection | database.PostgresConnection,
+    owner_id: str,
+    limit: int,
+    offset: int,
+    total: int | None = None,
+) -> tuple[list[dict[str, object]], dict[str, int | bool]]:
+    if total is None:
+        total = connection.execute(
+            "SELECT COUNT(*) FROM residents resident "
             "JOIN rooms room ON room.id = resident.room_id "
             "JOIN floors floor ON floor.id = room.floor_id "
             "JOIN hostels hostel ON hostel.id = floor.hostel_id "
-            "WHERE resident.checked_out_at IS NULL AND hostel.owner_id = ? "
-            "ORDER BY resident.joining_date DESC, resident.created_at DESC",
-            (staff["owner_id"],),
+            "WHERE resident.checked_out_at IS NULL AND resident.owner_id = ? AND hostel.owner_id = ?",
+            (owner_id, owner_id),
+        ).fetchone()[0]
+
+    max_offset = ((total - 1) // limit) * limit if total else 0
+    offset = min(offset, max_offset)
+    rows = connection.execute(
+        "SELECT resident.*, room.room_number, floor.floor_number, hostel.id AS hostel_id, "
+        "hostel.name AS hostel_name, "
+        "(SELECT MAX(application.terms_accepted_at) FROM registration_applications application "
+        "WHERE application.resident_id = resident.id) AS terms_accepted_at "
+        "FROM residents resident "
+        "JOIN rooms room ON room.id = resident.room_id "
+        "JOIN floors floor ON floor.id = room.floor_id "
+        "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+        "WHERE resident.checked_out_at IS NULL AND resident.owner_id = ? AND hostel.owner_id = ? "
+        "ORDER BY resident.joining_date DESC, resident.created_at DESC, resident.id DESC "
+        "LIMIT ? OFFSET ?",
+        (owner_id, owner_id, limit, offset),
+    ).fetchall()
+
+    documents_by_resident: dict[str, list[dict[str, str]]] = {}
+    if rows:
+        placeholders = ", ".join("?" for _ in rows)
+        document_rows = connection.execute(
+            "SELECT id, resident_id, kind FROM documents "
+            f"WHERE resident_id IN ({placeholders}) "
+            "ORDER BY CASE kind WHEN 'person_photo' THEN 0 ELSE 1 END",
+            tuple(row["id"] for row in rows),
         ).fetchall()
-        documents = connection.execute(
-            "SELECT d.id, d.resident_id, d.kind FROM documents d "
-            "JOIN residents r ON r.id = d.resident_id "
-            "JOIN rooms room ON room.id = r.room_id JOIN floors floor ON floor.id = room.floor_id "
+        for document in document_rows:
+            documents_by_resident.setdefault(document["resident_id"], []).append(
+                {
+                    "kind": document["kind"],
+                    "url": f"/api/documents/{document['id']}",
+                    "preview_url": f"/api/documents/{document['id']}?inline=true",
+                }
+            )
+
+    return (
+        [
+            serialize_resident(row, documents_by_resident.get(row["id"], []))
+            for row in rows
+        ],
+        {
+            "limit": limit,
+            "offset": offset,
+            "total": total,
+            "has_previous": offset > 0,
+            "has_next": offset + len(rows) < total,
+        },
+    )
+
+
+@app.get("/api/dashboard")
+def dashboard(
+    resident_limit: int = Query(default=RESIDENT_PAGE_SIZE, ge=1, le=RESIDENT_PAGE_MAX),
+    resident_offset: int = Query(default=0, ge=0),
+    staff: dict[str, str] = Depends(current_staff),
+) -> dict[str, object]:
+    with database.read_connection() as connection:
+        occupancy_rows = connection.execute(
+            "SELECT resident.room_id, MIN(hostel.id) AS hostel_id, COUNT(*) AS occupied_count, "
+            "SUM(1 << (resident.bed_number - 1)) AS occupied_bed_mask, "
+            "COALESCE(SUM(resident.amount_due_paise), 0) AS outstanding_paise, "
+            "COUNT(CASE WHEN resident.payment_status = 'paid' THEN 1 END) AS paid_count, "
+            "COUNT(CASE WHEN resident.payment_status = 'unpaid' THEN 1 END) AS unpaid_count, "
+            "COUNT(CASE WHEN resident.payment_status = 'unpaid' AND resident.amount_due_paise > 0 "
+            "AND resident.whatsapp_opt_in = 1 THEN 1 END) AS reminder_eligible_count, "
+            "COUNT(CASE WHEN resident.whatsapp_opt_in = 1 THEN 1 END) AS opted_in_count "
+            "FROM residents resident JOIN rooms room ON room.id = resident.room_id "
+            "JOIN floors floor ON floor.id = room.floor_id "
             "JOIN hostels hostel ON hostel.id = floor.hostel_id "
-            "WHERE r.checked_out_at IS NULL AND hostel.owner_id = ? "
-            "ORDER BY CASE d.kind WHEN 'person_photo' THEN 0 ELSE 1 END",
-            (staff["owner_id"],),
+            "WHERE resident.checked_out_at IS NULL AND resident.owner_id = ? AND hostel.owner_id = ? "
+            "GROUP BY resident.room_id",
+            (staff["owner_id"], staff["owner_id"]),
         ).fetchall()
+        resident_totals = {
+            "active_count": 0,
+            "outstanding_paise": 0,
+            "paid_count": 0,
+            "unpaid_count": 0,
+            "reminder_eligible_count": 0,
+        }
+        occupied_by_room: dict[str, dict[str, int]] = {}
+        whatsapp_opt_in_by_hostel: dict[str, int] = {}
+        for row in occupancy_rows:
+            resident_totals["active_count"] += row["occupied_count"]
+            resident_totals["outstanding_paise"] += row["outstanding_paise"]
+            resident_totals["paid_count"] += row["paid_count"]
+            resident_totals["unpaid_count"] += row["unpaid_count"]
+            resident_totals["reminder_eligible_count"] += row["reminder_eligible_count"]
+            occupied_by_room[row["room_id"]] = {
+                "count": row["occupied_count"],
+                "bed_mask": row["occupied_bed_mask"] or 0,
+            }
+            whatsapp_opt_in_by_hostel[row["hostel_id"]] = (
+                whatsapp_opt_in_by_hostel.get(row["hostel_id"], 0) + row["opted_in_count"]
+            )
+        resident_data, resident_pagination = _resident_page(
+            connection,
+            staff["owner_id"],
+            resident_limit,
+            resident_offset,
+            resident_totals["active_count"],
+        )
         hostel_rows = connection.execute(
             "SELECT hostel.id, hostel.name, hostel.ac_type, hostel.address_ciphertext, "
             "hostel.location_ciphertext, hostel.owner_mobile_ciphertext, roster.imported_at AS roster_imported_at "
@@ -956,20 +1134,6 @@ def dashboard(staff: dict[str, str] = Depends(current_staff)) -> dict[str, objec
                 ).fetchall()
             )
         activity_rows.sort(key=lambda row: row["created_at"], reverse=True)
-
-    documents_by_resident: dict[str, list[dict[str, str]]] = {}
-    for document in documents:
-        documents_by_resident.setdefault(document["resident_id"], []).append(
-            {
-                "kind": document["kind"],
-                "url": f"/api/documents/{document['id']}",
-                "preview_url": f"/api/documents/{document['id']}?inline=true",
-            }
-        )
-    resident_data = [serialize_resident(row, documents_by_resident.get(row["id"], [])) for row in rows]
-    residents_by_room: dict[str, set[int]] = {}
-    for resident in resident_data:
-        residents_by_room.setdefault(resident["room_id"], set()).add(resident["bed_number"])
 
     hostels_by_id: dict[str, dict[str, object]] = {
         row["id"]: {
@@ -1027,7 +1191,12 @@ def dashboard(staff: dict[str, str] = Depends(current_staff)) -> dict[str, objec
             floor = {"id": row["floor_id"], "floor_number": row["floor_number"], "rooms": []}
             floors_by_id[row["floor_id"]] = floor
             hostel["floors"].append(floor)
-        occupied_beds = residents_by_room.get(row["id"], set())
+        occupancy = occupied_by_room.get(row["id"], {"count": 0, "bed_mask": 0})
+        occupied_beds = {
+            number
+            for number in range(1, row["share_count"] + 1)
+            if occupancy["bed_mask"] & (1 << (number - 1))
+        }
         reservation = bookings_by_room.get(row["id"])
         free_beds = [number for number in range(1, row["share_count"] + 1) if number not in occupied_beds]
         reserved_beds = set(free_beds) if reservation else set()
@@ -1042,7 +1211,7 @@ def dashboard(staff: dict[str, str] = Depends(current_staff)) -> dict[str, objec
             "hostel_name": row["hostel_name"],
             "floor_id": row["floor_id"],
             "floor_number": row["floor_number"],
-            "occupied": len(occupied_beds),
+            "occupied": occupancy["count"],
             "reserved": reservation is not None,
             "reservation_name": decrypt_text(reservation["student_name"]) if reservation and reservation["student_name"] else "",
             "reservation_visit_time": reservation["visit_time"] if reservation else "",
@@ -1076,14 +1245,17 @@ def dashboard(staff: dict[str, str] = Depends(current_staff)) -> dict[str, objec
         "summary": {
             "capacity": capacity,
             "total_hostels": len(hostel_rows),
-            "occupied": len(resident_data),
+            "occupied": resident_totals["active_count"],
             "available": sum(room["available_beds"] for room in rooms),
             "total_rooms": len(rooms),
             "rooms_open": sum(room["available_beds"] > 0 for room in rooms),
-            "outstanding_paise": sum(item["amount_due_paise"] for item in resident_data),
-            "paid_count": sum(item["payment_status"] == "paid" for item in resident_data),
-            "unpaid_count": sum(item["payment_status"] == "unpaid" for item in resident_data),
+            "outstanding_paise": resident_totals["outstanding_paise"],
+            "paid_count": resident_totals["paid_count"],
+            "unpaid_count": resident_totals["unpaid_count"],
+            "reminder_eligible_count": resident_totals["reminder_eligible_count"],
+            "whatsapp_opt_in_by_hostel": whatsapp_opt_in_by_hostel,
         },
+        "resident_pagination": resident_pagination,
         "hostels": list(hostels_by_id.values()),
         "room_type_charges": [dict(row) for row in room_type_charge_rows],
         "rooms": rooms,
@@ -1091,6 +1263,17 @@ def dashboard(staff: dict[str, str] = Depends(current_staff)) -> dict[str, objec
         "activity": activity,
         "bookings": booking_data,
     }
+
+
+@app.get("/api/residents")
+def list_residents(
+    limit: int = Query(default=RESIDENT_PAGE_SIZE, ge=1, le=RESIDENT_PAGE_MAX),
+    offset: int = Query(default=0, ge=0),
+    staff: dict[str, str] = Depends(current_staff),
+) -> dict[str, object]:
+    with database.read_connection() as connection:
+        residents, pagination = _resident_page(connection, staff["owner_id"], limit, offset)
+        return {"residents": residents, "pagination": pagination}
 
 
 @app.get("/api/residents/{resident_id}")
@@ -2009,6 +2192,93 @@ def _normalize_phone(phone: str) -> str:
     return normalized
 
 
+def _public_booking_ip_hash(request: Request) -> str:
+    if config.VERCEL_DEPLOYMENT:
+        supplied_ip = request.headers.get("x-vercel-forwarded-for", "")
+    else:
+        supplied_ip = request.client.host if request.client else ""
+    if not supplied_ip:
+        if config.VERCEL_DEPLOYMENT:
+            raise HTTPException(status_code=503, detail="Client IP is unavailable for booking protection.")
+        supplied_ip = "unknown"
+    client_ip = supplied_ip.split(",", 1)[0].strip()
+    try:
+        client_ip = str(ipaddress.ip_address(client_ip))
+    except ValueError:
+        if config.VERCEL_DEPLOYMENT:
+            raise HTTPException(status_code=503, detail="Client IP is invalid for booking protection.")
+        client_ip = client_ip or "unknown"
+    return hash_address(f"public-booking-ip:{client_ip}")
+
+
+def _increment_booking_rate_limit(
+    connection: sqlite3.Connection | database.PostgresConnection,
+    scope: Literal["ip", "phone"],
+    subject_hash: str,
+    window_start: str,
+    limit: int,
+) -> int:
+    connection.execute(
+        "INSERT INTO booking_rate_limits (scope, subject_hash, window_start, request_count) "
+        "VALUES (?, ?, ?, 1) ON CONFLICT(scope, subject_hash) DO UPDATE SET "
+        "request_count = CASE WHEN booking_rate_limits.window_start = excluded.window_start THEN "
+        "CASE WHEN booking_rate_limits.request_count <= ? THEN booking_rate_limits.request_count + 1 "
+        "ELSE booking_rate_limits.request_count END ELSE 1 END, "
+        "window_start = excluded.window_start",
+        (scope, subject_hash, window_start, limit),
+    )
+    row = connection.execute(
+        "SELECT request_count FROM booking_rate_limits WHERE scope = ? AND subject_hash = ?",
+        (scope, subject_hash),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("The booking rate-limit counter could not be read after it was updated.")
+    return row["request_count"]
+
+
+def _consume_public_booking_rate_limit(
+    phone_hash: str,
+    source_ip_hash: str,
+    now: datetime,
+) -> None:
+    window_seconds = int(PUBLIC_BOOKING_RATE_WINDOW.total_seconds())
+    window_epoch = int(now.timestamp()) // window_seconds * window_seconds
+    window_start = datetime.fromtimestamp(window_epoch, timezone.utc).isoformat()
+    cutoff = (now - timedelta(days=1)).isoformat()
+    with database.transaction() as connection:
+        connection.execute("DELETE FROM booking_rate_limits WHERE window_start < ?", (cutoff,))
+        ip_count = _increment_booking_rate_limit(
+            connection,
+            "ip",
+            source_ip_hash,
+            window_start,
+            PUBLIC_BOOKING_IP_RATE_LIMIT,
+        )
+        phone_count = _increment_booking_rate_limit(
+            connection,
+            "phone",
+            phone_hash,
+            window_start,
+            PUBLIC_BOOKING_PHONE_RATE_LIMIT,
+        )
+
+    limited_scope = None
+    if ip_count > PUBLIC_BOOKING_IP_RATE_LIMIT:
+        limited_scope = "network"
+    elif phone_count > PUBLIC_BOOKING_PHONE_RATE_LIMIT:
+        limited_scope = "phone"
+    if limited_scope:
+        retry_after = max(
+            1,
+            int((datetime.fromisoformat(window_start) + PUBLIC_BOOKING_RATE_WINDOW - now).total_seconds()) + 1,
+        )
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many booking attempts for this {limited_scope}. Try again after the rate limit resets.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
 def _validated_purpose_of_stay(category: str, other_details: str) -> str:
     if category in {"Work", "Studies"}:
         if other_details:
@@ -2032,6 +2302,35 @@ def _whatsapp_recipient_number(phone: str) -> str:
     return digits
 
 
+def _enforce_active_booking_limit(
+    connection: sqlite3.Connection | database.PostgresConnection,
+    scope: Literal["ip", "phone"],
+    subject_hash: str,
+    limit: int,
+    now: datetime,
+    now_text: str,
+) -> None:
+    column = {"ip": "source_ip_hash", "phone": "phone_hash"}[scope]
+    row = connection.execute(
+        f"SELECT COUNT(*) AS active_count, MIN(reservation_expires_at) AS earliest_expiry "
+        f"FROM bookings WHERE {column} = ? AND status = 'visit_booked' AND cancelled_at IS NULL "
+        "AND reservation_expires_at > ?",
+        (subject_hash, now_text),
+    ).fetchone()
+    if row["active_count"] < limit:
+        return
+    if not row["earliest_expiry"]:
+        raise RuntimeError("An active booking limit was reached without an expiration time.")
+    expires_at = datetime.fromisoformat(row["earliest_expiry"])
+    retry_after = max(1, int((expires_at - now).total_seconds()) + 1)
+    scope_label = "network" if scope == "ip" else "phone"
+    raise HTTPException(
+        status_code=429,
+        detail=f"This {scope_label} already has the maximum number of active room reservations.",
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
 def _reserve_booking(
     *,
     name: str,
@@ -2043,6 +2342,7 @@ def _reserve_booking(
     language: str = "en",
     existing_booking_id: str | None = None,
     staff: dict[str, str] | None = None,
+    source_ip_hash: str | None = None,
 ) -> dict[str, object]:
     normalized_phone = _normalize_phone(phone)
     clean_name = name.strip()
@@ -2050,16 +2350,42 @@ def _reserve_booking(
     if not clean_name or not clean_visit_time:
         raise HTTPException(status_code=422, detail="A name and visit time are required.")
     budget_paise = amount_to_paise(str(budget)) if budget is not None else None
+    phone_hash = hash_address(normalized_phone)
     now = datetime.now(timezone.utc)
     now_text = now.isoformat()
     expires_at = (now + timedelta(hours=24)).isoformat()
+    if source_ip_hash:
+        _consume_public_booking_rate_limit(phone_hash, source_ip_hash, now)
     with database.transaction() as connection:
+        if source_ip_hash and config.DATABASE_URL:
+            for scope, subject_hash in (("ip", source_ip_hash), ("phone", phone_hash)):
+                connection.execute(
+                    "SELECT request_count FROM booking_rate_limits WHERE scope = ? AND subject_hash = ? FOR UPDATE",
+                    (scope, subject_hash),
+                ).fetchone()
         connection.execute(
             "UPDATE bookings SET status = 'enquiry', room_id_reserved = NULL, reservation_expires_at = NULL, "
-            "updated_at = ? WHERE status = 'visit_booked' AND cancelled_at IS NULL "
+            "source_ip_hash = NULL, updated_at = ? WHERE status = 'visit_booked' AND cancelled_at IS NULL "
             "AND reservation_expires_at <= ?",
             (now_text, now_text),
         )
+        if source_ip_hash:
+            _enforce_active_booking_limit(
+                connection,
+                "ip",
+                source_ip_hash,
+                PUBLIC_BOOKING_MAX_ACTIVE_PER_IP,
+                now,
+                now_text,
+            )
+            _enforce_active_booking_limit(
+                connection,
+                "phone",
+                phone_hash,
+                PUBLIC_BOOKING_MAX_ACTIVE_PER_PHONE,
+                now,
+                now_text,
+            )
         if existing_booking_id:
             existing = connection.execute(
                 "SELECT id, owner_id, hostel_id FROM bookings WHERE id = ? AND status = 'enquiry' "
@@ -2094,7 +2420,7 @@ def _reserve_booking(
         values = (
             encrypt_text(clean_name),
             encrypt_text(normalized_phone),
-            hash_address(normalized_phone),
+            phone_hash,
             sharing_needed,
             budget_paise,
             "visit_booked",
@@ -2117,16 +2443,17 @@ def _reserve_booking(
                 )
             else:
                 connection.execute(
-                    "INSERT INTO bookings (id, owner_id, hostel_id, student_name, phone, phone_hash, sharing_needed, "
-                    "budget, status, visit_time, room_id_reserved, reservation_expires_at, language, created_by, "
-                    "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO bookings (id, owner_id, hostel_id, student_name, phone, phone_hash, source_ip_hash, "
+                    "sharing_needed, budget, status, visit_time, room_id_reserved, reservation_expires_at, language, "
+                    "created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         booking_id,
                         room["owner_id"],
                         room["hostel_id"],
                         encrypt_text(clean_name),
                         encrypt_text(normalized_phone),
-                        hash_address(normalized_phone),
+                        phone_hash,
+                        source_ip_hash,
                         sharing_needed,
                         budget_paise,
                         "visit_booked",
@@ -2178,7 +2505,7 @@ def live_vacancy(hostel_id: str | None = None) -> dict[str, object]:
 
 
 @app.post("/api/bookings/create", status_code=201)
-def create_booking(payload: BookingCreateRequest) -> dict[str, object]:
+def create_booking(payload: BookingCreateRequest, request: Request) -> dict[str, object]:
     return _reserve_booking(
         name=payload.name,
         phone=payload.phone,
@@ -2186,6 +2513,7 @@ def create_booking(payload: BookingCreateRequest) -> dict[str, object]:
         budget=payload.budget,
         visit_time=payload.visit_time,
         hostel_id=payload.hostel_id,
+        source_ip_hash=_public_booking_ip_hash(request),
     )
 
 
@@ -2263,11 +2591,12 @@ def confirm_booking(
             raise HTTPException(status_code=409, detail="Another active booking already holds this room.")
         rent_paise = booking["monthly_rent_paise"]
         connection.execute(
-            "INSERT INTO residents (id, name_ciphertext, mobile_ciphertext, aadhaar_ciphertext, room_id, "
+            "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, aadhaar_ciphertext, room_id, "
             "bed_number, joining_date, payment_due_date, payment_status, amount_due_paise, created_by, created_at) "
-            "VALUES (?, ?, ?, NULL, ?, ?, ?, ?, 'unpaid', ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, 'unpaid', ?, ?, ?)",
             (
                 resident_id,
+                staff["owner_id"],
                 booking["student_name"],
                 booking["phone"],
                 booking["room_id_reserved"],
@@ -2280,7 +2609,7 @@ def confirm_booking(
             ),
         )
         connection.execute(
-            "UPDATE bookings SET status = 'joined', reservation_expires_at = NULL, resident_id = ?, "
+            "UPDATE bookings SET status = 'joined', reservation_expires_at = NULL, source_ip_hash = NULL, resident_id = ?, "
             "confirmed_by = ?, updated_at = ? WHERE id = ?",
             (resident_id, staff["id"], now.isoformat(), booking_id),
         )
@@ -2322,7 +2651,7 @@ def cancel_booking(
             raise HTTPException(status_code=404, detail="Active booking not found.")
         connection.execute(
             "UPDATE bookings SET status = 'enquiry', cancelled_at = ?, room_id_reserved = NULL, "
-            "reservation_expires_at = NULL, updated_at = ? WHERE id = ?",
+            "reservation_expires_at = NULL, source_ip_hash = NULL, updated_at = ? WHERE id = ?",
             (now, now, booking_id),
         )
         database.write_audit(connection, staff["id"], "booking.cancel", "booking", booking_id)
@@ -3131,7 +3460,7 @@ def download_registration_document(
         ).fetchone()
         if not row or not row["encrypted_path"]:
             raise HTTPException(status_code=404, detail="Registration document not found.")
-        if inline and row["media_type"] not in IMAGE_SIGNATURES:
+        if inline and row["media_type"] not in IMAGE_FORMATS:
             raise HTTPException(status_code=415, detail="Only image documents can be previewed.")
         database.write_audit(
             connection,
@@ -3213,13 +3542,14 @@ def approve_registration_application(
             raise HTTPException(status_code=409, detail="That bed is already occupied. Choose another bed.")
         name = decrypt_text(application["name_ciphertext"])
         connection.execute(
-            "INSERT INTO residents (id, name_ciphertext, mobile_ciphertext, emergency_contact_ciphertext, "
+            "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, emergency_contact_ciphertext, "
             "emergency_contact_relationship_ciphertext, "
             "aadhaar_ciphertext, purpose_of_stay_ciphertext, office_address_ciphertext, room_id, bed_number, "
             "joining_date, payment_due_date, payment_status, amount_due_paise, whatsapp_opt_in, created_by, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 resident_id,
+                staff["owner_id"],
                 application["name_ciphertext"],
                 application["mobile_ciphertext"],
                 application["emergency_contact_ciphertext"],
@@ -3375,13 +3705,14 @@ async def create_resident(
             if bed_number > room_record["share_count"]:
                 raise HTTPException(status_code=422, detail="That bed number exceeds this room's sharing capacity.")
             connection.execute(
-                "INSERT INTO residents (id, name_ciphertext, mobile_ciphertext, emergency_contact_ciphertext, "
+                "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, emergency_contact_ciphertext, "
                 "emergency_contact_relationship_ciphertext, "
                 "aadhaar_ciphertext, purpose_of_stay_ciphertext, office_address_ciphertext, room_id, bed_number, "
                 "joining_date, payment_due_date, payment_status, amount_due_paise, whatsapp_opt_in, created_by, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     resident_id,
+                    staff["owner_id"],
                     encrypt_text(name),
                     encrypt_text(normalized_mobile),
                     encrypt_text(normalized_emergency_contact) if normalized_emergency_contact else None,
@@ -3567,12 +3898,13 @@ def import_resident_roster(
             resident_id = str(uuid.uuid4())
             try:
                 connection.execute(
-                    "INSERT INTO residents (id, name_ciphertext, mobile_ciphertext, aadhaar_ciphertext, "
+                    "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, aadhaar_ciphertext, "
                     "aadhaar_last4_only, room_id, bed_number, joining_date, payment_due_date, payment_status, "
                     "amount_due_paise, created_by, created_at) "
-                    "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         resident_id,
+                        staff["owner_id"],
                         encrypt_text(name),
                         encrypt_text(mobile),
                         encrypt_text(row.aadhaar_last4),
@@ -4016,7 +4348,7 @@ def download_document(
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Document not found.")
-        if inline and row["media_type"] not in IMAGE_SIGNATURES:
+        if inline and row["media_type"] not in IMAGE_FORMATS:
             raise HTTPException(status_code=415, detail="Only image documents can be previewed.")
         database.write_audit(
             connection,
@@ -4106,3 +4438,65 @@ def create_staff(payload: StaffRequest, staff: dict[str, str] = Depends(require_
     except sqlite3.IntegrityError as error:
         raise HTTPException(status_code=409, detail="That username is already in use.") from error
     return {"id": staff_id, "username": payload.username, "role": payload.role}
+# ===== WhatsApp Webhook - Haven-Hostel / CampusKavach =====
+WHATSAPP_VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "campuskavach123")
+WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
+WHATSAPP_PHONE_ID = os.environ.get("PHONE_NUMBER_ID", "1466165603249553")
+
+async def send_whatsapp_message(to: str, text: str):
+    if not WHATSAPP_TOKEN:
+        print("WHATSAPP_TOKEN missing")
+        return
+    url = f"https://graph.facebook.com/v21.0/{WHATSAPP_PHONE_ID}/messages"
+    payload = {
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": "text",
+        "text": {"body": text}
+    }
+    headers = {
+        "Authorization": f"Bearer {WHATSAPP_TOKEN}",
+        "Content-Type": "application/json"
+    }
+    async with httpx.AsyncClient() as client:
+        try:
+            await client.post(url, json=payload, headers=headers, timeout=10)
+        except Exception as e:
+            print(f"WhatsApp send error: {e}")
+
+@app.get("/api/webhook")
+async def whatsapp_verify(request: Request):
+    mode = request.query_params.get("hub.mode")
+    token = request.query_params.get("hub.verify_token")
+    challenge = request.query_params.get("hub.challenge")
+    if mode == "subscribe" and token == WHATSAPP_VERIFY_TOKEN:
+        return Response(content=challenge, media_type="text/plain")
+    return Response(content="Verification failed", status_code=403)
+
+@app.post("/api/webhook")
+async def whatsapp_webhook(request: Request):
+    try:
+        data = await request.json()
+        entry = data.get("entry", [{}])[0]
+        changes = entry.get("changes", [{}])[0]
+        value = changes.get("value", {})
+        messages = value.get("messages", [])
+        if messages:
+            msg = messages[0]
+            if msg.get("type") == "text":
+                frm = msg.get("from")
+                txt = msg.get("text", {}).get("body", "").lower().strip()
+                if "hi" in txt or "hello" in txt or "hey" in txt:
+                    reply = "Namaste 🙏 Haven-Hostel ki welcome!\n\n1 - Student Status\n2 - Outpass kavali\n3 - Warden tho matladali\n\nNumber type cheyyandi."
+                elif txt == "1":
+                    reply = "Student Status kosam - Student ID pampandi. Ex: CK001"
+                elif txt == "2":
+                    reply = "Outpass request received. Warden approval kosam wait cheyyandi."
+                elif txt == "3":
+                    reply = "Warden ki inform chesam. Konchem wait cheyyandi."
+                else:
+                    reply = "Artham kaledu babu. 'Hi' ani pampi malli try cheyyandi."
+                await send_whatsapp_message(frm, reply)
+    except Exception as e:
+        print(f"Webhook error: {e}")
+    return {"status": "EVENT_RECEIVED"}
