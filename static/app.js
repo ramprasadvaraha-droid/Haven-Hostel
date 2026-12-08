@@ -1,23 +1,14 @@
 (() => {
   const $ = (selector, root = document) => root.querySelector(selector);
   const landingScreen = $('#landing-screen');
-  const loginScreen = $('#login-screen');
-  const developerLoginScreen = $('#developer-login-screen');
   const hostelApp = $('#hostel-app');
   const platformApp = $('#platform-app');
-  const loginForm = $('#login-form');
-  const signupForm = $('#signup-form');
-  const developerLoginForm = $('#developer-login-form');
-  const platformResetRequestForm = $('#platform-reset-request-form');
-  const platformResetConfirmForm = $('#platform-reset-confirm-form');
-  const platformPasswordChangeForm = $('#platform-password-change-form');
   const joinForm = $('#join-form');
   const joinModal = $('#join-modal');
   const residentDetailsModal = $('#resident-details-modal');
   const residentDetailsContent = $('#resident-details-content');
   const residentDocumentUploads = $('#resident-document-uploads');
   const roomChargesModal = $('#room-charges-modal');
-  const platformPasswordChangeModal = $('#platform-password-change-modal');
   const roomSelect = $('#room-select');
   const bedSelect = $('#bed-select');
   const joiningDate = $('#checkin-input');
@@ -88,78 +79,14 @@
     toastTimer = setTimeout(() => { toast.hidden = true; }, 3500);
   }
 
-  function showLogin(message = '', setupRequired = false) {
-    csrfToken = '';
-    landingScreen.hidden = true;
-    developerLoginScreen.hidden = true;
-    hostelApp.hidden = true;
-    platformApp.hidden = true;
-    loginScreen.hidden = false;
-    loginForm.hidden = setupRequired;
-    signupForm.hidden = !setupRequired;
-    $('#credentials-note').hidden = setupRequired;
-    $('.login-kicker').textContent = setupRequired ? 'First-time setup' : 'Owner and staff access';
-    $('#login-title').textContent = setupRequired ? 'Create your admin account.' : 'Welcome back.';
-    $('.login-copy').textContent = setupRequired
-      ? 'Set up the administrator account to secure this hostel workspace.'
-      : 'Sign in to manage residents, rooms, and payments.';
-    $('#login-error').textContent = message;
-    $('#login-error').hidden = !message;
-    $('#signup-error').hidden = true;
-    if (setupRequired) $('#signup-username').focus(); else $('#login-username').focus();
-  }
-
   function showLanding() {
     csrfToken = '';
     platformCsrfToken = '';
     state.user = null;
     state.platform = null;
     landingScreen.hidden = false;
-    loginScreen.hidden = true;
-    developerLoginScreen.hidden = true;
     hostelApp.hidden = true;
     platformApp.hidden = true;
-  }
-
-  function showDeveloperLogin() {
-    landingScreen.hidden = true;
-    loginScreen.hidden = true;
-    developerLoginScreen.hidden = false;
-    hostelApp.hidden = true;
-    platformApp.hidden = true;
-    developerLoginForm.hidden = false;
-    $('#show-platform-reset').hidden = false;
-    $('#platform-reset-view').hidden = true;
-    platformResetRequestForm.reset();
-    platformResetRequestForm.hidden = false;
-    platformResetConfirmForm.reset();
-    platformResetConfirmForm.hidden = true;
-    $('#developer-login-error').hidden = true;
-    $('#developer-username').focus();
-  }
-
-  function showPlatformPasswordReset() {
-    developerLoginForm.hidden = true;
-    $('#show-platform-reset').hidden = true;
-    $('#developer-login-error').hidden = true;
-    $('#platform-reset-view').hidden = false;
-    platformResetRequestForm.reset();
-    platformResetRequestForm.hidden = false;
-    platformResetConfirmForm.reset();
-    platformResetConfirmForm.hidden = true;
-    $('#platform-reset-request-error').hidden = true;
-    $('#platform-reset-request-message').hidden = true;
-    $('#reset-request-username').focus();
-  }
-
-  function returnToPlatformSignIn(message = '') {
-    $('#platform-reset-view').hidden = true;
-    developerLoginForm.hidden = false;
-    $('#show-platform-reset').hidden = false;
-    $('#developer-login-error').textContent = message;
-    $('#developer-login-error').hidden = !message;
-    $('#developer-password').value = '';
-    $('#developer-username').focus();
   }
 
   function ownerLayoutNeedsSetup() {
@@ -183,7 +110,6 @@
   function showDashboard(user) {
     state.user = user;
     landingScreen.hidden = true;
-    developerLoginScreen.hidden = true;
     $('#staff-identity').textContent = `${user.username} · ${user.role}`;
     const layoutLocked = ownerLayoutNeedsSetup();
     document.querySelectorAll('.nav-button').forEach(button => {
@@ -205,14 +131,11 @@
     if (layoutLocked) setActiveView('rooms');
     platformApp.hidden = true;
     hostelApp.hidden = false;
-    loginScreen.hidden = true;
   }
 
   function showPlatformDashboard(user) {
     state.user = user;
     landingScreen.hidden = true;
-    loginScreen.hidden = true;
-    developerLoginScreen.hidden = true;
     hostelApp.hidden = true;
     platformApp.hidden = false;
     $('#platform-identity').textContent = user.username;
@@ -1105,19 +1028,6 @@
     roomChargesModal.hidden = true;
   }
 
-  function openPlatformPasswordChangeModal() {
-    platformPasswordChangeForm.reset();
-    $('#platform-password-change-error').hidden = true;
-    platformPasswordChangeModal.hidden = false;
-    $('#platform-current-password').focus();
-  }
-
-  function closePlatformPasswordChangeModal() {
-    platformPasswordChangeModal.hidden = true;
-    platformPasswordChangeForm.reset();
-    $('#platform-password-change-error').hidden = true;
-  }
-
   function openWhatsAppReminder(resident) {
     const digits = resident.mobile.replace(/\D/g, '');
     const phone = digits.length === 10 ? `91${digits}` : digits.startsWith('0') ? `91${digits.slice(1)}` : digits;
@@ -1126,162 +1036,6 @@
     const message = `Hello ${resident.name}, our records show an outstanding hostel payment of ${amount}, due on ${dueDate}. Please complete payment at your earliest convenience. If you have already paid, please disregard this reminder. Thank you, ${resident.hostel_name}.`;
     window.open(`https://wa.me/${phone}?text=${encodeURIComponent(message)}`, '_blank', 'noopener,noreferrer');
   }
-
-  loginForm.addEventListener('submit', async event => {
-    event.preventDefault();
-    const submit = loginForm.querySelector('button[type="submit"]');
-    submit.disabled = true;
-    $('#login-error').hidden = true;
-    try {
-      const payload = await apiRequest('/api/session', {
-        method: 'POST',
-        body: JSON.stringify({ username: $('#login-username').value.trim(), password: $('#login-password').value }),
-      });
-      csrfToken = payload.csrf_token;
-      loginForm.reset();
-      await refreshDashboard();
-    } catch (error) {
-      $('#login-error').textContent = error.message;
-      $('#login-error').hidden = false;
-    } finally {
-      submit.disabled = false;
-    }
-  });
-
-  developerLoginForm.addEventListener('submit', async event => {
-    event.preventDefault();
-    const submit = developerLoginForm.querySelector('button[type="submit"]');
-    submit.disabled = true;
-    $('#developer-login-error').hidden = true;
-    try {
-      const payload = await apiRequest('/api/platform/session', {
-        method: 'POST',
-        body: JSON.stringify({
-          username: $('#developer-username').value.trim(),
-          password: $('#developer-password').value,
-        }),
-      });
-      platformCsrfToken = payload.csrf_token;
-      developerLoginForm.reset();
-      await refreshPlatformDashboard();
-    } catch (error) {
-      $('#developer-login-error').textContent = error.message;
-      $('#developer-login-error').hidden = false;
-    } finally {
-      submit.disabled = false;
-    }
-  });
-
-  platformResetRequestForm.addEventListener('submit', async event => {
-    event.preventDefault();
-    const submit = platformResetRequestForm.querySelector('button[type="submit"]');
-    const username = $('#reset-request-username').value.trim();
-    $('#platform-reset-request-error').hidden = true;
-    submit.disabled = true;
-    try {
-      const result = await apiRequest('/api/platform/password/forgot', {
-        method: 'POST',
-        body: JSON.stringify({ username }),
-      });
-      $('#reset-confirm-username').value = username;
-      $('#platform-reset-request-message').textContent = result.message;
-      $('#platform-reset-request-message').hidden = false;
-      platformResetRequestForm.hidden = true;
-      platformResetConfirmForm.hidden = false;
-      $('#platform-reset-code').focus();
-    } catch (error) {
-      $('#platform-reset-request-error').textContent = error.message;
-      $('#platform-reset-request-error').hidden = false;
-    } finally {
-      submit.disabled = false;
-    }
-  });
-
-  platformResetConfirmForm.addEventListener('submit', async event => {
-    event.preventDefault();
-    const submit = platformResetConfirmForm.querySelector('button[type="submit"]');
-    const password = $('#platform-reset-password').value;
-    $('#platform-reset-confirm-error').hidden = true;
-    if (password !== $('#platform-reset-confirm-password').value) {
-      $('#platform-reset-confirm-error').textContent = 'The passwords do not match.';
-      $('#platform-reset-confirm-error').hidden = false;
-      return;
-    }
-    submit.disabled = true;
-    try {
-      const result = await apiRequest('/api/platform/password/reset', {
-        method: 'POST',
-        body: JSON.stringify({
-          username: $('#reset-confirm-username').value,
-          code: $('#platform-reset-code').value,
-          password,
-        }),
-      });
-      const username = result.username;
-      returnToPlatformSignIn('Password reset. Sign in with your new password.');
-      $('#developer-username').value = username;
-    } catch (error) {
-      $('#platform-reset-confirm-error').textContent = error.message;
-      $('#platform-reset-confirm-error').hidden = false;
-    } finally {
-      submit.disabled = false;
-    }
-  });
-
-  platformPasswordChangeForm.addEventListener('submit', async event => {
-    event.preventDefault();
-    const submit = platformPasswordChangeForm.querySelector('button[type="submit"]');
-    const password = $('#platform-new-password').value;
-    $('#platform-password-change-error').hidden = true;
-    if (password !== $('#platform-confirm-new-password').value) {
-      $('#platform-password-change-error').textContent = 'The passwords do not match.';
-      $('#platform-password-change-error').hidden = false;
-      return;
-    }
-    submit.disabled = true;
-    try {
-      await apiRequest('/api/platform/session/password', {
-        method: 'POST',
-        body: JSON.stringify({ current_password: $('#platform-current-password').value, password }),
-      });
-      closePlatformPasswordChangeModal();
-      showToast('Employer password updated.');
-    } catch (error) {
-      $('#platform-password-change-error').textContent = error.message;
-      $('#platform-password-change-error').hidden = false;
-    } finally {
-      submit.disabled = false;
-    }
-  });
-
-  signupForm.addEventListener('submit', async event => {
-    event.preventDefault();
-    const submit = signupForm.querySelector('button[type="submit"]');
-    const password = $('#signup-password').value;
-    const confirmPassword = $('#signup-confirm-password').value;
-    $('#signup-error').hidden = true;
-    if (password !== confirmPassword) {
-      $('#signup-error').textContent = 'The passwords do not match.';
-      $('#signup-error').hidden = false;
-      return;
-    }
-    submit.disabled = true;
-    try {
-      const payload = await apiRequest('/api/setup-admin', {
-        method: 'POST',
-        body: JSON.stringify({ username: $('#signup-username').value.trim(), password }),
-      });
-      csrfToken = payload.csrf_token;
-      signupForm.reset();
-      await refreshDashboard();
-      showToast('Administrator account created. Sign-up is now closed.');
-    } catch (error) {
-      $('#signup-error').textContent = error.message;
-      $('#signup-error').hidden = false;
-    } finally {
-      submit.disabled = false;
-    }
-  });
 
   joinForm.addEventListener('submit', async event => {
     event.preventDefault();
@@ -1911,24 +1665,6 @@
       }
     }
 
-    const portalButton = event.target.closest('[data-open-portal]');
-    if (portalButton?.dataset.openPortal === 'owner') {
-      try {
-        const setup = await apiRequest('/api/setup-status');
-        showLogin('', setup.setup_required);
-      } catch {
-        showLogin();
-      }
-    }
-    if (portalButton?.dataset.openPortal === 'developer') showDeveloperLogin();
-    if (event.target.closest('[data-back-to-landing]')) showLanding();
-    if (event.target.closest('#show-platform-reset')) showPlatformPasswordReset();
-    if (event.target.closest('#back-to-employer-signin')) returnToPlatformSignIn();
-    if (event.target.closest('#change-platform-password-button')) openPlatformPasswordChangeModal();
-    if (event.target === platformPasswordChangeModal || event.target.closest('[data-close-platform-password]')) {
-      closePlatformPasswordChangeModal();
-    }
-
     const platformHostelButton = event.target.closest('[data-select-platform-hostel]');
     if (platformHostelButton) {
       selectedPlatformHostelId = platformHostelButton.dataset.selectPlatformHostel;
@@ -2322,8 +2058,7 @@
 
   document.addEventListener('keydown', event => {
     if (event.key !== 'Escape') return;
-    if (!platformPasswordChangeModal.hidden) closePlatformPasswordChangeModal();
-    else if (!residentDetailsModal.hidden) closeResidentDetailsModal();
+    if (!residentDetailsModal.hidden) closeResidentDetailsModal();
     else if (!roomChargesModal.hidden) closeRoomChargesModal();
     else if (!joinModal.hidden) closeJoinModal();
   });

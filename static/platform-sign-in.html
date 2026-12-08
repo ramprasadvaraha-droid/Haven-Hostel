@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f4ef">
+  <title>Platform sign in | Haven Hostel</title>
+  <link rel="stylesheet" href="/static/auth.css">
+  <script src="/static/auth.js" defer></script>
+</head>
+<body data-auth-page="platform-sign-in">
+  <main class="auth-shell">
+    <a class="auth-brand" href="/" aria-label="Haven Hostel home">
+      <span class="auth-brand-mark" aria-hidden="true">H</span>
+      <span><span class="auth-brand-name">Haven Hostel</span><span class="auth-brand-sub">Platform operations</span></span>
+    </a>
+    <section class="auth-card" aria-labelledby="auth-title">
+      <p class="auth-eyebrow">Platform team</p>
+      <h1 id="auth-title">Platform sign in.</h1>
+      <p class="auth-copy">Manage hostel clients, room layouts, and platform operations.</p>
+      <form id="platform-sign-in-form">
+        <div class="auth-field"><label for="platform-username">Username</label><input id="platform-username" name="username" autocomplete="username" required maxlength="40"></div>
+        <div class="auth-field"><label for="platform-password">Password</label><input id="platform-password" name="password" type="password" autocomplete="current-password" required maxlength="200"></div>
+        <p class="auth-message" id="platform-sign-in-message" role="alert" hidden></p>
+        <button class="auth-button" type="submit">Sign in</button>
+      </form>
+      <nav class="auth-links" aria-label="Platform sign-in links">
+        <a href="/platform/forgot-password">Forgot password?</a>
+        <a href="/">Back to Haven Hostel</a>
+      </nav>
+    </section>
+  </main>
+</body>
+</html>

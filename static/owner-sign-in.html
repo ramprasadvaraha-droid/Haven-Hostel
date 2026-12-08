@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f4ef">
+  <title>Owner sign in | Haven Hostel</title>
+  <link rel="stylesheet" href="/static/auth.css">
+  <script src="/static/auth.js" defer></script>
+</head>
+<body data-auth-page="owner-sign-in">
+  <main class="auth-shell">
+    <a class="auth-brand" href="/" aria-label="Haven Hostel home">
+      <span class="auth-brand-mark" aria-hidden="true">H</span>
+      <span><span class="auth-brand-name">Haven Hostel</span><span class="auth-brand-sub">Hostel management</span></span>
+    </a>
+    <section class="auth-card" aria-labelledby="auth-title">
+      <p class="auth-eyebrow">Owner workspace</p>
+      <h1 id="auth-title">Welcome back.</h1>
+      <p class="auth-copy">Sign in to manage residents, rooms, and payments.</p>
+      <form id="owner-sign-in-form">
+        <div class="auth-field"><label for="owner-username">Username</label><input id="owner-username" name="username" autocomplete="username" required maxlength="40"></div>
+        <div class="auth-field"><label for="owner-password">Password</label><input id="owner-password" name="password" type="password" autocomplete="current-password" required maxlength="200"></div>
+        <p class="auth-message" id="owner-sign-in-message" role="alert" hidden></p>
+        <button class="auth-button" type="submit">Sign in</button>
+      </form>
+      <p class="auth-footnote">Forgot your owner password? Contact your platform administrator to reset it.</p>
+      <nav class="auth-links" aria-label="Owner sign-in links">
+        <a href="/owner/setup">First-time setup</a>
+        <a href="/">Back to Haven Hostel</a>
+      </nav>
+    </section>
+  </main>
+</body>
+</html>

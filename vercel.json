@@ -5,6 +5,32 @@
       "includeFiles": "app/**,static/**,index.html"
     }
   },
+  "rewrites": [
+    {
+      "source": "/owner/sign-in",
+      "destination": "/api/pages/owner/sign-in"
+    },
+    {
+      "source": "/owner/setup",
+      "destination": "/api/pages/owner/setup"
+    },
+    {
+      "source": "/platform/sign-in",
+      "destination": "/api/pages/platform/sign-in"
+    },
+    {
+      "source": "/platform/forgot-password",
+      "destination": "/api/pages/platform/forgot-password"
+    },
+    {
+      "source": "/platform/reset-password",
+      "destination": "/api/pages/platform/reset-password"
+    },
+    {
+      "source": "/platform/change-password",
+      "destination": "/api/pages/platform/change-password"
+    }
+  ],
   "crons": [
     {
       "path": "/api/cron/backup",

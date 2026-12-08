@@ -326,6 +326,50 @@ def index() -> FileResponse:
     return FileResponse(config.ROOT_DIR / "index.html", media_type="text/html")
 
 
+def _auth_page(filename: str) -> FileResponse:
+    return FileResponse(
+        config.ROOT_DIR / "static" / filename,
+        media_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/owner/sign-in")
+@app.get("/api/pages/owner/sign-in", include_in_schema=False)
+def owner_sign_in_page() -> FileResponse:
+    return _auth_page("owner-sign-in.html")
+
+
+@app.get("/owner/setup")
+@app.get("/api/pages/owner/setup", include_in_schema=False)
+def owner_setup_page() -> FileResponse:
+    return _auth_page("owner-setup.html")
+
+
+@app.get("/platform/sign-in")
+@app.get("/api/pages/platform/sign-in", include_in_schema=False)
+def platform_sign_in_page() -> FileResponse:
+    return _auth_page("platform-sign-in.html")
+
+
+@app.get("/platform/forgot-password")
+@app.get("/api/pages/platform/forgot-password", include_in_schema=False)
+def platform_forgot_password_page() -> FileResponse:
+    return _auth_page("platform-forgot-password.html")
+
+
+@app.get("/platform/reset-password")
+@app.get("/api/pages/platform/reset-password", include_in_schema=False)
+def platform_reset_password_page() -> FileResponse:
+    return _auth_page("platform-reset-password.html")
+
+
+@app.get("/platform/change-password")
+@app.get("/api/pages/platform/change-password", include_in_schema=False)
+def platform_change_password_page() -> FileResponse:
+    return _auth_page("platform-change-password.html")
+
+
 @app.get("/api/index")
 def api_index() -> FileResponse:
     return FileResponse(config.ROOT_DIR / "index.html", media_type="text/html")

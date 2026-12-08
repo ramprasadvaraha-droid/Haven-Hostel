@@ -123,6 +123,66 @@ def login_platform(client: TestClient) -> str:
     return login.json()["csrf_token"]
 
 
+@pytest.mark.parametrize(
+    ("path", "page_name", "form_id"),
+    [
+        ("/owner/sign-in", "owner-sign-in", "owner-sign-in-form"),
+        ("/owner/setup", "owner-setup", "owner-setup-form"),
+        ("/platform/sign-in", "platform-sign-in", "platform-sign-in-form"),
+        ("/platform/forgot-password", "platform-forgot-password", "platform-forgot-password-form"),
+        ("/platform/reset-password", "platform-reset-password", "platform-reset-password-form"),
+        ("/platform/change-password", "platform-change-password", "platform-change-password-form"),
+    ],
+)
+def test_auth_pages_are_separate_routes(logged_in_client, path: str, page_name: str, form_id: str):
+    client, _ = logged_in_client
+
+    response = client.get(path)
+    vercel_response = client.get(f"/api/pages{path}")
+
+    assert response.status_code == 200
+    assert vercel_response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert response.headers["cache-control"] == "no-store"
+    assert f'data-auth-page="{page_name}"' in response.text
+    assert f'data-auth-page="{page_name}"' in vercel_response.text
+    assert f'id="{form_id}"' in response.text
+    assert '/static/auth.css' in response.text
+    assert '/static/auth.js' in response.text
+
+
+def test_vercel_rewrites_auth_routes_to_fastapi_pages():
+    vercel_config = json.loads((config.ROOT_DIR / "vercel.json").read_text(encoding="utf-8"))
+    rewrites = {rewrite["source"]: rewrite["destination"] for rewrite in vercel_config["rewrites"]}
+
+    assert rewrites == {
+        "/owner/sign-in": "/api/pages/owner/sign-in",
+        "/owner/setup": "/api/pages/owner/setup",
+        "/platform/sign-in": "/api/pages/platform/sign-in",
+        "/platform/forgot-password": "/api/pages/platform/forgot-password",
+        "/platform/reset-password": "/api/pages/platform/reset-password",
+        "/platform/change-password": "/api/pages/platform/change-password",
+    }
+
+
+def test_landing_page_links_to_separate_auth_pages(logged_in_client):
+    client, _ = logged_in_client
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert 'href="/owner/sign-in"' in response.text
+    assert 'href="/platform/sign-in"' in response.text
+    for embedded_form in (
+        'id="login-form"',
+        'id="signup-form"',
+        'id="developer-login-form"',
+        'id="platform-reset-request-form"',
+        'id="platform-password-change-form"',
+    ):
+        assert embedded_form not in response.text
+
+
 def test_floor_metadata_migration_preserves_existing_layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     data_dir = tmp_path / "migration-data"
     monkeypatch.setattr(config, "DATABASE_URL", "")
