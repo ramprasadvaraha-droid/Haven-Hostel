@@ -22,8 +22,9 @@ from zoneinfo import ZoneInfo
 import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from urllib.parse import quote, urlparse
 
@@ -245,6 +246,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Haven Hostel", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=config.ROOT_DIR / "static"), name="static")
+templates = Jinja2Templates(directory=config.ROOT_DIR / "templates")
 logger = logging.getLogger(__name__)
 
 
@@ -321,9 +323,13 @@ async def security_headers(request: Request, call_next):
     return response
 
 
+def _main_page_response(request: Request) -> HTMLResponse:
+    return templates.TemplateResponse(request=request, name="index.html", context={})
+
+
 @app.get("/")
-def index() -> FileResponse:
-    return FileResponse(config.ROOT_DIR / "index.html", media_type="text/html")
+def index(request: Request) -> HTMLResponse:
+    return _main_page_response(request)
 
 
 @app.get("/manifest.webmanifest")
@@ -381,8 +387,8 @@ def platform_change_password_page() -> FileResponse:
 
 
 @app.get("/api/index")
-def api_index() -> FileResponse:
-    return FileResponse(config.ROOT_DIR / "index.html", media_type="text/html")
+def api_index(request: Request) -> HTMLResponse:
+    return _main_page_response(request)
 
 
 @app.get("/register/{token}")

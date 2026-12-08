@@ -179,7 +179,10 @@ def test_vercel_rewrites_auth_routes_to_fastapi_pages():
     vercel_config = json.loads((config.ROOT_DIR / "vercel.json").read_text(encoding="utf-8"))
     rewrites = {rewrite["source"]: rewrite["destination"] for rewrite in vercel_config["rewrites"]}
 
+    included_files = vercel_config["functions"]["api/[...path].py"]["includeFiles"].split(",")
+    assert "templates/**" in included_files
     assert rewrites == {
+        "/": "/api/index",
         "/manifest.webmanifest": "/api/pages/manifest.webmanifest",
         "/owner/sign-in": "/api/pages/owner/sign-in",
         "/owner/setup": "/api/pages/owner/setup",
@@ -196,6 +199,15 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
     response = client.get("/")
 
     assert response.status_code == 200
+    assert 'href="/static/app.css"' in response.text
+    assert 'id="landing-screen"' in response.text
+    assert 'id="hostel-app"' in response.text
+    assert 'id="platform-app"' in response.text
+    assert 'id="join-modal"' in response.text
+    assert 'type="application/json"' not in response.text
+    stylesheet = client.get("/static/app.css")
+    assert stylesheet.status_code == 200
+    assert stylesheet.headers["content-type"].startswith("text/css")
     assert 'href="/manifest.webmanifest"' in response.text
     assert 'href="/owner/sign-in"' in response.text
     assert 'href="/platform/sign-in"' in response.text

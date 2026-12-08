@@ -18,6 +18,8 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 Each admin owns a separate hostel workspace. Staff accounts created by an admin share only that admin's workspace; separate admin accounts cannot see each other's residents, rooms, documents, or audit history. On upgrade, existing data stays together under the current primary admin. To create additional independent owners, use `python -m app.manage create-admin`. To create a warden from the trusted host when there is more than one owner, specify `--owner ADMIN_USERNAME`.
 
+The main page is assembled from Jinja templates in `templates/partials/`; its stylesheet and behavior are in `static/app.css` and `static/app.js`. Both the local root route and the Vercel `/` rewrite render the same template.
+
 ## Employer and owner portals
 
 The public landing page links to separate Employer and Hostel Owner portals. Their direct sign-in routes are `/platform/sign-in` and `/owner/sign-in`. Employer recovery and password changes have separate routes at `/platform/forgot-password`, `/platform/reset-password`, and `/platform/change-password`. Owner self-service password recovery is not available; contact the platform administrator to reset an owner password. Initial owner setup is at `/owner/setup` and is limited to loopback requests. Bootstrap a developer account from a trusted terminal with `python -m app.manage create-platform-admin`; developer accounts use separate sessions from hostel staff. Developers register owners/hostels and configure floors and 1–4-bed rooms. Existing hostel owner accounts remain tenant-scoped and can view the layout, register residents, update resident payment status, and check residents out, but cannot change rooms or floors.

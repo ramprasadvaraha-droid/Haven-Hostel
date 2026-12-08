@@ -1,0 +1,44 @@
+  <div class="modal-backdrop" id="join-modal" hidden>
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="join-title">
+      <div class="modal-head"><div><h2 id="join-title">Add a resident</h2><p>Enter resident details and assign an available bed.</p></div><button class="close-button" type="button" data-close aria-label="Close dialog">×</button></div>
+      <form id="join-form">
+        <div class="form-body">
+          <div id="form-error" class="form-error" role="alert" hidden></div>
+          <div class="form-grid">
+            <div class="field full"><label for="resident-name-input">Full name</label><input id="resident-name-input" name="name" type="text" autocomplete="name" required maxlength="80" placeholder="As shown on ID"></div>
+            <div class="field"><label for="mobile-input">Mobile number</label><input id="mobile-input" name="mobile" type="tel" inputmode="tel" autocomplete="tel" required minlength="10" maxlength="20" placeholder="10-digit Indian number (defaults to +91)"></div>
+            <div class="field"><label for="emergency-contact-input">Emergency contact number</label><input id="emergency-contact-input" name="emergency_contact" type="tel" inputmode="tel" autocomplete="tel" required minlength="10" maxlength="20" placeholder="10-digit Indian number"></div>
+            <div class="field" id="emergency-relationship-field"><label for="emergency-relationship-input">Relationship to emergency contact</label><input id="emergency-relationship-input" name="emergency_contact_relationship" required maxlength="80" placeholder="e.g. Parent, spouse, friend"></div>
+            <div class="field"><label for="aadhaar-input">Aadhaar number</label><input id="aadhaar-input" name="aadhaar" type="text" inputmode="numeric" pattern="[0-9 ]{12,14}" required maxlength="14" autocomplete="off" placeholder="12 digits"><div class="field-help">Full Aadhaar is visible only in resident details after saving.</div></div>
+            <div class="field"><label for="purpose-of-stay-input">Purpose of stay</label><select id="purpose-of-stay-input" name="purpose_of_stay" required><option value="" selected disabled>Choose purpose</option><option value="Work">Work</option><option value="Studies">Studies</option><option value="Other">Other</option></select></div>
+            <div class="field" id="purpose-other-field" hidden><label for="purpose-other-input">Please describe</label><input id="purpose-other-input" name="purpose_other" maxlength="120" placeholder="Briefly describe your purpose"></div>
+            <div class="field full"><label for="office-address-input">Workplace/college address</label><input id="office-address-input" name="office_address" type="text" required maxlength="300" autocomplete="street-address" placeholder="Workplace or college address"></div>
+            <div class="field"><label for="room-select">Assign room</label><select id="room-select" name="room" required></select></div>
+            <div class="field"><label for="bed-select">Assign bed</label><select id="bed-select" name="bed_number" required></select></div>
+            <div class="field"><label for="checkin-input">Joining date</label><input id="checkin-input" name="joining_date" type="date" required></div>
+            <div class="field"><label for="payment-date">Next payment date</label><input id="payment-date" name="payment_due_date" type="date" readonly aria-describedby="payment-date-help"><div class="field-help" id="payment-date-help">One month after joining; moves to month-end when needed.</div></div>
+            <div class="field"><label for="payment-status">Payment status</label><select id="payment-status" name="payment_status" required><option value="" selected disabled>Select status</option><option value="paid">Paid</option><option value="unpaid">Unpaid</option></select></div>
+            <div class="field" id="amount-due-field" hidden><label for="amount-due">Balance due <span>(INR)</span></label><input id="amount-due" name="amount_due" type="number" min="0.01" max="1000000" step="0.01" placeholder="Amount outstanding"><div class="field-help">This amount is included in the WhatsApp reminder.</div></div>
+            <div class="field"><label for="person-photo">Person photo</label><input id="person-photo" name="person_photo" type="file" accept="image/*" required><div class="field-help">Required image file, up to 5 MB.</div></div>
+            <div class="field"><label for="aadhaar-photo">Aadhaar photo</label><input id="aadhaar-photo" name="aadhaar_photo" type="file" accept="image/*" required><div class="field-help">Required image file, up to 5 MB.</div></div>
+            <div class="field full"><label class="consent"><input name="whatsapp_opt_in" type="checkbox" value="true"><span>Resident has agreed to receive hostel announcements and updates via WhatsApp. Optional; they can opt out later.</span></label></div>
+            <div class="field full sensitive-note">Aadhaar and uploaded photos are encrypted and visible only to authorized hostel staff.</div>
+          </div>
+          <div class="form-footer"><span class="form-footer-note">All resident details and both photos are required. WhatsApp opt-in is voluntary.</span><div class="footer-actions"><button class="cancel-button" type="button" data-close>Cancel</button><button class="primary-button" type="submit">Complete check-in</button></div></div>
+        </div>
+      </form>
+    </section>
+  </div>
+  <div class="modal-backdrop" id="resident-details-modal" hidden>
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="resident-details-title">
+      <div class="modal-head"><div><h2 id="resident-details-title">Resident details</h2><p>Resident information and assigned stay.</p></div><button class="close-button" type="button" data-close-resident-details aria-label="Close resident details">×</button></div>
+      <div class="form-body"><dl class="resident-details-grid" id="resident-details-content"></dl><div id="resident-document-uploads"></div></div>
+    </section>
+  </div>
+  <div class="modal-backdrop" id="room-charges-modal" hidden>
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="room-charges-title">
+      <div class="modal-head"><div><h2 id="room-charges-title">Room type charges</h2><p>Set monthly rates by sharing capacity and AC type. Add sharing above 6 as needed; new rooms use the matching rate.</p></div><button class="close-button" type="button" data-close-room-charges aria-label="Close room type charges">×</button></div>
+      <div class="room-charges-list" id="room-charges-list"><div class="table-empty">Room charges load with your hostel layout.</div></div>
+    </section>
+  </div>
+  <div class="toast" id="toast" role="status" hidden></div>
