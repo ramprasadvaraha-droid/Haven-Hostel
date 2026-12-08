@@ -24,6 +24,10 @@ The public landing page links to separate Employer and Hostel Owner portals. The
 
 The employer dashboard tracks platform subscription invoices by owner and billing month, including pending and received amounts. Resident payment counts and balances remain owner-scoped in the Hostel Owner dashboard. Subscription invoices are recorded manually by an employer; recording one does not initiate a payment transaction.
 
+## Install Haven Hostel on a phone
+
+Haven can be installed as a Progressive Web App (PWA) from <https://havenhostels.arvzen.com> without publishing to an app store or creating a developer account. On Android, open the landing page and choose **Install Haven Hostel app** or use the browser menu's install option. On iPhone or iPad, open the site in Safari, tap **Share**, then **Add to Home Screen**. Users still need an internet connection and their normal Haven sign-in. The app does not cache API responses, resident records, or documents for offline use.
+
 The direct **Residents → Add resident** form requires all resident details and both photos; WhatsApp opt-in remains voluntary. The full Aadhaar number is available in the authorized resident details view opened by clicking a resident’s name, and is not included in the resident list response.
 
 The Residents list loads 50 records per page; its search filters the currently loaded page. Active resident pages and occupancy summaries use tenant-scoped indexes.

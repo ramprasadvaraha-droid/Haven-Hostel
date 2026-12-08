@@ -147,8 +147,32 @@ def test_auth_pages_are_separate_routes(logged_in_client, path: str, page_name: 
     assert f'data-auth-page="{page_name}"' in response.text
     assert f'data-auth-page="{page_name}"' in vercel_response.text
     assert f'id="{form_id}"' in response.text
+    assert '/manifest.webmanifest' in response.text
     assert '/static/auth.css' in response.text
     assert '/static/auth.js' in response.text
+
+
+def test_pwa_manifest_and_icons_are_served(logged_in_client):
+    client, _ = logged_in_client
+
+    manifest_response = client.get("/manifest.webmanifest")
+
+    assert manifest_response.status_code == 200
+    assert manifest_response.headers["content-type"].startswith("application/manifest+json")
+    manifest = manifest_response.json()
+    assert manifest["name"] == "Haven Hostel"
+    assert manifest["start_url"] == "/"
+    assert manifest["scope"] == "/"
+    assert manifest["display"] == "standalone"
+    for path, size in (
+        ("/static/app-icon-192.png", (192, 192)),
+        ("/static/app-icon-512.png", (512, 512)),
+        ("/static/apple-touch-icon.png", (180, 180)),
+    ):
+        icon_response = client.get(path)
+        assert icon_response.status_code == 200
+        assert icon_response.headers["content-type"].startswith("image/png")
+        assert Image.open(BytesIO(icon_response.content)).size == size
 
 
 def test_vercel_rewrites_auth_routes_to_fastapi_pages():
@@ -156,6 +180,7 @@ def test_vercel_rewrites_auth_routes_to_fastapi_pages():
     rewrites = {rewrite["source"]: rewrite["destination"] for rewrite in vercel_config["rewrites"]}
 
     assert rewrites == {
+        "/manifest.webmanifest": "/api/pages/manifest.webmanifest",
         "/owner/sign-in": "/api/pages/owner/sign-in",
         "/owner/setup": "/api/pages/owner/setup",
         "/platform/sign-in": "/api/pages/platform/sign-in",
@@ -171,6 +196,7 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
     response = client.get("/")
 
     assert response.status_code == 200
+    assert 'href="/manifest.webmanifest"' in response.text
     assert 'href="/owner/sign-in"' in response.text
     assert 'href="/platform/sign-in"' in response.text
     for embedded_form in (

@@ -27,6 +27,7 @@
   let layoutEditHostelId = '';
   let platformSetupDraft = { hostelId: '', step: 1, rooms: [] };
   let toastTimer;
+  let deferredInstallPrompt = null;
 
   function updateJoinConditionalFields() {
     emergencyRelationshipField.hidden = false;
@@ -2079,6 +2080,45 @@
     } catch {
       showLanding();
     }
+  }
+
+  const installAppButton = $('#install-app-button');
+  if (installAppButton) {
+    const installedAsApp = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+    installAppButton.hidden = installedAsApp;
+    window.addEventListener('beforeinstallprompt', event => {
+      event.preventDefault();
+      deferredInstallPrompt = event;
+    });
+    window.addEventListener('appinstalled', () => {
+      deferredInstallPrompt = null;
+      installAppButton.hidden = true;
+      showToast('Haven Hostel was added to your device.');
+    });
+    installAppButton.addEventListener('click', async () => {
+      if (!deferredInstallPrompt) {
+        const isAppleTouchDevice = /iphone|ipad|ipod/i.test(navigator.userAgent)
+          || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+        showToast(isAppleTouchDevice
+          ? 'In Safari, tap Share, then Add to Home Screen.'
+          : 'Open your browser menu and choose Install app or Add to Home Screen.');
+        return;
+      }
+      const installPrompt = deferredInstallPrompt;
+      deferredInstallPrompt = null;
+      try {
+        await installPrompt.prompt();
+        const result = await installPrompt.userChoice;
+        if (result.outcome === 'accepted') {
+          installAppButton.hidden = true;
+          showToast('Haven Hostel was added to your device.');
+        } else {
+          showToast('You can install Haven Hostel later from your browser menu.');
+        }
+      } catch (error) {
+        showToast(error.message || 'Could not start installation. Try your browser menu.');
+      }
+    });
   }
 
   $('#today-date').textContent = new Intl.DateTimeFormat('en-IN', {

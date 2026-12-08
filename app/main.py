@@ -326,6 +326,16 @@ def index() -> FileResponse:
     return FileResponse(config.ROOT_DIR / "index.html", media_type="text/html")
 
 
+@app.get("/manifest.webmanifest")
+@app.get("/api/pages/manifest.webmanifest", include_in_schema=False)
+def web_app_manifest() -> FileResponse:
+    return FileResponse(
+        config.ROOT_DIR / "manifest.webmanifest",
+        media_type="application/manifest+json",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
 def _auth_page(filename: str) -> FileResponse:
     return FileResponse(
         config.ROOT_DIR / "static" / filename,
