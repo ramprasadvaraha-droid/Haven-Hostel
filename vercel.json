@@ -15,6 +15,10 @@
       "destination": "/api/pages/manifest.webmanifest"
     },
     {
+      "source": "/privacy-policy",
+      "destination": "/api/pages/privacy-policy"
+    },
+    {
       "source": "/owner/sign-in",
       "destination": "/api/pages/owner/sign-in"
     },

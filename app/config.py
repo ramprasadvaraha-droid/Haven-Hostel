@@ -7,13 +7,19 @@ from app.setup import ensure_environment_file
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 VERCEL_DEPLOYMENT = os.environ.get("VERCEL", "").lower() == "1"
-environment_files = (
-    (".env.production.local", ".env.local", ".env")
-    if VERCEL_DEPLOYMENT
-    else (".env.local", ".env")
-)
-for environment_file in environment_files:
-    load_dotenv(ROOT_DIR / environment_file, override=True)
+
+
+def _load_environment_files(root_dir: Path, vercel_deployment: bool) -> None:
+    environment_files = (
+        (".env.production.local", ".env.local", ".env")
+        if vercel_deployment
+        else (".env.local", ".env")
+    )
+    for environment_file in environment_files:
+        load_dotenv(root_dir / environment_file, override=False)
+
+
+_load_environment_files(ROOT_DIR, VERCEL_DEPLOYMENT)
 
 DEFAULT_DATA_DIR = Path("/tmp/hostel-data") if VERCEL_DEPLOYMENT else ROOT_DIR / "data"
 DATA_DIR = Path(os.environ.get("HOSTEL_DATA_DIR", DEFAULT_DATA_DIR)).resolve()

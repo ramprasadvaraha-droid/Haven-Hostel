@@ -354,6 +354,16 @@ def web_app_manifest() -> FileResponse:
     )
 
 
+@app.get("/privacy-policy")
+@app.get("/api/pages/privacy-policy", include_in_schema=False)
+def privacy_policy_page() -> FileResponse:
+    return FileResponse(
+        config.ROOT_DIR / "static" / "privacy-policy.html",
+        media_type="text/html",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
 def _auth_page(filename: str) -> FileResponse:
     return FileResponse(
         config.ROOT_DIR / "static" / filename,

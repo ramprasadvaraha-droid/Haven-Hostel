@@ -18,7 +18,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 Each admin owns a separate hostel workspace. Staff accounts created by an admin share only that admin's workspace; separate admin accounts cannot see each other's residents, rooms, documents, or audit history. On upgrade, existing data stays together under the current primary admin. To create additional independent owners, use `python -m app.manage create-admin`. To create a warden from the trusted host when there is more than one owner, specify `--owner ADMIN_USERNAME`.
 
-The main page is assembled from Jinja templates in `templates/partials/`; its stylesheet and behavior are in `static/app.css` and `static/app.js`. Both the local root route and the Vercel `/` rewrite render the same template.
+The main page is assembled from Jinja templates in `templates/partials/`; its stylesheet and behavior are in `static/app.css` and `static/app.js`. Both the local root route and the Vercel `/` rewrite render the same template. The public privacy policy is available at `/privacy-policy`.
 
 ## Employer and owner portals
 
@@ -56,7 +56,7 @@ New admin and staff passwords must be at least 8 characters and include an upper
 
 ## WhatsApp bookings and vacancy QR
 
-Set `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, and `WHATSAPP_BUSINESS_NUMBER` in the local `.env` and the Vercel project environment. Configure the Meta WhatsApp webhook callback as `https://YOUR_DOMAIN/api/webhook/whatsapp` and subscribe it to message events; the legacy `/api/webhook` path uses the same verification and signature checks. Keep all tokens and secrets server-side. The webhook validates Meta's `X-Hub-Signature-256` before processing messages.
+Set `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, and `WHATSAPP_BUSINESS_NUMBER` in the local `.env` and the Vercel project environment. Vercel environment variables take precedence over dotenv files; if using dotenv files on Vercel, `.env.production.local` takes precedence over `.env.local`, then `.env`. Configure the Meta WhatsApp webhook callback as `https://YOUR_DOMAIN/api/webhook/whatsapp` and subscribe it to message events; the legacy `/api/webhook` path uses the same verification and signature checks. Keep all tokens and secrets server-side. The webhook validates Meta's `X-Hub-Signature-256` before processing messages.
 
 Set monthly room rents in **Rooms** before using budget-based matching; legacy rooms migrate with an unset rent of zero. The owner dashboard's **Vacancy QR** page generates a hostel-specific WhatsApp link on demand. Guests first receive the available sharing sizes and their monthly prices; after choosing a sharing size, they see up to five matching rooms. Its PNG is streamed from `/api/qr/{hostel_id}` and downloaded from the dashboard rather than written into the deployed filesystem, which is ephemeral on Vercel. The QR route requires an authenticated admin session.
 

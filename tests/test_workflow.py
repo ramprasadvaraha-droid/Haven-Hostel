@@ -35,6 +35,30 @@ def make_test_png(color: tuple[int, int, int], size: tuple[int, int] = (2, 2)) -
     return output.getvalue()
 
 
+def test_environment_file_priority_preserves_deployment_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / ".env.production.local").write_text(
+        "WHATSAPP_ACCESS_TOKEN=production-file\nWHATSAPP_VERIFY_TOKEN=production-file\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".env.local").write_text(
+        "WHATSAPP_ACCESS_TOKEN=local-file\nWHATSAPP_VERIFY_TOKEN=local-file\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text(
+        "WHATSAPP_ACCESS_TOKEN=base-file\nWHATSAPP_VERIFY_TOKEN=base-file\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("WHATSAPP_ACCESS_TOKEN", raising=False)
+    monkeypatch.setenv("WHATSAPP_VERIFY_TOKEN", "vercel-environment")
+
+    config._load_environment_files(tmp_path, vercel_deployment=True)
+
+    assert os.environ["WHATSAPP_ACCESS_TOKEN"] == "production-file"
+    assert os.environ["WHATSAPP_VERIFY_TOKEN"] == "vercel-environment"
+
+
 PERSON_PNG = make_test_png((72, 112, 82))
 AADHAAR_PNG = make_test_png((112, 82, 72))
 ADMIN_PASSWORD = "test-only-strong-password"
@@ -175,6 +199,19 @@ def test_pwa_manifest_and_icons_are_served(logged_in_client):
         assert Image.open(BytesIO(icon_response.content)).size == size
 
 
+def test_privacy_policy_is_available_on_public_and_vercel_routes(logged_in_client):
+    client, _ = logged_in_client
+
+    for path in ("/privacy-policy", "/api/pages/privacy-policy"):
+        response = client.get(path)
+
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/html")
+        assert "Privacy Policy" in response.text
+        assert "hello@arvzen.com" in response.text
+        assert "WhatsApp" in response.text
+
+
 def test_vercel_rewrites_auth_routes_to_fastapi_pages():
     vercel_config = json.loads((config.ROOT_DIR / "vercel.json").read_text(encoding="utf-8"))
     rewrites = {rewrite["source"]: rewrite["destination"] for rewrite in vercel_config["rewrites"]}
@@ -184,6 +221,7 @@ def test_vercel_rewrites_auth_routes_to_fastapi_pages():
     assert rewrites == {
         "/": "/api/index",
         "/manifest.webmanifest": "/api/pages/manifest.webmanifest",
+        "/privacy-policy": "/api/pages/privacy-policy",
         "/owner/sign-in": "/api/pages/owner/sign-in",
         "/owner/setup": "/api/pages/owner/setup",
         "/platform/sign-in": "/api/pages/platform/sign-in",
@@ -209,6 +247,7 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
     assert stylesheet.status_code == 200
     assert stylesheet.headers["content-type"].startswith("text/css")
     assert 'href="/manifest.webmanifest"' in response.text
+    assert 'href="/privacy-policy"' in response.text
     assert 'href="/owner/sign-in"' in response.text
     assert 'href="/platform/sign-in"' in response.text
     for embedded_form in (
