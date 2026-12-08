@@ -1718,6 +1718,54 @@ def test_joiner_registration_invite_can_be_revoked(logged_in_client):
     assert client.get(f"/api/join/{token}").status_code == 410
 
 
+def test_staff_csrf_tokens_are_encrypted_and_legacy_values_are_upgraded(logged_in_client):
+    client, csrf = logged_in_client
+    with database.read_connection() as connection:
+        stored = connection.execute(
+            "SELECT csrf_token FROM sessions WHERE staff_id = ?",
+            ("admin-id",),
+        ).fetchone()["csrf_token"]
+    assert stored.startswith("fernet:")
+    assert stored != csrf
+    assert client.get("/api/session").json()["csrf_token"] == csrf
+
+    with database.transaction() as connection:
+        connection.execute("UPDATE sessions SET csrf_token = ? WHERE staff_id = ?", (csrf, "admin-id"))
+    assert client.get("/api/session").json()["csrf_token"] == csrf
+    with database.read_connection() as connection:
+        upgraded = connection.execute(
+            "SELECT csrf_token FROM sessions WHERE staff_id = ?",
+            ("admin-id",),
+        ).fetchone()["csrf_token"]
+    assert upgraded.startswith("fernet:")
+
+
+def test_platform_csrf_tokens_are_encrypted_and_legacy_values_are_upgraded(logged_in_client):
+    client, _ = logged_in_client
+    csrf = login_platform(client)
+    with database.read_connection() as connection:
+        stored = connection.execute(
+            "SELECT csrf_token FROM platform_sessions WHERE account_id = ?",
+            ("platform-admin",),
+        ).fetchone()["csrf_token"]
+    assert stored.startswith("fernet:")
+    assert stored != csrf
+    assert client.get("/api/platform/session").json()["csrf_token"] == csrf
+
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE platform_sessions SET csrf_token = ? WHERE account_id = ?",
+            (csrf, "platform-admin"),
+        )
+    assert client.get("/api/platform/session").json()["csrf_token"] == csrf
+    with database.read_connection() as connection:
+        upgraded = connection.execute(
+            "SELECT csrf_token FROM platform_sessions WHERE account_id = ?",
+            ("platform-admin",),
+        ).fetchone()["csrf_token"]
+    assert upgraded.startswith("fernet:")
+
+
 def test_staff_roles_and_csrf_are_enforced(logged_in_client):
     client, csrf = logged_in_client
     admin_headers = {"X-CSRF-Token": csrf}

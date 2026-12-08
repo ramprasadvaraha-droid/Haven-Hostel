@@ -57,6 +57,16 @@ def hash_session_token(token: str) -> str:
     return hashlib.sha256(token.encode("ascii")).hexdigest()
 
 
+def encrypt_csrf_token(token: str) -> str:
+    return f"fernet:{encrypt_text(token)}"
+
+
+def decrypt_csrf_token(value: str) -> tuple[str, bool]:
+    if not value.startswith("fernet:"):
+        return value, True
+    return decrypt_text(value.removeprefix("fernet:")), False
+
+
 def hash_address(address: str) -> str:
     key = encryption_key()
     return hmac.new(key, address.encode("utf-8"), hashlib.sha256).hexdigest()

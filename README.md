@@ -68,6 +68,8 @@ Admins can read the audit log and manage staff. Admins and wardens can manage re
 
 Names, mobile numbers, emergency-contact numbers and relationships, purpose of stay, workplace/college addresses, and Aadhaar numbers are Fernet-encrypted before they are written to the database. Aadhaar is optional and the API returns only its last four digits. Uploaded JPEG, PNG, and WebP images are decoded and format-checked, limited to 12 megapixels and 5 MB, re-encoded to remove embedded metadata, encrypted before storage, and only downloadable to authenticated staff. Downloads are audited and sent as attachments with no-store headers. Audit records never include Aadhaar values, passwords, or document contents.
 
+Account passwords and password-reset codes are Argon2-hashed; session cookies are stored as SHA-256 hashes, and CSRF tokens are Fernet-encrypted in the database. Existing plaintext CSRF values are encrypted when their session is next used. API, database, SMTP, WhatsApp, Blob, cron, and encryption-key environment variables are not encrypted by the app: the runtime needs their plaintext values to use them, so hosting providers may access them. Even if a provider secret store encrypts values at rest, it cannot hide values from the provider while the app uses them.
+
 SQLite also contains operational metadata such as room/bed assignment, dates, and payment balances; it is not a SQLCipher-encrypted database. Protect the host volume with OS/disk encryption, restrict access to the service account, use HTTPS, and keep the encryption key separate from backups in production. Losing the encryption key makes resident identifiers, documents, and encrypted backups unrecoverable.
 
 ## Backups

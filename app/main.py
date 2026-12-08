@@ -30,8 +30,20 @@ from urllib.parse import quote, urlparse
 
 from app import config, database
 from app.backup import create_backup
-from app.security import decrypt_text, encrypt_bytes, encrypt_text, hash_address, hash_password, password_policy_error
-from app.security import hash_session_token, new_token, password_hasher, verify_password
+from app.security import (
+    decrypt_csrf_token,
+    decrypt_text,
+    encrypt_bytes,
+    encrypt_csrf_token,
+    encrypt_text,
+    hash_address,
+    hash_password,
+    hash_session_token,
+    new_token,
+    password_hasher,
+    password_policy_error,
+    verify_password,
+)
 from app.storage import (
     document_storage_ready,
     read_document,
@@ -514,7 +526,7 @@ def setup_admin(payload: InitialAdminRequest, request: Request, response: Respon
                 "INSERT INTO sessions (token_hash, csrf_token, staff_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
                 (
                     hash_session_token(session_token),
-                    csrf_token,
+                    encrypt_csrf_token(csrf_token),
                     staff_id,
                     (now + timedelta(hours=config.SESSION_HOURS)).isoformat(),
                     now.isoformat(),
@@ -540,15 +552,23 @@ def current_staff(request: Request) -> dict[str, str]:
     if not raw_token:
         raise HTTPException(status_code=401, detail="Sign in to continue.")
     now = datetime.now(timezone.utc).isoformat()
+    token_hash = hash_session_token(raw_token)
     with database.read_connection() as connection:
         row = connection.execute(
             "SELECT s.id, s.owner_id, s.username, s.role, s.active, ss.csrf_token, ss.expires_at "
             "FROM sessions ss JOIN staff s ON s.id = ss.staff_id WHERE ss.token_hash = ?",
-            (hash_session_token(raw_token),),
+            (token_hash,),
         ).fetchone()
     if not row or not row["active"] or row["expires_at"] <= now:
         raise HTTPException(status_code=401, detail="Your session has expired. Sign in again.")
-    request.state.csrf_token = row["csrf_token"]
+    csrf_token, needs_encryption = decrypt_csrf_token(row["csrf_token"])
+    if needs_encryption:
+        with database.transaction() as connection:
+            connection.execute(
+                "UPDATE sessions SET csrf_token = ? WHERE token_hash = ? AND csrf_token = ?",
+                (encrypt_csrf_token(csrf_token), token_hash, row["csrf_token"]),
+            )
+    request.state.csrf_token = csrf_token
     return {
         "id": row["id"],
         "owner_id": row["owner_id"],
@@ -602,7 +622,14 @@ def current_platform_user(request: Request) -> dict[str, str]:
         ).fetchone()
     if not row or not row["active"] or row["expires_at"] <= now:
         raise HTTPException(status_code=401, detail="Your employer session has expired. Sign in again.")
-    request.state.platform_csrf_token = row["csrf_token"]
+    csrf_token, needs_encryption = decrypt_csrf_token(row["csrf_token"])
+    if needs_encryption:
+        with database.transaction() as connection:
+            connection.execute(
+                "UPDATE platform_sessions SET csrf_token = ? WHERE token_hash = ? AND csrf_token = ?",
+                (encrypt_csrf_token(csrf_token), hash_session_token(raw_token), row["csrf_token"]),
+            )
+    request.state.platform_csrf_token = csrf_token
     return {"id": row["id"], "username": row["username"], "role": "developer"}
 
 
@@ -650,7 +677,7 @@ def platform_login(payload: PlatformLoginRequest, request: Request, response: Re
             "VALUES (?, ?, ?, ?, ?)",
             (
                 hash_session_token(token),
-                csrf_token,
+                encrypt_csrf_token(csrf_token),
                 account["id"],
                 (now + timedelta(hours=config.SESSION_HOURS)).isoformat(),
                 now.isoformat(),
@@ -897,7 +924,7 @@ def login(payload: LoginRequest, request: Request, response: Response) -> dict[s
     with database.transaction() as connection:
         connection.execute(
             "INSERT INTO sessions (token_hash, csrf_token, staff_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
-            (hash_session_token(token), csrf_token, row["id"], expires_at, now.isoformat()),
+            (hash_session_token(token), encrypt_csrf_token(csrf_token), row["id"], expires_at, now.isoformat()),
         )
         connection.execute(
             "INSERT INTO login_attempts (username, address_hash, succeeded, attempted_at) VALUES (?, ?, 1, ?)",
