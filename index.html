@@ -775,7 +775,7 @@
       </section>
 
       <section class="page-view" id="residents-view" hidden>
-        <div class="heading-row"><div><p class="eyebrow">Residents</p><h1>Residents</h1><div class="date">View current stays and manage check-ins and check-outs.</div></div><div class="heading-actions"><button class="secondary-button" id="send-payment-reminders" type="button" data-admin-only>Send reminders</button><button class="primary-button open-join" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14" stroke-linecap="round"/></svg> Add resident</button></div></div>
+        <div class="heading-row"><div><p class="eyebrow">Residents</p><h1>Residents</h1><div class="date">View current stays and manage check-ins and check-outs.</div></div><div class="heading-actions"><button class="secondary-button" id="send-payment-reminders" type="button" data-admin-only>Send reminders</button><button class="secondary-button" id="open-exited-residents" type="button">Exited residents</button><button class="primary-button open-join" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14" stroke-linecap="round"/></svg> Add resident</button></div></div>
         <section class="section" id="roster-import-section" hidden aria-labelledby="roster-import-title">
           <div class="section-head"><div><h2 class="section-title" id="roster-import-title">Import existing residents</h2><div class="section-subtitle">Import an existing paper roster once for each hostel.</div></div></div>
           <p class="field-help">OCR runs in this browser on your device. The scan and recognized text are not uploaded. Only the rows you review and confirm are sent to this hostel.</p>
@@ -794,6 +794,9 @@
         </section>
         <section class="section">
           <div class="section-head"><div><h2 class="section-title">Current residents</h2><div class="section-subtitle" id="resident-count-all">No active residents</div></div><div class="table-tools"><div class="search-wrap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5" stroke-linecap="round"/></svg><input class="search" id="resident-search-all" type="search" placeholder="Search this page" aria-label="Search residents on this page"></div></div></div><div id="resident-table-all"></div><div class="resident-pagination" id="resident-pagination" aria-live="polite"></div>
+        </section>
+        <section class="section" id="exited-residents-section" hidden>
+          <div class="section-head"><div><h2 class="section-title">Exited residents</h2><div class="section-subtitle" id="exited-resident-count">Search checked-out records</div></div><div class="table-tools"><div class="search-wrap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5" stroke-linecap="round"/></svg><input class="search" id="exited-resident-search" type="search" placeholder="Search name or mobile" aria-label="Search exited residents"></div></div></div><div id="exited-resident-table"></div><div class="resident-pagination" id="exited-resident-pagination" aria-live="polite"></div>
         </section>
       </section>
 

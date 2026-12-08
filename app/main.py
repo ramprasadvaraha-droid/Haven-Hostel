@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from urllib.parse import quote, urlparse
@@ -50,6 +50,13 @@ PUBLIC_BOOKING_IP_RATE_LIMIT = 10
 PUBLIC_BOOKING_PHONE_RATE_LIMIT = 3
 PUBLIC_BOOKING_MAX_ACTIVE_PER_IP = 5
 PUBLIC_BOOKING_MAX_ACTIVE_PER_PHONE = 1
+PUBLIC_VACANCY_RATE_WINDOW = timedelta(minutes=1)
+PUBLIC_VACANCY_RATE_LIMIT = 60
+PUBLIC_REGISTRATION_VIEW_RATE_WINDOW = timedelta(minutes=1)
+PUBLIC_REGISTRATION_VIEW_RATE_LIMIT = 60
+PUBLIC_REGISTRATION_SUBMIT_RATE_WINDOW = timedelta(minutes=15)
+PUBLIC_REGISTRATION_SUBMIT_RATE_LIMIT = 10
+MAX_WHATSAPP_WEBHOOK_BYTES = 1024 * 1024
 MAX_IMAGE_PIXELS = 12_000_000
 
 
@@ -266,7 +273,34 @@ def validate_vercel_configuration() -> None:
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
-    response = await call_next(request)
+    rate_limit = _public_endpoint_rate_limit(request)
+    if rate_limit:
+        scope, window, limit = rate_limit
+        try:
+            ip_hash = _public_request_ip_hash(request, f"public-api:{scope}")
+            retry_after = await asyncio.to_thread(
+                _consume_public_ip_rate_limit,
+                ip_hash,
+                window,
+                limit,
+            )
+        except HTTPException as error:
+            response = JSONResponse(
+                status_code=error.status_code,
+                content={"detail": error.detail},
+                headers=error.headers,
+            )
+        else:
+            if retry_after is None:
+                response = await call_next(request)
+            else:
+                response = JSONResponse(
+                    status_code=429,
+                    content={"detail": "Too many requests. Please try again later."},
+                    headers={"Retry-After": str(retry_after)},
+                )
+    else:
+        response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
@@ -350,6 +384,28 @@ def run_scheduled_backup(request: Request) -> dict[str, str]:
     create_backup()
     logger.info("Scheduled encrypted Postgres backup completed and verified.")
     return {"status": "ok"}
+
+
+@app.get("/api/cron/payment-reminders")
+async def run_scheduled_payment_reminders(request: Request) -> dict[str, object]:
+    authorize_cron_request(request)
+    result = await _dispatch_whatsapp_payment_reminders(None, None)
+    if result["failed_count"]:
+        logger.error(
+            "Scheduled WhatsApp payment reminders had %s delivery failure(s).",
+            result["failed_count"],
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Some payment reminders could not be sent; check the application logs.",
+        )
+    return {
+        "status": "ok",
+        "eligible_count": result["eligible_count"],
+        "sent_count": result["sent_count"],
+        "skipped_count": result["skipped_count"],
+        "failed_count": result["failed_count"],
+    }
 
 
 def is_loopback_request(request: Request) -> bool:
@@ -958,6 +1014,7 @@ def serialize_resident(row: sqlite3.Row, documents: list[dict[str, str]]) -> dic
         "amount_due_paise": row["amount_due_paise"],
         "whatsapp_opt_in": bool(row["whatsapp_opt_in"]),
         "terms_accepted_at": row["terms_accepted_at"],
+        "checked_out_at": row["checked_out_at"],
         "documents": documents,
     }
 
@@ -1276,6 +1333,74 @@ def list_residents(
         return {"residents": residents, "pagination": pagination}
 
 
+@app.get("/api/residents/checked-out")
+def list_checked_out_residents(
+    search: str = Query(default="", max_length=100),
+    limit: int = Query(default=RESIDENT_PAGE_SIZE, ge=1, le=RESIDENT_PAGE_MAX),
+    offset: int = Query(default=0, ge=0),
+    staff: dict[str, str] = Depends(current_staff),
+) -> dict[str, object]:
+    search_value = search.strip().lower()
+    with database.read_connection() as connection:
+        rows = connection.execute(
+            "SELECT resident.*, room.room_number, floor.floor_number, hostel.id AS hostel_id, "
+            "hostel.name AS hostel_name, "
+            "(SELECT MAX(application.terms_accepted_at) FROM registration_applications application "
+            "WHERE application.resident_id = resident.id) AS terms_accepted_at "
+            "FROM residents resident "
+            "JOIN rooms room ON room.id = resident.room_id "
+            "JOIN floors floor ON floor.id = room.floor_id "
+            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE resident.checked_out_at IS NOT NULL "
+            "AND resident.owner_id = ? AND hostel.owner_id = ? "
+            "ORDER BY resident.checked_out_at DESC, resident.created_at DESC, resident.id DESC",
+            (staff["owner_id"], staff["owner_id"]),
+        ).fetchall()
+        documents_by_resident: dict[str, list[dict[str, str]]] = {}
+        if rows:
+            placeholders = ", ".join("?" for _ in rows)
+            document_rows = connection.execute(
+                "SELECT id, resident_id, kind FROM documents "
+                f"WHERE resident_id IN ({placeholders}) "
+                "ORDER BY CASE kind WHEN 'person_photo' THEN 0 ELSE 1 END",
+                tuple(row["id"] for row in rows),
+            ).fetchall()
+            for document in document_rows:
+                documents_by_resident.setdefault(document["resident_id"], []).append(
+                    {
+                        "kind": document["kind"],
+                        "url": f"/api/documents/{document['id']}",
+                        "preview_url": f"/api/documents/{document['id']}?inline=true",
+                    }
+                )
+
+    matches = []
+    for row in rows:
+        resident = serialize_resident(row, documents_by_resident.get(row["id"], []))
+        if not search_value:
+            matches.append(resident)
+            continue
+        searchable = " ".join(
+            str(resident[field]).lower()
+            for field in ("name", "mobile", "room", "hostel_name")
+        )
+        if search_value in searchable:
+            matches.append(resident)
+
+    total = len(matches)
+    max_offset = ((total - 1) // limit) * limit if total else 0
+    offset = min(offset, max_offset)
+    residents = matches[offset:offset + limit]
+    pagination = {
+        "limit": limit,
+        "offset": offset,
+        "total": total,
+        "has_previous": offset > 0,
+        "has_next": offset + len(residents) < total,
+    }
+    return {"residents": residents, "pagination": pagination}
+
+
 @app.get("/api/residents/{resident_id}")
 def resident_details(
     resident_id: str,
@@ -1289,11 +1414,11 @@ def resident_details(
             "WHERE application.resident_id = resident.id) AS terms_accepted_at "
             "FROM residents resident JOIN rooms room ON room.id = resident.room_id "
             "JOIN floors floor ON floor.id = room.floor_id JOIN hostels hostel ON hostel.id = floor.hostel_id "
-            "WHERE resident.id = ? AND resident.checked_out_at IS NULL AND hostel.owner_id = ?",
+            "WHERE resident.id = ? AND hostel.owner_id = ?",
             (resident_id, staff["owner_id"]),
         ).fetchone()
         if not row:
-            raise HTTPException(status_code=404, detail="Active resident not found.")
+            raise HTTPException(status_code=404, detail="Resident not found.")
         document_rows = connection.execute(
             "SELECT id, kind FROM documents WHERE resident_id = ? "
             "ORDER BY CASE kind WHEN 'person_photo' THEN 0 ELSE 1 END",
@@ -2192,23 +2317,48 @@ def _normalize_phone(phone: str) -> str:
     return normalized
 
 
-def _public_booking_ip_hash(request: Request) -> str:
+def _public_endpoint_rate_limit(
+    request: Request,
+) -> tuple[str, timedelta, int] | None:
+    if request.method == "GET" and request.url.path == "/api/vacancy/live":
+        return "vacancy-live", PUBLIC_VACANCY_RATE_WINDOW, PUBLIC_VACANCY_RATE_LIMIT
+    if re.fullmatch(r"/api/join/[a-f0-9]{64}", request.url.path):
+        if request.method == "GET":
+            return (
+                "registration-view",
+                PUBLIC_REGISTRATION_VIEW_RATE_WINDOW,
+                PUBLIC_REGISTRATION_VIEW_RATE_LIMIT,
+            )
+        if request.method == "POST":
+            return (
+                "registration-submit",
+                PUBLIC_REGISTRATION_SUBMIT_RATE_WINDOW,
+                PUBLIC_REGISTRATION_SUBMIT_RATE_LIMIT,
+            )
+    return None
+
+
+def _public_request_ip_hash(request: Request, purpose: str) -> str:
     if config.VERCEL_DEPLOYMENT:
         supplied_ip = request.headers.get("x-vercel-forwarded-for", "")
     else:
         supplied_ip = request.client.host if request.client else ""
     if not supplied_ip:
         if config.VERCEL_DEPLOYMENT:
-            raise HTTPException(status_code=503, detail="Client IP is unavailable for booking protection.")
+            raise HTTPException(status_code=503, detail="Client IP is unavailable for request protection.")
         supplied_ip = "unknown"
     client_ip = supplied_ip.split(",", 1)[0].strip()
     try:
         client_ip = str(ipaddress.ip_address(client_ip))
     except ValueError:
         if config.VERCEL_DEPLOYMENT:
-            raise HTTPException(status_code=503, detail="Client IP is invalid for booking protection.")
+            raise HTTPException(status_code=503, detail="Client IP is invalid for request protection.")
         client_ip = client_ip or "unknown"
-    return hash_address(f"public-booking-ip:{client_ip}")
+    return hash_address(f"{purpose}:{client_ip}")
+
+
+def _public_booking_ip_hash(request: Request) -> str:
+    return _public_request_ip_hash(request, "public-booking-ip")
 
 
 def _increment_booking_rate_limit(
@@ -2234,6 +2384,31 @@ def _increment_booking_rate_limit(
     if row is None:
         raise RuntimeError("The booking rate-limit counter could not be read after it was updated.")
     return row["request_count"]
+
+
+def _consume_public_ip_rate_limit(
+    source_ip_hash: str,
+    window: timedelta,
+    limit: int,
+) -> int | None:
+    window_seconds = int(window.total_seconds())
+    window_epoch = int(datetime.now(timezone.utc).timestamp()) // window_seconds * window_seconds
+    window_start = datetime.fromtimestamp(window_epoch, timezone.utc).isoformat()
+    with database.transaction() as connection:
+        request_count = _increment_booking_rate_limit(
+            connection,
+            "ip",
+            source_ip_hash,
+            window_start,
+            limit,
+        )
+    if request_count <= limit:
+        return None
+    retry_after = max(
+        1,
+        int((datetime.fromisoformat(window_start) + window - datetime.now(timezone.utc)).total_seconds()) + 1,
+    )
+    return retry_after
 
 
 def _consume_public_booking_rate_limit(
@@ -2728,9 +2903,9 @@ def _detect_message_language(message: str) -> str:
 
 WHATSAPP_COPY = {
     "en": {
-        "vacancy": "{hostel}: {count} rooms are vacant: {rooms}. Tell me your sharing preference and monthly budget.",
-        "options": "{hostel}: these rooms match: {rooms}. Send your name and preferred visit time to reserve one.",
-        "ask_preferences": "How many sharing do you need, and what is your monthly budget in rupees?",
+        "vacancy": "{hostel}: Available monthly rates: {sharing_prices}. Which sharing do you need?",
+        "options": "{hostel}: rooms with {sharing}: {rooms}. To reserve one, send your name and preferred visit time.",
+        "ask_preferences": "Which sharing do you need? Available monthly rates: {sharing_prices}.",
         "ask_name_time": "Send your name and preferred visit time to reserve a room.",
         "ask_name": "Please send your name so I can book the visit.",
         "ask_time": "What time would you like to visit?",
@@ -2739,9 +2914,9 @@ WHATSAPP_COPY = {
         "booked": "Booking done for {time}, Room {room} reserved for 24 hours.",
     },
     "hinglish": {
-        "vacancy": "{hostel}: {count} rooms vacant hain: {rooms}. Budget aur sharing batao.",
-        "options": "{hostel}: ye rooms available hain: {rooms}. Reserve karne ke liye apna naam aur visit time bhejo.",
-        "ask_preferences": "Kitni sharing chahiye aur monthly budget kitna hai?",
+        "vacancy": "{hostel}: Monthly rates: {sharing_prices}. Aapko kitni sharing chahiye?",
+        "options": "{hostel}: {sharing} wale rooms: {rooms}. Reserve karne ke liye apna naam aur visit time bhejo.",
+        "ask_preferences": "Kaunsi sharing chahiye? Monthly rates: {sharing_prices}.",
         "ask_name_time": "Room reserve karne ke liye apna naam aur visit time bhejo.",
         "ask_name": "Booking ke liye apna naam bhejo.",
         "ask_time": "Aap kis time visit karna chahenge?",
@@ -2750,9 +2925,9 @@ WHATSAPP_COPY = {
         "booked": "{time} ke liye booking done, Room {room} 24 hours ke liye reserved hai.",
     },
     "hi": {
-        "vacancy": "{hostel}: {count} कमरे खाली हैं: {rooms}। अपनी sharing और monthly budget बताइए।",
-        "options": "{hostel}: ये कमरे उपलब्ध हैं: {rooms}। बुकिंग के लिए अपना नाम और आने का समय भेजें।",
-        "ask_preferences": "कितनी sharing चाहिए और आपका monthly budget कितना है?",
+        "vacancy": "{hostel}: मासिक किराया: {sharing_prices}। आपको कितनी sharing चाहिए?",
+        "options": "{hostel}: {sharing} वाले कमरे: {rooms}। बुकिंग के लिए अपना नाम और आने का समय भेजें।",
+        "ask_preferences": "कौन-सी sharing चाहिए? मासिक किराया: {sharing_prices}।",
         "ask_name_time": "कमरा reserve करने के लिए अपना नाम और आने का समय भेजें।",
         "ask_name": "बुकिंग के लिए अपना नाम भेजें।",
         "ask_time": "आप किस समय आना चाहेंगे?",
@@ -2761,9 +2936,9 @@ WHATSAPP_COPY = {
         "booked": "{time} के लिए booking हो गई। कमरा {room} 24 घंटे के लिए reserve है।",
     },
     "te": {
-        "vacancy": "{hostel}: {count} గదులు ఖాళీగా ఉన్నాయి: {rooms}. మీ sharing మరియు నెలవారీ budget చెప్పండి.",
-        "options": "{hostel}: సరిపోయే గదులు: {rooms}. బుక్ చేయడానికి మీ పేరు, రావాల్సిన సమయం పంపండి.",
-        "ask_preferences": "ఎన్ని sharing కావాలి? మీ నెలవారీ budget ఎంత?",
+        "vacancy": "{hostel}: నెలవారీ అద్దె: {sharing_prices}. మీకు ఎన్ని sharing కావాలి?",
+        "options": "{hostel}: {sharing} గదులు: {rooms}. బుక్ చేయడానికి మీ పేరు, రావాల్సిన సమయం పంపండి.",
+        "ask_preferences": "మీకు ఎన్ని sharing కావాలి? నెలవారీ అద్దె: {sharing_prices}.",
         "ask_name_time": "గదిని reserve చేయడానికి మీ పేరు, రావాల్సిన సమయం పంపండి.",
         "ask_name": "బుకింగ్ కోసం మీ పేరు పంపండి.",
         "ask_time": "మీరు ఏ సమయంలో రావాలనుకుంటున్నారు?",
@@ -2776,6 +2951,32 @@ WHATSAPP_COPY = {
 
 def _whatsapp_text(language: str, key: str, **values: object) -> str:
     return WHATSAPP_COPY[language][key].format(**values)
+
+
+def _whatsapp_sharing_prices(vacant_rooms: list[dict[str, object]]) -> str:
+    prices_by_share: dict[int, set[int]] = {}
+    shares_without_prices: set[int] = set()
+    for room in vacant_rooms:
+        share_count = int(room["share_count"])
+        rent = room["rent"]
+        if isinstance(rent, (int, float)) and rent > 0:
+            prices_by_share.setdefault(share_count, set()).add(int(rent))
+        else:
+            shares_without_prices.add(share_count)
+
+    price_options = []
+    for share_count in sorted(set(prices_by_share) | shares_without_prices):
+        prices = sorted(prices_by_share.get(share_count, set()))
+        if not prices:
+            price_text = "price not set"
+        elif len(prices) == 1:
+            price_text = f"Rs {prices[0]:,}/month"
+        else:
+            price_text = f"Rs {prices[0]:,}-{prices[-1]:,}/month"
+        if prices and share_count in shares_without_prices:
+            price_text += " (some rents not set)"
+        price_options.append(f"{share_count} sharing: {price_text}")
+    return "; ".join(price_options)
 
 
 def _parse_sharing(message: str) -> int | None:
@@ -2959,8 +3160,7 @@ def _payment_reminder_template_parameters(recipient: sqlite3.Row) -> list[str]:
         decrypt_text(recipient["name_ciphertext"]),
         recipient["hostel_name"],
         f"{amount:,.2f}",
-        due_date.strftime("%B %Y"),
-        due_date.strftime("%d %b %Y").lstrip("0"),
+        due_date.strftime("%d/%m/%Y"),
     ]
 
 
@@ -2991,6 +3191,7 @@ def _whatsapp_delivery_failure_reason(error: Exception) -> str:
 
 
 @app.get("/api/webhook/whatsapp")
+@app.get("/api/webhook")
 def verify_whatsapp_webhook(
     hub_mode: str | None = Query(default=None, alias="hub.mode"),
     hub_verify_token: str | None = Query(default=None, alias="hub.verify_token"),
@@ -3007,18 +3208,42 @@ def verify_whatsapp_webhook(
     raise HTTPException(status_code=403, detail="WhatsApp webhook verification failed.")
 
 
+async def _read_limited_request_body(request: Request, max_bytes: int) -> bytes:
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            declared_length = int(content_length)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from error
+        if declared_length < 0:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+        if declared_length > max_bytes:
+            raise HTTPException(status_code=413, detail="Webhook payload is too large.")
+
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > max_bytes:
+            raise HTTPException(status_code=413, detail="Webhook payload is too large.")
+        body.extend(chunk)
+    return bytes(body)
+
+
 @app.post("/api/webhook/whatsapp")
+@app.post("/api/webhook")
 async def whatsapp_webhook(request: Request) -> dict[str, str]:
     if not config.WHATSAPP_APP_SECRET:
         raise HTTPException(status_code=503, detail="WHATSAPP_APP_SECRET is not configured.")
-    raw_body = await request.body()
+    raw_body = await _read_limited_request_body(request, MAX_WHATSAPP_WEBHOOK_BYTES)
     supplied_signature = request.headers.get("x-hub-signature-256", "")
     expected_signature = "sha256=" + hmac.new(
         config.WHATSAPP_APP_SECRET.encode("utf-8"), raw_body, hashlib.sha256
     ).hexdigest()
     if not secrets.compare_digest(supplied_signature, expected_signature):
         raise HTTPException(status_code=403, detail="Invalid WhatsApp webhook signature.")
-    payload = json.loads(raw_body or b"{}")
+    try:
+        payload = json.loads(raw_body or b"{}")
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise HTTPException(status_code=400, detail="Invalid webhook JSON payload.") from error
     try:
         value = payload["entry"][0]["changes"][0]["value"]
         incoming = value["messages"][0]
@@ -3067,7 +3292,18 @@ async def whatsapp_webhook(request: Request) -> dict[str, str]:
             phone, hostel["id"], language, sharing, budget, name, visit_time
         )
 
-    if enquiry and enquiry["student_name"] and enquiry["visit_time"]:
+    if enquiry and enquiry["student_name"] and enquiry["visit_time"] and enquiry["sharing_needed"] is None:
+        with database.read_connection() as connection:
+            vacancy = _vacancy_payload(connection, hostel["id"])
+        if vacancy["vacant_list"]:
+            reply = _whatsapp_text(
+                language,
+                "ask_preferences",
+                sharing_prices=_whatsapp_sharing_prices(vacancy["vacant_list"]),
+            )
+        else:
+            reply = _whatsapp_text(language, "no_rooms")
+    elif enquiry and enquiry["student_name"] and enquiry["visit_time"]:
         try:
             booking = _reserve_booking(
                 name=decrypt_text(enquiry["student_name"]),
@@ -3082,43 +3318,52 @@ async def whatsapp_webhook(request: Request) -> dict[str, str]:
             reply = _whatsapp_text(language, "booked", time=enquiry["visit_time"], room=booking["room_no"])
         except HTTPException:
             reply = _whatsapp_text(language, "no_rooms")
-    elif sharing is not None or budget is not None:
+    elif sharing is not None:
         with database.read_connection() as connection:
             vacancy = _vacancy_payload(connection, hostel["id"])
         options = [
             room for room in vacancy["vacant_list"]
-            if (sharing is None or room["share_count"] == sharing)
+            if room["share_count"] == sharing
             and (budget is None or (room["rent"] is not None and room["rent"] <= float(budget)))
-        ][:2]
+        ][:5]
         if options:
             option_text = "; ".join(
                 f"Room {room['room_no']} ({room['sharing_type']}, "
                 f"{'Rs ' + str(int(room['rent'])) if room['rent'] is not None else 'rent not set'}, Floor {room['floor']})"
                 for room in options
             )
-            reply = _whatsapp_text(language, "options", hostel=hostel["name"], rooms=option_text)
+            reply = _whatsapp_text(
+                language,
+                "options",
+                hostel=hostel["name"],
+                sharing=f"{sharing} sharing",
+                rooms=option_text,
+            )
         else:
             reply = _whatsapp_text(language, "no_rooms")
     elif is_vacancy_request:
         with database.read_connection() as connection:
             vacancy = _vacancy_payload(connection, hostel["id"])
         if vacancy["vacant_list"]:
-            room_text = "; ".join(
-                f"Room {room['room_no']} ({room['sharing_type']}, "
-                f"{'Rs ' + str(int(room['rent'])) if room['rent'] is not None else 'rent not set'}, Floor {room['floor']})"
-                for room in vacancy["vacant_list"]
-            )
             reply = _whatsapp_text(
                 language,
                 "vacancy",
                 hostel=hostel["name"],
-                count=vacancy["vacant_count"],
-                rooms=room_text,
+                sharing_prices=_whatsapp_sharing_prices(vacancy["vacant_list"]),
             )
         else:
             reply = _whatsapp_text(language, "no_rooms")
-    elif enquiry and (enquiry["sharing_needed"] is None or enquiry["budget"] is None):
-        reply = _whatsapp_text(language, "ask_preferences")
+    elif enquiry and enquiry["sharing_needed"] is None:
+        with database.read_connection() as connection:
+            vacancy = _vacancy_payload(connection, hostel["id"])
+        if vacancy["vacant_list"]:
+            reply = _whatsapp_text(
+                language,
+                "ask_preferences",
+                sharing_prices=_whatsapp_sharing_prices(vacancy["vacant_list"]),
+            )
+        else:
+            reply = _whatsapp_text(language, "no_rooms")
     elif enquiry and not enquiry["student_name"]:
         reply = _whatsapp_text(language, "ask_name")
     elif enquiry and not enquiry["visit_time"]:
@@ -4118,11 +4363,15 @@ def whatsapp_broadcast_status(staff: dict[str, str] = Depends(require_admin_read
         broadcast_missing.append("WhatsApp Cloud API credentials")
     if not config.WHATSAPP_BROADCAST_TEMPLATE:
         broadcast_missing.append("an approved WhatsApp broadcast template")
+    if not config.WHATSAPP_BROADCAST_LANGUAGE:
+        broadcast_missing.append("the exact language/locale code for that template")
     reminder_missing = []
     if not config.WHATSAPP_ACCESS_TOKEN or not config.WHATSAPP_PHONE_NUMBER_ID:
         reminder_missing.append("WhatsApp Cloud API credentials")
     if not config.WHATSAPP_PAYMENT_REMINDER_TEMPLATE:
         reminder_missing.append("an approved payment reminder template")
+    if not config.WHATSAPP_PAYMENT_REMINDER_LANGUAGE:
+        reminder_missing.append("the exact language/locale code for that template")
     return {
         "ready": not broadcast_missing,
         "reason": (
@@ -4150,6 +4399,11 @@ async def send_whatsapp_broadcast(
         raise HTTPException(
             status_code=503,
             detail="An approved WhatsApp broadcast template must be configured before sending.",
+        )
+    if not config.WHATSAPP_BROADCAST_LANGUAGE:
+        raise HTTPException(
+            status_code=503,
+            detail="The exact language/locale code for the approved WhatsApp broadcast template must be configured before sending.",
         )
     message = payload.message.strip()
     if not message:
@@ -4228,6 +4482,13 @@ async def send_whatsapp_broadcast(
 async def send_whatsapp_payment_reminders(
     staff: dict[str, str] = Depends(require_admin),
 ) -> dict[str, object]:
+    return await _dispatch_whatsapp_payment_reminders(staff["owner_id"], staff["id"])
+
+
+async def _dispatch_whatsapp_payment_reminders(
+    owner_id: str | None,
+    actor_id: str | None,
+) -> dict[str, object]:
     if not config.WHATSAPP_ACCESS_TOKEN or not config.WHATSAPP_PHONE_NUMBER_ID:
         raise HTTPException(status_code=503, detail="WhatsApp Cloud API credentials are not configured.")
     if not config.WHATSAPP_PAYMENT_REMINDER_TEMPLATE:
@@ -4235,34 +4496,43 @@ async def send_whatsapp_payment_reminders(
             status_code=503,
             detail="An approved WhatsApp payment reminder template must be configured before sending.",
         )
+    if not config.WHATSAPP_PAYMENT_REMINDER_LANGUAGE:
+        raise HTTPException(
+            status_code=503,
+            detail="The exact language/locale code for the approved WhatsApp payment reminder template must be configured before sending.",
+        )
 
     today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
     cooldown_cutoff = (today - timedelta(days=1)).isoformat()
     sent_date = today.isoformat()
     now = datetime.now(timezone.utc).isoformat()
+    owner_filter = "AND hostel.owner_id = ?" if owner_id else "AND hostel.owner_id IS NOT NULL"
+    owner_parameters = (owner_id,) if owner_id else ()
     with database.transaction() as connection:
         eligible = connection.execute(
             "SELECT resident.id, resident.name_ciphertext, resident.mobile_ciphertext, "
             "resident.payment_due_date, resident.amount_due_paise, hostel.name AS hostel_name "
             "FROM residents resident JOIN rooms room ON room.id = resident.room_id "
             "JOIN floors floor ON floor.id = room.floor_id JOIN hostels hostel ON hostel.id = floor.hostel_id "
-            "WHERE hostel.owner_id = ? AND hostel.active = 1 AND resident.checked_out_at IS NULL "
+            "WHERE hostel.active = 1 AND resident.checked_out_at IS NULL "
             "AND resident.payment_status = 'unpaid' AND resident.amount_due_paise > 0 "
-            "AND resident.whatsapp_opt_in = 1 ORDER BY resident.created_at",
-            (staff["owner_id"],),
+            "AND resident.whatsapp_opt_in = 1 "
+            f"{owner_filter} ORDER BY resident.created_at",
+            owner_parameters,
         ).fetchall()
         candidates = connection.execute(
             "SELECT resident.id, resident.name_ciphertext, resident.mobile_ciphertext, "
             "resident.payment_due_date, resident.amount_due_paise, hostel.name AS hostel_name "
             "FROM residents resident JOIN rooms room ON room.id = resident.room_id "
             "JOIN floors floor ON floor.id = room.floor_id JOIN hostels hostel ON hostel.id = floor.hostel_id "
-            "WHERE hostel.owner_id = ? AND hostel.active = 1 AND resident.checked_out_at IS NULL "
+            "WHERE hostel.active = 1 AND resident.checked_out_at IS NULL "
             "AND resident.payment_status = 'unpaid' AND resident.amount_due_paise > 0 "
             "AND resident.whatsapp_opt_in = 1 "
+            f"{owner_filter} "
             "AND NOT EXISTS (SELECT 1 FROM whatsapp_payment_reminders reminder "
             "WHERE reminder.resident_id = resident.id AND reminder.sent_date >= ?) "
             "ORDER BY resident.created_at",
-            (staff["owner_id"], cooldown_cutoff),
+            (*owner_parameters, cooldown_cutoff),
         ).fetchall()
         recipients = []
         for candidate in candidates:
@@ -4312,10 +4582,10 @@ async def send_whatsapp_payment_reminders(
     with database.transaction() as connection:
         database.write_audit(
             connection,
-            staff["id"],
+            actor_id,
             "whatsapp.payment_reminders",
             "staff",
-            staff["owner_id"],
+            owner_id,
             {
                 "eligible_count": len(eligible),
                 "sent_count": sent_count,
@@ -4499,65 +4769,3 @@ def create_staff(payload: StaffRequest, staff: dict[str, str] = Depends(require_
     except sqlite3.IntegrityError as error:
         raise HTTPException(status_code=409, detail="That username is already in use.") from error
     return {"id": staff_id, "username": payload.username, "role": payload.role}
-# ===== WhatsApp Webhook - Haven-Hostel / CampusKavach =====
-WHATSAPP_VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "campuskavach123")
-WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
-WHATSAPP_PHONE_ID = os.environ.get("PHONE_NUMBER_ID", "1466165603249553")
-
-async def send_whatsapp_message(to: str, text: str):
-    if not WHATSAPP_TOKEN:
-        print("WHATSAPP_TOKEN missing")
-        return
-    url = f"https://graph.facebook.com/v21.0/{WHATSAPP_PHONE_ID}/messages"
-    payload = {
-        "messaging_product": "whatsapp",
-        "to": to,
-        "type": "text",
-        "text": {"body": text}
-    }
-    headers = {
-        "Authorization": f"Bearer {WHATSAPP_TOKEN}",
-        "Content-Type": "application/json"
-    }
-    async with httpx.AsyncClient() as client:
-        try:
-            await client.post(url, json=payload, headers=headers, timeout=10)
-        except Exception as e:
-            print(f"WhatsApp send error: {e}")
-
-@app.get("/api/webhook")
-async def whatsapp_verify(request: Request):
-    mode = request.query_params.get("hub.mode")
-    token = request.query_params.get("hub.verify_token")
-    challenge = request.query_params.get("hub.challenge")
-    if mode == "subscribe" and token == WHATSAPP_VERIFY_TOKEN:
-        return Response(content=challenge, media_type="text/plain")
-    return Response(content="Verification failed", status_code=403)
-
-@app.post("/api/webhook")
-async def whatsapp_webhook(request: Request):
-    try:
-        data = await request.json()
-        entry = data.get("entry", [{}])[0]
-        changes = entry.get("changes", [{}])[0]
-        value = changes.get("value", {})
-        messages = value.get("messages", [])
-        if messages:
-            msg = messages[0]
-            if msg.get("type") == "text":
-                frm = msg.get("from")
-                txt = msg.get("text", {}).get("body", "").lower().strip()
-                if "hi" in txt or "hello" in txt or "hey" in txt:
-                    reply = "Namaste 🙏 Haven-Hostel ki welcome!\n\n1 - Student Status\n2 - Outpass kavali\n3 - Warden tho matladali\n\nNumber type cheyyandi."
-                elif txt == "1":
-                    reply = "Student Status kosam - Student ID pampandi. Ex: CK001"
-                elif txt == "2":
-                    reply = "Outpass request received. Warden approval kosam wait cheyyandi."
-                elif txt == "3":
-                    reply = "Warden ki inform chesam. Konchem wait cheyyandi."
-                else:
-                    reply = "Artham kaledu babu. 'Hi' ani pampi malli try cheyyandi."
-                await send_whatsapp_message(frm, reply)
-    except Exception as e:
-        print(f"Webhook error: {e}")
-    return {"status": "EVENT_RECEIVED"}

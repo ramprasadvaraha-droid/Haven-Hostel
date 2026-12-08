@@ -27,7 +27,7 @@
   const purposeInput = $('#purpose-of-stay-input');
   const purposeOtherInput = $('#purpose-other-input');
   const purposeOtherField = $('#purpose-other-field');
-  const state = { user: null, summary: null, rooms: [], residents: [], residentPagination: { limit: 50, offset: 0, total: 0 }, activity: [], bookings: null, newBookingIds: new Set(), platform: null, roomTypeCharges: [], roomChargeExtraShareCounts: {}, registrations: null, whatsappBroadcastStatus: null };
+  const state = { user: null, summary: null, rooms: [], residents: [], residentPagination: { limit: 50, offset: 0, total: 0 }, exitedResidents: [], exitedResidentPagination: { limit: 50, offset: 0, total: 0 }, activity: [], bookings: null, newBookingIds: new Set(), platform: null, roomTypeCharges: [], roomChargeExtraShareCounts: {}, registrations: null, whatsappBroadcastStatus: null };
   let rosterImportRows = [];
   let tesseractScriptPromise;
   let csrfToken = '';
@@ -460,6 +460,7 @@
       ['Payment status', resident.payment_status === 'paid' ? 'Paid' : 'Unpaid'],
       ['Outstanding balance', balance],
       ['WhatsApp updates', resident.whatsapp_opt_in ? 'Opted in' : 'Not opted in'],
+      ['Checked out', resident.checked_out_at ? formatDate(resident.checked_out_at.slice(0, 10)) : 'Still staying'],
       ['Rules accepted', resident.terms_accepted_at ? formatDate(resident.terms_accepted_at.slice(0, 10)) : 'Not recorded'],
     ];
     $('#resident-details-title').textContent = resident.name;
@@ -471,15 +472,17 @@
       ['person_photo', 'Person photo'],
       ['aadhaar_photo', 'Aadhaar photo'],
     ].filter(([kind]) => !storedKinds.has(kind));
-    residentDocumentUploads.innerHTML = missingDocuments.length
-      ? `<p class="field-help">Add missing resident photos later. Uploads are encrypted in the configured private document storage.</p>${missingDocuments.map(([kind, label]) => `
-        <form class="resident-document-upload" data-resident-document-upload data-resident-id="${escapeHTML(resident.id)}">
-          <input type="hidden" name="kind" value="${kind}">
-          <div class="field"><label>${label}<input type="file" name="document" accept="image/jpeg,image/png,image/webp" required></label></div>
-          <button class="secondary-button" type="submit">Upload ${label.toLowerCase()}</button>
-          <span class="field-help" data-upload-status role="status"></span>
-        </form>`).join('')}`
-      : '<p class="field-help">All resident photos are stored.</p>';
+    residentDocumentUploads.innerHTML = resident.checked_out_at
+      ? '<p class="field-help">This resident has checked out. Record changes and document uploads are no longer available.</p>'
+      : missingDocuments.length
+        ? `<p class="field-help">Add missing resident photos later. Uploads are encrypted in the configured private document storage.</p>${missingDocuments.map(([kind, label]) => `
+          <form class="resident-document-upload" data-resident-document-upload data-resident-id="${escapeHTML(resident.id)}">
+            <input type="hidden" name="kind" value="${kind}">
+            <div class="field"><label>${label}<input type="file" name="document" accept="image/jpeg,image/png,image/webp" required></label></div>
+            <button class="secondary-button" type="submit">Upload ${label.toLowerCase()}</button>
+            <span class="field-help" data-upload-status role="status"></span>
+          </form>`).join('')}`
+        : '<p class="field-help">All resident photos are stored.</p>';
     residentDetailsModal.hidden = false;
     residentDetailsModal.querySelector('[data-close-resident-details]').focus();
   }
@@ -498,6 +501,40 @@
       return `<div class="table-empty">${state.residents.length ? 'No residents match your search.' : 'No active residents yet. Register a joiner to get started.'}</div>`;
     }
     return `<div class="table-scroll"><table><thead><tr><th>Resident</th><th>Hostel / Floor / Room</th><th>Joining date</th><th>Next payment date</th><th>Payment</th><th>Documents</th><th>WhatsApp</th><th>Actions</th></tr></thead><tbody>${filtered.map(resident => `<tr><td><button class="resident-name-button" type="button" title="View full resident details" data-resident-details="${escapeHTML(resident.id)}">${escapeHTML(resident.name)}</button><div class="resident-contact">${escapeHTML(resident.mobile)}${resident.aadhaar_last4 ? ` · Aadhaar ending ${escapeHTML(resident.aadhaar_last4)}` : ''}</div>${resident.emergency_contact ? `<div class="resident-contact">Emergency: ${escapeHTML(resident.emergency_contact)}${resident.emergency_contact_relationship ? ` · ${escapeHTML(resident.emergency_contact_relationship)}` : ''}</div>` : ''}${resident.purpose_of_stay ? `<div class="resident-contact">Purpose: ${escapeHTML(resident.purpose_of_stay)}</div>` : ''}${resident.office_address ? `<div class="resident-contact">Workplace/college: ${escapeHTML(resident.office_address)}</div>` : ''}<div class="resident-contact">Rules accepted: ${resident.terms_accepted_at ? escapeHTML(formatDate(resident.terms_accepted_at.slice(0, 10))) : 'Not recorded'}</div></td><td><span class="room-pill">${escapeHTML(resident.room)} · Bed ${resident.bed_number}</span><div class="resident-contact">${escapeHTML(resident.hostel_name)} · ${floorLabel(resident.floor_number)}</div></td><td>${escapeHTML(formatDate(resident.joining_date))}</td><td>${escapeHTML(formatDate(resident.payment_due_date))}</td><td>${resident.payment_status === 'unpaid' ? `<span class="payment-unpaid">${escapeHTML(formatCurrency(resident.amount_due_paise))} due</span>` : '<span class="payment-paid">Paid</span>'}</td><td>${residentDocuments(resident)}</td><td><span class="resident-contact">${resident.whatsapp_opt_in ? 'Opted in' : 'Not opted in'}</span><button class="consent-toggle" type="button" data-whatsapp-consent="${escapeHTML(resident.id)}">${resident.whatsapp_opt_in ? 'Opt out' : 'Record opt-in'}</button></td><td><div class="payment-actions">${resident.payment_status === 'unpaid' ? `<button class="whatsapp-button" type="button" data-whatsapp="${escapeHTML(resident.id)}">Send reminder</button><button class="mark-paid-button" type="button" data-mark-paid="${escapeHTML(resident.id)}">Mark paid</button>` : ''}<button class="exit-button" type="button" data-checkout="${escapeHTML(resident.id)}">Check out</button></div></td></tr>`).join('')}</tbody></table></div>`;
+  }
+
+  function exitedResidentRows() {
+    if (!state.exitedResidents.length) {
+      return '<div class="table-empty">No exited residents match your search.</div>';
+    }
+    return `<div class="table-scroll"><table><thead><tr><th>Resident</th><th>Hostel / Floor / Room</th><th>Stayed from</th><th>Checked out</th><th>Payment</th><th>Documents</th></tr></thead><tbody>${state.exitedResidents.map(resident => `<tr><td><button class="resident-name-button" type="button" title="View exited resident details" data-resident-details="${escapeHTML(resident.id)}">${escapeHTML(resident.name)}</button><div class="resident-contact">${escapeHTML(resident.mobile)}${resident.aadhaar_last4 ? ` · Aadhaar ending ${escapeHTML(resident.aadhaar_last4)}` : ''}</div></td><td><span class="room-pill">${escapeHTML(resident.room)} · Bed ${resident.bed_number}</span><div class="resident-contact">${escapeHTML(resident.hostel_name)} · ${floorLabel(resident.floor_number)}</div></td><td>${escapeHTML(formatDate(resident.joining_date))}</td><td>${resident.checked_out_at ? escapeHTML(formatDate(resident.checked_out_at.slice(0, 10))) : '—'}</td><td>${resident.payment_status === 'unpaid' ? `<span class="payment-unpaid">${escapeHTML(formatCurrency(resident.amount_due_paise))} due</span>` : '<span class="payment-paid">Paid</span>'}</td><td>${residentDocuments(resident)}</td></tr>`).join('')}</tbody></table></div>`;
+  }
+
+  function renderExitedResidents() {
+    const pagination = state.exitedResidentPagination;
+    $('#exited-resident-count').textContent = pagination.total
+      ? `${pagination.total} exited resident${pagination.total === 1 ? '' : 's'}`
+      : 'No exited resident records';
+    $('#exited-resident-table').innerHTML = exitedResidentRows();
+    const first = pagination.total ? pagination.offset + 1 : 0;
+    const last = Math.min(pagination.offset + state.exitedResidents.length, pagination.total);
+    $('#exited-resident-pagination').innerHTML = `<span>Showing ${first}–${last} of ${pagination.total} records</span><div class="resident-pagination-actions"><button class="secondary-button" type="button" data-exited-offset="${Math.max(0, pagination.offset - pagination.limit)}" ${pagination.has_previous ? '' : 'disabled'}>Previous</button><button class="secondary-button" type="button" data-exited-offset="${pagination.offset + pagination.limit}" ${pagination.has_next ? '' : 'disabled'}>Next</button></div>`;
+  }
+
+  async function loadExitedResidents(offset = 0) {
+    const params = new URLSearchParams({
+      search: $('#exited-resident-search')?.value || '',
+      limit: String(state.exitedResidentPagination.limit),
+      offset: String(offset),
+    });
+    try {
+      const page = await apiRequest(`/api/residents/checked-out?${params}`);
+      state.exitedResidents = page.residents;
+      state.exitedResidentPagination = page.pagination;
+      renderExitedResidents();
+    } catch (error) {
+      showToast(error.message);
+    }
   }
 
   function renderResidents() {
@@ -1703,6 +1740,13 @@
   joiningDate.addEventListener('input', updatePaymentDate);
   $('#resident-search').addEventListener('input', () => renderResidents());
   $('#resident-search-all').addEventListener('input', () => renderResidents());
+  $('#exited-resident-search').addEventListener('input', () => loadExitedResidents(0));
+  $('#open-exited-residents').addEventListener('click', async () => {
+    const section = $('#exited-residents-section');
+    section.hidden = false;
+    await loadExitedResidents(0);
+    section.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
   $('#whatsapp-broadcast-hostel').addEventListener('change', renderWhatsAppBroadcast);
   $('#whatsapp-broadcast-message').addEventListener('input', renderWhatsAppBroadcast);
   $('#roster-read-image').addEventListener('click', readRosterImage);
@@ -1816,6 +1860,11 @@
     const residentPageButton = event.target.closest('[data-resident-offset]');
     if (residentPageButton && !residentPageButton.disabled) {
       await loadResidentPage(Number(residentPageButton.dataset.residentOffset));
+    }
+
+    const exitedPageButton = event.target.closest('[data-exited-offset]');
+    if (exitedPageButton && !exitedPageButton.disabled) {
+      await loadExitedResidents(Number(exitedPageButton.dataset.exitedOffset));
     }
 
     const floorCountButton = event.target.closest('[data-floor-count-change]');
@@ -2179,6 +2228,7 @@
       try {
         await apiRequest(`/api/residents/${encodeURIComponent(resident.id)}`, { method: 'DELETE' });
         await refreshDashboard();
+        if (!$('#exited-residents-section').hidden) await loadExitedResidents(0);
         showToast(`${resident.name} checked out. Bed ${resident.bed_number} is available.`);
       } catch (error) {
         showToast(error.message);

@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 from cryptography.fernet import Fernet
@@ -639,6 +640,39 @@ def test_resident_image_upload_rejects_invalid_images(logged_in_client, invalid_
         assert connection.execute("SELECT COUNT(*) FROM residents").fetchone()[0] == 0
 
 
+def test_checked_out_residents_can_be_searched(logged_in_client):
+    client, csrf = logged_in_client
+    headers = {"X-CSRF-Token": csrf}
+
+    checkin = client.post(
+        "/api/residents",
+        data=resident_form(name="Exited Search Guest"),
+        files=resident_uploads(),
+        headers=headers,
+    )
+    assert checkin.status_code == 201
+    resident_id = checkin.json()["id"]
+
+    checkout = client.delete(f"/api/residents/{resident_id}", headers=headers)
+    assert checkout.status_code == 200
+
+    found = client.get("/api/residents/checked-out?search=Exited%20Search")
+    assert found.status_code == 200
+    assert found.json()["pagination"]["total"] == 1
+    assert found.json()["residents"][0]["id"] == resident_id
+    assert found.json()["residents"][0]["name"] == "Exited Search Guest"
+    assert found.json()["residents"][0]["checked_out_at"]
+
+    mobile = found.json()["residents"][0]["mobile"]
+    mobile_match = client.get("/api/residents/checked-out", params={"search": mobile[-4:]})
+    assert mobile_match.status_code == 200
+    assert mobile_match.json()["pagination"]["total"] == 1
+
+    details = client.get(f"/api/residents/{resident_id}")
+    assert details.status_code == 200
+    assert details.json()["name"] == "Exited Search Guest"
+
+
 def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tmp_path: Path):
     client, csrf = logged_in_client
     headers = {"X-CSRF-Token": csrf}
@@ -1232,6 +1266,9 @@ def test_whatsapp_broadcast_requires_template_configuration(logged_in_client, mo
     monkeypatch.setattr(config, "WHATSAPP_ACCESS_TOKEN", "")
     monkeypatch.setattr(config, "WHATSAPP_PHONE_NUMBER_ID", "")
     monkeypatch.setattr(config, "WHATSAPP_BROADCAST_TEMPLATE", "")
+    monkeypatch.setattr(config, "WHATSAPP_BROADCAST_LANGUAGE", "")
+    monkeypatch.setattr(config, "WHATSAPP_PAYMENT_REMINDER_TEMPLATE", "")
+    monkeypatch.setattr(config, "WHATSAPP_PAYMENT_REMINDER_LANGUAGE", "")
 
     status = client.get("/api/whatsapp/broadcast-status")
     assert status.status_code == 200
@@ -1245,6 +1282,35 @@ def test_whatsapp_broadcast_requires_template_configuration(logged_in_client, mo
         headers={"X-CSRF-Token": csrf},
     )
     assert response.status_code == 503
+
+
+def test_whatsapp_sending_requires_exact_template_languages(logged_in_client, monkeypatch: pytest.MonkeyPatch):
+    client, csrf = logged_in_client
+    headers = {"X-CSRF-Token": csrf}
+    monkeypatch.setattr(config, "WHATSAPP_ACCESS_TOKEN", "test-token")
+    monkeypatch.setattr(config, "WHATSAPP_PHONE_NUMBER_ID", "test-phone-id")
+    monkeypatch.setattr(config, "WHATSAPP_BROADCAST_TEMPLATE", "hostel_announcement")
+    monkeypatch.setattr(config, "WHATSAPP_BROADCAST_LANGUAGE", "")
+    monkeypatch.setattr(config, "WHATSAPP_PAYMENT_REMINDER_TEMPLATE", "fee_reminder")
+    monkeypatch.setattr(config, "WHATSAPP_PAYMENT_REMINDER_LANGUAGE", "")
+
+    status = client.get("/api/whatsapp/broadcast-status").json()
+    assert status["ready"] is False
+    assert "exact language/locale code" in status["reason"]
+    assert status["payment_reminders_ready"] is False
+    assert "exact language/locale code" in status["payment_reminders_reason"]
+
+    broadcast = client.post(
+        "/api/whatsapp/broadcast",
+        json={"hostel_id": "test-hostel", "message": "Hostel announcement"},
+        headers=headers,
+    )
+    assert broadcast.status_code == 503
+    assert "exact language/locale code" in broadcast.json()["detail"]
+
+    reminders = client.post("/api/whatsapp/payment-reminders", headers=headers)
+    assert reminders.status_code == 503
+    assert "exact language/locale code" in reminders.json()["detail"]
 
 
 def test_whatsapp_delivery_failure_reason_includes_meta_code_and_details():
@@ -1346,7 +1412,7 @@ def test_whatsapp_broadcast_sends_only_to_active_opted_in_guests(logged_in_clien
     ]
 
 
-def test_whatsapp_payment_reminders_send_only_to_opted_in_unpaid_guests_with_alternate_day_cooldown(
+def test_whatsapp_payment_reminders_send_only_to_opted_in_unpaid_guests_every_other_day(
     logged_in_client,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1376,7 +1442,7 @@ def test_whatsapp_payment_reminders_send_only_to_opted_in_unpaid_guests_with_alt
 
     monkeypatch.setattr(config, "WHATSAPP_ACCESS_TOKEN", "test-token")
     monkeypatch.setattr(config, "WHATSAPP_PHONE_NUMBER_ID", "test-phone-id")
-    monkeypatch.setattr(config, "WHATSAPP_PAYMENT_REMINDER_TEMPLATE", "rent_reminder")
+    monkeypatch.setattr(config, "WHATSAPP_PAYMENT_REMINDER_TEMPLATE", "fee_reminder")
     monkeypatch.setattr(config, "WHATSAPP_PAYMENT_REMINDER_LANGUAGE", "en_US")
     sent = []
 
@@ -1396,7 +1462,7 @@ def test_whatsapp_payment_reminders_send_only_to_opted_in_unpaid_guests_with_alt
     }
     assert len(sent) == 1
     assert sent[0][0] == "919876543210"
-    assert sent[0][1:3] == ("rent_reminder", "en_US")
+    assert sent[0][1:3] == ("fee_reminder", "en_US")
     assert sent[0][3][:3] == ["Unpaid Opted In", "Test Hostel", "1,250.50"]
     with database.read_connection() as connection:
         payment_due_date = connection.execute(
@@ -1404,10 +1470,7 @@ def test_whatsapp_payment_reminders_send_only_to_opted_in_unpaid_guests_with_alt
             (unpaid_resident_id,),
         ).fetchone()["payment_due_date"]
     due_date = date.fromisoformat(payment_due_date)
-    assert sent[0][3][3:] == [
-        due_date.strftime("%B %Y"),
-        due_date.strftime("%d %b %Y").lstrip("0"),
-    ]
+    assert sent[0][3][3:] == [due_date.strftime("%d/%m/%Y")]
 
     with database.transaction() as connection:
         sent_date = connection.execute(
@@ -1422,17 +1485,111 @@ def test_whatsapp_payment_reminders_send_only_to_opted_in_unpaid_guests_with_alt
             "UPDATE whatsapp_payment_reminders SET sent_date = ?",
             ((date.fromisoformat(sent_date) - timedelta(days=1)).isoformat(),),
         )
-    blocked_after_yesterday = client.post("/api/whatsapp/payment-reminders", headers=headers)
-    assert blocked_after_yesterday.json()["sent_count"] == 0
-    assert blocked_after_yesterday.json()["skipped_count"] == 1
+    skipped_after_yesterday = client.post("/api/whatsapp/payment-reminders", headers=headers)
+    assert skipped_after_yesterday.json()["sent_count"] == 0
+    assert skipped_after_yesterday.json()["skipped_count"] == 1
 
     with database.transaction() as connection:
         connection.execute(
             "UPDATE whatsapp_payment_reminders SET sent_date = ?",
             ((date.fromisoformat(sent_date) - timedelta(days=2)).isoformat(),),
         )
-    allowed_after_alternate_day = client.post("/api/whatsapp/payment-reminders", headers=headers)
-    assert allowed_after_alternate_day.json()["sent_count"] == 1
+    allowed_after_two_days = client.post("/api/whatsapp/payment-reminders", headers=headers)
+    assert allowed_after_two_days.json()["sent_count"] == 1
+    assert len(sent) == 2
+
+
+def test_scheduled_whatsapp_payment_reminders_run_every_other_day_until_paid(
+    logged_in_client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    client, csrf = logged_in_client
+    headers = {"Authorization": "Bearer test-cron-secret"}
+    resident_response = client.post(
+        "/api/residents",
+        data=resident_form(
+            name="Daily Reminder Guest",
+            mobile="+919876543210",
+            bed_number="2",
+            payment_status="unpaid",
+            amount_due="1250.50",
+            whatsapp_opt_in="true",
+        ),
+        files=resident_uploads(),
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert resident_response.status_code == 201
+    resident_id = resident_response.json()["id"]
+
+    monkeypatch.setattr(config, "CRON_SECRET", "test-cron-secret")
+    monkeypatch.setattr(config, "WHATSAPP_ACCESS_TOKEN", "test-token")
+    monkeypatch.setattr(config, "WHATSAPP_PHONE_NUMBER_ID", "test-phone-id")
+    monkeypatch.setattr(config, "WHATSAPP_PAYMENT_REMINDER_TEMPLATE", "fee_reminder")
+    monkeypatch.setattr(config, "WHATSAPP_PAYMENT_REMINDER_LANGUAGE", "en_US")
+    sent = []
+
+    async def fake_send(to: str, template_name: str, language: str, parameters: list[str]) -> None:
+        sent.append((to, template_name, language, parameters))
+
+    monkeypatch.setattr(main_module, "_send_whatsapp_template_message", fake_send)
+
+    assert client.get("/api/cron/payment-reminders").status_code == 401
+    first_run = client.get("/api/cron/payment-reminders", headers=headers)
+    assert first_run.status_code == 200
+    assert first_run.json()["sent_count"] == 1
+    assert len(sent) == 1
+
+    duplicate_run = client.get("/api/cron/payment-reminders", headers=headers)
+    assert duplicate_run.status_code == 200
+    assert duplicate_run.json()["sent_count"] == 0
+    assert duplicate_run.json()["skipped_count"] == 1
+    assert len(sent) == 1
+
+    yesterday = (
+        datetime.now(ZoneInfo("Asia/Kolkata")).date() - timedelta(days=1)
+    ).isoformat()
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE whatsapp_payment_reminders SET sent_date = ? WHERE resident_id = ?",
+            (yesterday, resident_id),
+        )
+    skipped_day_run = client.get("/api/cron/payment-reminders", headers=headers)
+    assert skipped_day_run.status_code == 200
+    assert skipped_day_run.json()["sent_count"] == 0
+    assert skipped_day_run.json()["skipped_count"] == 1
+    assert len(sent) == 1
+
+    two_days_ago = (
+        datetime.now(ZoneInfo("Asia/Kolkata")).date() - timedelta(days=2)
+    ).isoformat()
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE whatsapp_payment_reminders SET sent_date = ? WHERE resident_id = ?",
+            (two_days_ago, resident_id),
+        )
+    next_allowed_run = client.get("/api/cron/payment-reminders", headers=headers)
+    assert next_allowed_run.status_code == 200
+    assert next_allowed_run.json()["sent_count"] == 1
+    assert len(sent) == 2
+
+    paid = client.post(
+        f"/api/residents/{resident_id}/payment",
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert paid.status_code == 200
+    three_days_ago = (
+        datetime.now(ZoneInfo("Asia/Kolkata")).date() - timedelta(days=3)
+    ).isoformat()
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE whatsapp_payment_reminders SET sent_date = ? "
+            "WHERE resident_id = ? AND sent_date = ?",
+            (three_days_ago, resident_id, datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()),
+        )
+    after_payment = client.get("/api/cron/payment-reminders", headers=headers)
+    assert after_payment.status_code == 200
+    assert after_payment.json()["eligible_count"] == 0
+    assert after_payment.json()["sent_count"] == 0
     assert len(sent) == 2
 
 
@@ -2396,6 +2553,32 @@ def test_public_booking_rate_limits_by_ip(logged_in_client):
     assert int(ip_limited.headers["Retry-After"]) > 0
 
 
+def test_public_vacancy_rate_limits_by_ip(logged_in_client, monkeypatch: pytest.MonkeyPatch):
+    client, _ = logged_in_client
+    monkeypatch.setattr(main_module, "PUBLIC_VACANCY_RATE_LIMIT", 1)
+
+    first = client.get("/api/vacancy/live", params={"hostel_id": "test-hostel"})
+    limited = client.get("/api/vacancy/live", params={"hostel_id": "test-hostel"})
+
+    assert first.status_code == 200
+    assert limited.status_code == 429
+    assert int(limited.headers["Retry-After"]) > 0
+    assert limited.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_public_registration_rate_limit_runs_before_form_parsing(logged_in_client, monkeypatch: pytest.MonkeyPatch):
+    client, _ = logged_in_client
+    monkeypatch.setattr(main_module, "PUBLIC_REGISTRATION_SUBMIT_RATE_LIMIT", 1)
+    registration_path = f"/api/join/{'a' * 64}"
+
+    invalid_form = client.post(registration_path, data={})
+    limited = client.post(registration_path, data={})
+
+    assert invalid_form.status_code == 422
+    assert limited.status_code == 429
+    assert int(limited.headers["Retry-After"]) > 0
+
+
 def test_public_booking_caps_active_holds_by_phone_and_ip(logged_in_client):
     client, _ = logged_in_client
     with database.transaction() as connection:
@@ -2578,6 +2761,20 @@ def test_retention_cleanup_clears_expired_booking_identifiers(logged_in_client):
     assert counter_count == 0
 
 
+def test_whatsapp_webhook_rejects_oversized_body(logged_in_client, monkeypatch: pytest.MonkeyPatch):
+    client, _ = logged_in_client
+    monkeypatch.setattr(config, "WHATSAPP_APP_SECRET", "test-app-secret")
+    monkeypatch.setattr(main_module, "MAX_WHATSAPP_WEBHOOK_BYTES", 1)
+
+    response = client.post(
+        "/api/webhook",
+        content=b"{}",
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 413
+
+
 def test_qr_generation_and_signed_whatsapp_booking_flow(logged_in_client, monkeypatch: pytest.MonkeyPatch):
     import hashlib
     import hmac
@@ -2593,20 +2790,48 @@ def test_qr_generation_and_signed_whatsapp_booking_flow(logged_in_client, monkey
     assert qr.content.startswith(b"\x89PNG\r\n\x1a\n")
 
     monkeypatch.setattr(config, "WHATSAPP_VERIFY_TOKEN", "local-verify-token")
-    verify = client.get(
-        "/api/webhook/whatsapp",
-        params={"hub.mode": "subscribe", "hub.verify_token": "local-verify-token", "hub.challenge": "12345"},
-    )
-    assert verify.status_code == 200
-    assert verify.text == "12345"
+    verification_params = {
+        "hub.mode": "subscribe",
+        "hub.verify_token": "local-verify-token",
+        "hub.challenge": "12345",
+    }
+    for path in ("/api/webhook/whatsapp", "/api/webhook"):
+        verify = client.get(path, params=verification_params)
+        assert verify.status_code == 200
+        assert verify.text == "12345"
 
     assert client.patch(
         "/api/rooms/room-101/rent", json={"monthly_rent": 6500}, headers=platform_headers
     ).status_code == 200
+    with database.transaction() as connection:
+        for room_number in range(102, 107):
+            connection.execute(
+                "INSERT INTO rooms (id, floor_id, room_number, share_count, monthly_rent_paise, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    f"room-{room_number}",
+                    "test-floor-1",
+                    str(room_number),
+                    4,
+                    650000,
+                    "2026-01-01T00:00:00+00:00",
+                ),
+            )
+        connection.execute(
+            "INSERT INTO rooms (id, floor_id, room_number, share_count, monthly_rent_paise, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("room-201", "test-floor-1", "201", 2, 500000, "2026-01-01T00:00:00+00:00"),
+        )
     monkeypatch.setattr(config, "WHATSAPP_APP_SECRET", "test-app-secret")
     monkeypatch.setattr(config, "WHATSAPP_ACCESS_TOKEN", "test-access-token")
     monkeypatch.setattr(config, "WHATSAPP_PHONE_NUMBER_ID", "test-phone-id")
     sent_messages: list[str] = []
+    invalid_signature = client.post(
+        "/api/webhook",
+        content=b"{}",
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": "sha256=invalid"},
+    )
+    assert invalid_signature.status_code == 403
 
     async def capture_message(to: str, message: str) -> None:
         sent_messages.append(message)
@@ -2614,24 +2839,29 @@ def test_qr_generation_and_signed_whatsapp_booking_flow(logged_in_client, monkey
     monkeypatch.setattr("app.main._send_whatsapp_message", capture_message)
     incoming_messages = (
         "Hi CHECK VACANCY HOSTELID_test-hostel",
-        "4 sharing, budget 6500",
+        "4 sharing",
         "my name is Rahul, visit at 6pm",
     )
-    for text in incoming_messages:
+    for index, text in enumerate(incoming_messages):
         body = json.dumps(
             {"entry": [{"changes": [{"value": {"messages": [{"from": "919876543210", "text": {"body": text}}]}}]}]},
             separators=(",", ":"),
         ).encode()
         signature = "sha256=" + hmac.new(b"test-app-secret", body, hashlib.sha256).hexdigest()
         response = client.post(
-            "/api/webhook/whatsapp",
+            "/api/webhook" if index == 0 else "/api/webhook/whatsapp",
             content=body,
             headers={"Content-Type": "application/json", "X-Hub-Signature-256": signature},
         )
         assert response.status_code == 200
 
-    assert "1 rooms are vacant" in sent_messages[0]
+    assert "2 sharing: Rs 5,000/month" in sent_messages[0]
+    assert "4 sharing: Rs 6,500/month" in sent_messages[0]
+    assert "Room 101" not in sent_messages[0]
     assert "Room 101" in sent_messages[1]
+    assert "Room 105" in sent_messages[1]
+    assert "Room 106" not in sent_messages[1]
+    assert sent_messages[1].count("Room ") == 5
     assert "Room 101 reserved" in sent_messages[2]
     assert len(client.get("/api/bookings").json()) == 1
 
