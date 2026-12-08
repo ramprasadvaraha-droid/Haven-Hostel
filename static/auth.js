@@ -54,15 +54,19 @@
   async function initializeOwnerSetup() {
     const form = $('#owner-setup-form');
     const statusMessage = $('#owner-setup-status');
+    const contact = $('#owner-setup-contact');
     try {
       const status = await request('/api/setup-status');
       if (status.setup_required) {
         statusMessage.hidden = true;
+        contact.hidden = true;
         form.hidden = false;
         return;
       }
+      contact.hidden = false;
       showMessage(statusMessage, 'First-time setup is not available for this request. Sign in if your account exists, or ask your platform administrator for help.', 'info');
     } catch (error) {
+      contact.hidden = false;
       showMessage(statusMessage, error.message);
     }
   }

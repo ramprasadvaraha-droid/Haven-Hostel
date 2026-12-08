@@ -151,6 +151,7 @@ body {
   font-size: 10px;
   line-height: 1.55;
 }
+.auth-footnote a { color: var(--auth-green-dark); font-weight: 700; }
 
 @media (max-width: 480px) {
   body { padding: 16px; }

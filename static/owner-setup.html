@@ -19,6 +19,7 @@
       <h1 id="auth-title">Create your admin account.</h1>
       <p class="auth-copy">This creates the first administrator for a new local installation. Setup is only available from the local machine.</p>
       <p class="auth-message info" id="owner-setup-status" role="status">Checking setup availability...</p>
+      <p class="auth-footnote" id="owner-setup-contact" hidden>For help, contact <a href="tel:+917993862543">7993862543</a> or email <a href="mailto:hello@arvzen.com">hello@arvzen.com</a>.</p>
       <form id="owner-setup-form" hidden>
         <div class="auth-field"><label for="setup-username">Admin username</label><input id="setup-username" name="username" autocomplete="username" pattern="[A-Za-z0-9._\-]{3,40}" required minlength="3" maxlength="40"></div>
         <div class="auth-field"><label for="setup-password">Password</label><input id="setup-password" name="password" type="password" autocomplete="new-password" required minlength="8" maxlength="200" pattern="(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])(?=.*[^A-Za-z0-9\s]).{8,200}" title="Use at least 8 characters with uppercase, lowercase, a number, and a special character."><p class="auth-help">At least 8 characters with uppercase, lowercase, a number, and a special character.</p></div>

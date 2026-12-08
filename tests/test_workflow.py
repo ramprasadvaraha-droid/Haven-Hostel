@@ -183,6 +183,16 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
         assert embedded_form not in response.text
 
 
+def test_owner_setup_page_shows_support_contacts(logged_in_client):
+    client, _ = logged_in_client
+
+    response = client.get("/owner/setup")
+
+    assert response.status_code == 200
+    assert 'href="tel:+917993862543">7993862543</a>' in response.text
+    assert 'href="mailto:hello@arvzen.com">hello@arvzen.com</a>' in response.text
+
+
 def test_floor_metadata_migration_preserves_existing_layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     data_dir = tmp_path / "migration-data"
     monkeypatch.setattr(config, "DATABASE_URL", "")
