@@ -20,6 +20,20 @@
   const purposeInput = $('#purpose-of-stay-input');
   const purposeOtherInput = $('#purpose-other-input');
   const purposeOtherField = $('#purpose-other-field');
+  const platformOwnerPassword = $('#client-owner-password');
+  const platformPasswordRules = {
+    length: password => Array.from(password).length >= 8,
+    uppercase: password => /[A-Z]/.test(password),
+    lowercase: password => /[a-z]/.test(password),
+    number: password => /[0-9]/.test(password),
+    special: password => Array.from(password).some(character => {
+      const code = character.codePointAt(0);
+      return (code >= 33 && code <= 47)
+        || (code >= 58 && code <= 64)
+        || (code >= 91 && code <= 96)
+        || (code >= 123 && code <= 126);
+    }),
+  };
   const optionalResidentDetails = $('#join-optional-details');
   const state = { user: null, summary: null, rooms: [], residents: [], residentPagination: { limit: 50, offset: 0, total: 0 }, exitedResidents: [], exitedResidentPagination: { limit: 50, offset: 0, total: 0 }, activity: [], bookings: null, newBookingIds: new Set(), platform: null, roomTypeCharges: [], roomChargeExtraShareCounts: {}, registrations: null, whatsappBroadcastStatus: null, monthlyReportSettings: null };
   let rosterImportRows = [];
@@ -34,6 +48,14 @@
   let deferredInstallPrompt = null;
   let residentSearchTimer;
   let residentPageRequestId = 0;
+
+  function updatePlatformPasswordRules() {
+    if (!platformOwnerPassword) return;
+    for (const [rule, passes] of Object.entries(platformPasswordRules)) {
+      const item = $(`[data-password-rule="${rule}"]`);
+      item.dataset.met = String(passes(platformOwnerPassword.value));
+    }
+  }
 
   function updateJoinConditionalFields() {
     emergencyRelationshipField.hidden = false;
@@ -1164,26 +1186,33 @@
 
   function renderPlatformDashboard() {
     const { summary, clients, hostels } = state.platform;
+    const clientFilter = $('#platform-client-filter').value || 'active';
+    const activeClientCount = new Set(clients.filter(client => client.status === 'active').map(client => client.owner_id)).size;
+    const inactiveClientCount = new Set(clients.filter(client => client.status === 'inactive').map(client => client.owner_id)).size;
+    const visibleClients = clients.filter(client => client.status === clientFilter);
+    const visibleClientCount = new Set(visibleClients.map(client => client.owner_id)).size;
     $('#platform-clients-count').textContent = String(summary.total_clients);
     $('#platform-subscription-received').textContent = formatCurrency(summary.subscription_received_paise);
     $('#platform-subscription-received-count').textContent = `${summary.subscription_received_count} received`;
     $('#platform-subscription-pending').textContent = formatCurrency(summary.subscription_pending_paise);
     $('#platform-subscription-pending-count').textContent = `${summary.subscription_pending_count} pending`;
-    $('#platform-client-count').textContent = `${summary.total_clients} registered client${summary.total_clients === 1 ? '' : 's'} · ${clients.length} active hostel${clients.length === 1 ? '' : 's'}`;
+    $('#platform-client-count').textContent = `${visibleClientCount} ${clientFilter} client${visibleClientCount === 1 ? '' : 's'} · ${visibleClients.length} hostel${visibleClients.length === 1 ? '' : 's'}`;
+    $('#platform-client-filter').innerHTML = `<option value="active">Active clients (${activeClientCount})</option><option value="inactive">Inactive clients (${inactiveClientCount})</option>`;
+    $('#platform-client-filter').value = clientFilter;
     document.querySelectorAll('[data-platform-step="dashboard"]').forEach(button => {
       button.disabled = clients.length === 0;
     });
-    $('#platform-client-list').innerHTML = clients.length
-      ? `<table><thead><tr><th>Client</th><th>Hostel</th><th>Owner mobile</th><th>Location</th></tr></thead><tbody>${clients.map(client => `<tr><td class="resident-name" data-label="Client">${escapeHTML(client.owner_username)}</td><td data-label="Hostel">${escapeHTML(client.hostel_name)}</td><td data-label="Mobile">${escapeHTML(client.owner_mobile || '—')}</td><td data-label="Location">${escapeHTML(client.location || '—')}</td></tr>`).join('')}</tbody></table>`
-      : '<div class="table-empty">No clients registered yet.</div>';
+    $('#platform-client-list').innerHTML = visibleClients.length
+      ? `<table><thead><tr><th>Client name</th><th>Hostel name</th><th>Mobile number</th><th>Location</th><th>Registered on</th><th title="Y.M notation: 0.1 is 1 month; 0.12 is 12 months; 1.1 is 13 months.">Age (Y.M)</th></tr></thead><tbody>${visibleClients.map(client => `<tr><td class="resident-name" data-label="Client name"><span class="platform-client-value">${escapeHTML(client.client_name || client.owner_username)}</span></td><td data-label="Hostel name"><span class="platform-client-value">${escapeHTML(client.hostel_name)}</span></td><td data-label="Mobile number"><span class="platform-client-value">${escapeHTML(client.owner_mobile || '—')}</span></td><td data-label="Location"><span class="platform-client-value">${escapeHTML(client.location || '—')}</span></td><td data-label="Registered on"><span class="platform-client-value">${escapeHTML(formatDate(client.registered_on))}</span></td><td data-label="Age (Y.M)"><span class="platform-client-value">${escapeHTML(client.age)}</span></td></tr>`).join('')}</tbody></table>`
+      : `<div class="table-empty">${clientFilter === 'active' ? 'No active clients registered yet.' : 'No inactive clients. Clients move here after more than two months without a successful sign-in.'}</div>`;
     $('#subscription-count').textContent = `${state.platform.subscriptions.length} subscription payment${state.platform.subscriptions.length === 1 ? '' : 's'}`;
     $('#platform-subscription-list').innerHTML = state.platform.subscriptions.length
-      ? `<table><thead><tr><th>Client</th><th>Period</th><th>Amount</th><th>Due</th><th>Status</th><th></th></tr></thead><tbody>${state.platform.subscriptions.map(subscription => `<tr><td class="resident-name" data-label="Client">${escapeHTML(subscription.owner_username)}</td><td data-label="Period">${escapeHTML(subscription.billing_period)}</td><td data-label="Amount">${escapeHTML(formatCurrency(subscription.amount_paise))}</td><td data-label="Due">${escapeHTML(formatDate(subscription.due_date))}</td><td data-label="Status"><span class="${subscription.status === 'received' ? 'payment-paid' : 'payment-unpaid'}">${subscription.status === 'received' ? 'Received' : 'Pending'}</span></td><td data-label="Action">${subscription.status === 'pending' ? `<button class="mark-paid-button" type="button" data-subscription-received="${escapeHTML(subscription.id)}">Mark received</button>` : ''}</td></tr>`).join('')}</tbody></table>`
+      ? `<table><thead><tr><th>Client</th><th>Period</th><th>Amount</th><th>Due</th><th>Status</th><th></th></tr></thead><tbody>${state.platform.subscriptions.map(subscription => `<tr><td class="resident-name" data-label="Client"><span class="platform-client-value">${escapeHTML(subscription.client_name || subscription.owner_username)}</span></td><td data-label="Period"><span class="platform-client-value">${escapeHTML(subscription.billing_period)}</span></td><td data-label="Amount"><span class="platform-client-value">${escapeHTML(formatCurrency(subscription.amount_paise))}</span></td><td data-label="Due"><span class="platform-client-value">${escapeHTML(formatDate(subscription.due_date))}</span></td><td data-label="Status"><span class="platform-client-value"><span class="${subscription.status === 'received' ? 'payment-paid' : 'payment-unpaid'}">${subscription.status === 'received' ? 'Received' : 'Pending'}</span></span></td><td data-label="Action">${subscription.status === 'pending' ? `<button class="mark-paid-button" type="button" data-subscription-received="${escapeHTML(subscription.id)}">Mark received</button>` : ''}</td></tr>`).join('')}</tbody></table>`
       : '<div class="table-empty">No subscription payments recorded yet.</div>';
     const ownerSelect = $('#subscription-owner');
     const previousOwner = ownerSelect.value;
     ownerSelect.innerHTML = state.platform.owners.length
-      ? state.platform.owners.map(owner => `<option value="${escapeHTML(owner.owner_id)}">${escapeHTML(owner.owner_username)}</option>`).join('')
+      ? state.platform.owners.map(owner => `<option value="${escapeHTML(owner.owner_id)}">${escapeHTML(owner.client_name || owner.owner_username)} (${escapeHTML(owner.owner_username)})</option>`).join('')
       : '<option value="">No active clients</option>';
     if (state.platform.owners.some(owner => owner.owner_id === previousOwner)) ownerSelect.value = previousOwner;
     $('#platform-subscription-form').querySelector('button[type="submit"]').disabled = !state.platform.owners.length;
@@ -1689,6 +1718,7 @@
         const created = await apiRequest('/api/platform/clients', {
           method: 'POST',
           body: JSON.stringify({
+            client_name: payload.get('client_name'),
             owner_username: payload.get('owner_username'),
             password: payload.get('password'),
             hostel_name: payload.get('hostel_name'),
@@ -2023,7 +2053,14 @@
     rosterImportRows.splice(Number(removeButton.dataset.rosterRemove), 1);
     renderRosterRows();
   });
+  document.addEventListener('input', event => {
+    if (event.target === platformOwnerPassword) updatePlatformPasswordRules();
+  });
+  updatePlatformPasswordRules();
   document.addEventListener('change', event => {
+    if (event.target.id === 'platform-client-filter' && state.platform) {
+      renderPlatformDashboard();
+    }
     if (event.target.matches('[data-copy-layout-toggle]')) {
       updateRoomLayoutMode(event.target.closest('[data-room-layout-form]'));
     }
@@ -2169,7 +2206,7 @@
       renderPlatformLayout('');
       $('#platform-client-form').reset();
       showPlatformStep('client');
-      $('#client-owner-username').focus();
+      $('#client-name').focus();
       showToast('Layout complete. Ready to register the next client.');
     }
 
@@ -2597,6 +2634,10 @@
     try {
       const session = await apiRequest('/api/session');
       csrfToken = session.csrf_token;
+      if (session.user.onboarding_required) {
+        window.location.replace('/owner/verify-email');
+        return;
+      }
       await refreshDashboard();
     } catch {
       showLanding();

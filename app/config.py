@@ -59,6 +59,9 @@ HOSTEL_SMTP_PASSWORD = os.environ.get(
     "HOSTEL_SMTP_PASSWORD",
     os.environ.get("SMTP_PASSWORD", ""),
 )
+HOSTEL_SMTP_OAUTH_CLIENT_ID = os.environ.get("HOSTEL_SMTP_OAUTH_CLIENT_ID", "").strip()
+HOSTEL_SMTP_OAUTH_CLIENT_SECRET = os.environ.get("HOSTEL_SMTP_OAUTH_CLIENT_SECRET", "").strip()
+HOSTEL_SMTP_OAUTH_REFRESH_TOKEN = os.environ.get("HOSTEL_SMTP_OAUTH_REFRESH_TOKEN", "").strip()
 HOSTEL_SMTP_FROM = os.environ.get(
     "HOSTEL_SMTP_FROM",
     os.environ.get("SMTP_FROM", ""),

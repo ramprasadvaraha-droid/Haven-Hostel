@@ -153,6 +153,9 @@ def login_platform(client: TestClient) -> str:
     [
         ("/owner/sign-in", "owner-sign-in", "owner-sign-in-form"),
         ("/owner/setup", "owner-setup", "owner-setup-form"),
+        ("/owner/verify-email", "owner-verify-email", "owner-email-request-form"),
+        ("/owner/forgot-password", "owner-forgot-password", "owner-forgot-password-form"),
+        ("/owner/reset-password", "owner-reset-password", "owner-reset-password-form"),
         ("/platform/sign-in", "platform-sign-in", "platform-sign-in-form"),
         ("/platform/forgot-password", "platform-forgot-password", "platform-forgot-password-form"),
         ("/platform/reset-password", "platform-reset-password", "platform-reset-password-form"),
@@ -225,6 +228,9 @@ def test_vercel_rewrites_auth_routes_to_fastapi_pages():
         "/privacy-policy": "/api/pages/privacy-policy",
         "/owner/sign-in": "/api/pages/owner/sign-in",
         "/owner/setup": "/api/pages/owner/setup",
+        "/owner/verify-email": "/api/pages/owner/verify-email",
+        "/owner/forgot-password": "/api/pages/owner/forgot-password",
+        "/owner/reset-password": "/api/pages/owner/reset-password",
         "/platform/sign-in": "/api/pages/platform/sign-in",
         "/platform/forgot-password": "/api/pages/platform/forgot-password",
         "/platform/reset-password": "/api/pages/platform/reset-password",
@@ -238,12 +244,16 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
     response = client.get("/")
 
     assert response.status_code == 200
-    assert 'href="/static/app.css?v=20261209-dashboard-paid"' in response.text
-    assert 'src="/static/app.js?v=20261209-dashboard-paid"' in response.text
+    assert 'href="/static/app.css?v=20261210-owner-onboarding"' in response.text
+    assert 'src="/static/app.js?v=20261210-owner-onboarding"' in response.text
     assert 'id="landing-screen"' in response.text
     assert 'id="hostel-app"' in response.text
     assert 'id="platform-app"' in response.text
     assert 'id="join-modal"' in response.text
+    for password_rule in ("length", "uppercase", "lowercase", "number", "special"):
+        assert f'data-password-rule="{password_rule}"' in response.text
+    assert 'id="client-name" name="client_name"' in response.text
+    assert 'id="platform-client-filter"' in response.text
     assert 'type="application/json"' not in response.text
     stylesheet = client.get("/static/app.css")
     assert stylesheet.status_code == 200
@@ -2472,7 +2482,10 @@ def test_staff_creation_accepts_eight_character_password(logged_in_client):
     assert login.status_code == 200
 
 
-def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate(logged_in_client):
+def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate(
+    logged_in_client,
+    monkeypatch: pytest.MonkeyPatch,
+):
     client, owner_csrf = logged_in_client
     platform_csrf = login_platform(client)
     dashboard = client.get("/api/platform/dashboard")
@@ -2481,10 +2494,26 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
     assert dashboard.json()["summary"]["total_clients"] == 1
     assert dashboard.json()["summary"]["subscription_received_count"] == 0
     assert dashboard.json()["summary"]["subscription_pending_count"] == 0
+    assert dashboard.json()["clients"][0]["client_name"] == dashboard.json()["clients"][0]["owner_username"]
+    assert dashboard.json()["clients"][0]["status"] == "active"
+
+    missing_name = client.post(
+        "/api/platform/clients",
+        json={
+            "owner_username": "missing-name",
+            "password": "New-owner-password1!",
+            "hostel_name": "Missing Name Hostel",
+            "hostel_address": "12 Palm Street, Central District",
+            "owner_mobile": "9876543210",
+        },
+        headers={"X-CSRF-Token": platform_csrf},
+    )
+    assert missing_name.status_code == 422
 
     created = client.post(
         "/api/platform/clients",
         json={
+            "client_name": "  Bhanu  ",
             "owner_username": "new-owner",
             "password": "New-owner-password1!",
             "hostel_name": "New Owner Hostel",
@@ -2495,6 +2524,7 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
         headers={"X-CSRF-Token": platform_csrf},
     )
     assert created.status_code == 201
+    assert created.json()["client_name"] == "Bhanu"
     setup_url = f"/api/platform/hostels/{created.json()['hostel_id']}/setup"
     invalid_setup = client.put(
         setup_url,
@@ -2546,6 +2576,20 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
     assert saved_hostel["owner_mobile"] == "+919876543210"
     assert saved_client["owner_mobile"] == "+919876543210"
     assert saved_client["location"] == "Near Central Park"
+    assert saved_client["client_name"] == "Bhanu"
+    assert date.fromisoformat(saved_client["registered_on"]) <= datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    assert saved_client["age"] == "0.0"
+    assert saved_client["status"] == "active"
+    saved_owner = next(
+        owner for owner in platform_dashboard["owners"] if owner["owner_id"] == created.json()["owner_id"]
+    )
+    assert saved_owner["client_name"] == "Bhanu"
+    with database.read_connection() as connection:
+        private_client_name = connection.execute(
+            "SELECT client_name_ciphertext FROM staff WHERE id = ?",
+            (created.json()["owner_id"],),
+        ).fetchone()["client_name_ciphertext"]
+    assert "Bhanu" not in private_client_name
     assert saved_hostel["floors"][0]["rooms"][0]["monthly_rent_paise"] == 1250000
     assert saved_hostel["floors"][0]["rooms"][1]["monthly_rent_paise"] == 800000
     with database.read_connection() as connection:
@@ -2563,6 +2607,83 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
             "/api/session", json={"username": "new-owner", "password": "New-owner-password1!"}
         )
         assert owner_login.status_code == 200
+        assert owner_login.json()["user"]["onboarding_required"] is True
+        assert new_owner_client.get("/api/dashboard").status_code == 403
+        monkeypatch.setattr(config, "HOSTEL_SMTP_HOST", "smtp.example.com")
+        monkeypatch.setattr(config, "HOSTEL_SMTP_FROM", "no-reply@example.com")
+        sent_owner_codes: list[tuple[str, str, str]] = []
+        monkeypatch.setattr(
+            "app.main.send_owner_account_code",
+            lambda email, code, purpose: sent_owner_codes.append((email, code, purpose)),
+        )
+        verification = new_owner_client.post(
+            "/api/session/email/verification/request",
+            json={"email": "Bhanu.Owner@example.com"},
+            headers={"X-CSRF-Token": owner_login.json()["csrf_token"]},
+        )
+        assert verification.status_code == 200
+        assert len(sent_owner_codes) == 1
+        assert sent_owner_codes[0][0] == "bhanu.owner@example.com"
+        assert sent_owner_codes[0][2] == "email_verification"
+        code = sent_owner_codes[0][1]
+        wrong_code = "00000000" if code != "00000000" else "00000001"
+        invalid_verification = new_owner_client.post(
+            "/api/session/email/verification/confirm",
+            json={"code": wrong_code},
+            headers={"X-CSRF-Token": owner_login.json()["csrf_token"]},
+        )
+        assert invalid_verification.status_code == 400
+        verified = new_owner_client.post(
+            "/api/session/email/verification/confirm",
+            json={"code": code},
+            headers={"X-CSRF-Token": owner_login.json()["csrf_token"]},
+        )
+        assert verified.status_code == 200
+        assert new_owner_client.get("/api/session").json()["user"]["email_verified"] is True
+        assert new_owner_client.get("/api/dashboard").status_code == 403
+        with database.read_connection() as connection:
+            owner_email = connection.execute(
+                "SELECT email_ciphertext, email_verified_at, password_reset_required FROM staff WHERE id = ?",
+                (created.json()["owner_id"],),
+            ).fetchone()
+        assert "bhanu.owner@example.com" not in owner_email["email_ciphertext"]
+        assert owner_email["email_verified_at"]
+        assert owner_email["password_reset_required"] == 1
+        requested_reset = new_owner_client.post("/api/password/forgot", json={"username": "new-owner"})
+        assert requested_reset.status_code == 200
+        assert sent_owner_codes[-1][0] == "bhanu.owner@example.com"
+        assert sent_owner_codes[-1][2] == "password_reset"
+        reset_code = sent_owner_codes[-1][1]
+        wrong_reset_code = "00000000" if reset_code != "00000000" else "00000001"
+        invalid_reset = new_owner_client.post(
+            "/api/password/reset",
+            json={
+                "username": "new-owner",
+                "code": wrong_reset_code,
+                "password": "Client-Changed-password1!",
+            },
+        )
+        assert invalid_reset.status_code == 400
+        reset_password = new_owner_client.post(
+            "/api/password/reset",
+            json={
+                "username": "new-owner",
+                "code": reset_code,
+                "password": "Client-Changed-password1!",
+            },
+        )
+        assert reset_password.status_code == 200
+        assert new_owner_client.get("/api/session").status_code == 401
+        assert new_owner_client.post(
+            "/api/session",
+            json={"username": "new-owner", "password": "New-owner-password1!"},
+        ).status_code == 401
+        owner_login = new_owner_client.post(
+            "/api/session",
+            json={"username": "new-owner", "password": "Client-Changed-password1!"},
+        )
+        assert owner_login.status_code == 200
+        assert owner_login.json()["user"]["onboarding_required"] is False
         owner_dashboard = new_owner_client.get("/api/dashboard").json()
         assert owner_dashboard["hostels"][0]["ac_type"] == "ac"
         assert owner_dashboard["hostels"][0]["address"] == "12 Palm Street, Central District"
@@ -2583,6 +2704,7 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
     no_ground_client = client.post(
         "/api/platform/clients",
         json={
+            "client_name": "No Ground Client",
             "owner_username": "no-ground-owner",
             "password": "NoGround-password1!",
             "hostel_name": "No Ground Hostel",
@@ -2592,6 +2714,48 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
         headers={"X-CSRF-Token": platform_csrf},
     )
     assert no_ground_client.status_code == 201
+    inactivity_cutoff = main_module._shift_calendar_month(
+        datetime.now(ZoneInfo("Asia/Kolkata")).date(),
+        -2,
+    )
+    boundary_registration = datetime.combine(inactivity_cutoff, datetime.min.time(), tzinfo=timezone.utc)
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE staff SET created_at = ? WHERE id = ?",
+            (boundary_registration.isoformat(), no_ground_client.json()["owner_id"]),
+        )
+    boundary_row = next(
+        row
+        for row in client.get("/api/platform/dashboard").json()["clients"]
+        if row["owner_id"] == no_ground_client.json()["owner_id"]
+    )
+    assert boundary_row["status"] == "active"
+
+    old_registration = boundary_registration - timedelta(days=1)
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE staff SET created_at = ? WHERE id = ?",
+            (old_registration.isoformat(), no_ground_client.json()["owner_id"]),
+        )
+    inactive_row = next(
+        row
+        for row in client.get("/api/platform/dashboard").json()["clients"]
+        if row["owner_id"] == no_ground_client.json()["owner_id"]
+    )
+    assert inactive_row["status"] == "inactive"
+    assert inactive_row["registered_on"] == old_registration.astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
+    with TestClient(app) as no_ground_login_client:
+        recent_login = no_ground_login_client.post(
+            "/api/session",
+            json={"username": "no-ground-owner", "password": "NoGround-password1!"},
+        )
+        assert recent_login.status_code == 200
+    active_row = next(
+        row
+        for row in client.get("/api/platform/dashboard").json()["clients"]
+        if row["owner_id"] == no_ground_client.json()["owner_id"]
+    )
+    assert active_row["status"] == "active"
     no_ground_setup = client.put(
         f"/api/platform/hostels/{no_ground_client.json()['hostel_id']}/setup",
         json={"ac_type": "mixed", "upper_floor_count": 2},
@@ -2625,6 +2789,13 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
         json={"owner_id": "admin-id", "name": "Owner Must Not Create This"},
         headers={"X-CSRF-Token": owner_csrf},
     ).status_code == 401
+
+
+def test_client_tenure_uses_the_requested_year_month_notation():
+    assert main_module._client_tenure_label(date(2026, 12, 10), date(2026, 12, 10)) == "0.0"
+    assert main_module._client_tenure_label(date(2026, 11, 10), date(2026, 12, 10)) == "0.1"
+    assert main_module._client_tenure_label(date(2025, 12, 10), date(2026, 12, 10)) == "0.12"
+    assert main_module._client_tenure_label(date(2025, 11, 10), date(2026, 12, 10)) == "1.1"
 
 
 def test_owner_room_type_charges_flow_through_rooms_vacancy_and_booking(logged_in_client):
@@ -2916,6 +3087,33 @@ def test_platform_forgot_password_requires_mail_configuration(logged_in_client, 
     assert "not configured" in response.json()["detail"].lower()
 
 
+def test_platform_forgot_password_reports_email_delivery_failure(logged_in_client, monkeypatch: pytest.MonkeyPatch):
+    client, _ = logged_in_client
+    login_platform(client)
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE platform_accounts SET recovery_email = ? WHERE username = ?",
+            ("developer@example.com", "developer"),
+        )
+    monkeypatch.setattr(config, "HOSTEL_SMTP_HOST", "smtp.example.com")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_FROM", "no-reply@example.com")
+
+    def fail_delivery(_email: str, _code: str) -> None:
+        raise RuntimeError("SMTP authentication failed")
+
+    monkeypatch.setattr("app.main.send_platform_password_reset_code", fail_delivery)
+
+    response = client.post("/api/platform/password/forgot", json={"username": "developer"})
+
+    assert response.status_code == 503
+    assert "email delivery is temporarily unavailable" in response.json()["detail"].lower()
+    with database.read_connection() as connection:
+        pending_codes = connection.execute(
+            "SELECT COUNT(*) FROM platform_password_resets"
+        ).fetchone()[0]
+    assert pending_codes == 0
+
+
 def test_send_platform_password_reset_code_sends_email_without_other_context(monkeypatch: pytest.MonkeyPatch):
     sent_messages = []
 
@@ -2943,6 +3141,99 @@ def test_send_platform_password_reset_code_sends_email_without_other_context(mon
 
     assert len(sent_messages) == 1
     assert sent_messages[0]["To"] == "developer@example.com"
+
+
+def test_send_platform_password_reset_code_uses_gmail_xoauth2(monkeypatch: pytest.MonkeyPatch):
+    class FakeSMTP:
+        instances = []
+
+        def __init__(self, *_args, **_kwargs):
+            self.instances.append(self)
+            self.sent_messages = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def ehlo(self):
+            pass
+
+        def starttls(self, **_kwargs):
+            pass
+
+        def auth(self, mechanism, authobject, initial_response_ok=False):
+            self.auth_mechanism = mechanism
+            self.auth_response = authobject(None)
+            self.challenge_response = authobject(b"oauth-error")
+            assert initial_response_ok is True
+
+        def send_message(self, message):
+            self.sent_messages.append(message)
+
+    token_requests = []
+
+    def fake_urlopen(request, timeout):
+        token_requests.append((request, timeout))
+        return BytesIO(b'{"access_token":"test-access-token"}')
+
+    monkeypatch.setattr(config, "HOSTEL_SMTP_HOST", "smtp.gmail.com")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_PORT", 587)
+    monkeypatch.setattr(config, "HOSTEL_SMTP_USE_SSL", False)
+    monkeypatch.setattr(config, "HOSTEL_SMTP_USERNAME", "sender@gmail.com")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_PASSWORD", "")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_OAUTH_CLIENT_ID", "test-client-id")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_OAUTH_CLIENT_SECRET", "test-client-secret")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_OAUTH_REFRESH_TOKEN", "test-refresh-token")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_FROM", "sender@gmail.com")
+    monkeypatch.setattr(main_module.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(main_module.smtplib, "SMTP", FakeSMTP)
+
+    main_module.send_platform_password_reset_code("recipient@example.com", "12345678")
+
+    smtp = FakeSMTP.instances[0]
+    assert token_requests[0][0].full_url == "https://oauth2.googleapis.com/token"
+    assert token_requests[0][1] == 10
+    assert b"grant_type=refresh_token" in token_requests[0][0].data
+    assert smtp.auth_mechanism == "XOAUTH2"
+    assert smtp.auth_response == "user=sender@gmail.com\x01auth=Bearer test-access-token\x01\x01"
+    assert smtp.challenge_response == ""
+    assert smtp.sent_messages[0]["To"] == "recipient@example.com"
+
+
+def test_smtp_auth_uses_password_when_oauth_is_not_configured(monkeypatch: pytest.MonkeyPatch):
+    class FakeSMTP:
+        def __init__(self):
+            self.login_args = None
+
+        def login(self, username, password):
+            self.login_args = (username, password)
+
+    monkeypatch.setattr(config, "HOSTEL_SMTP_USERNAME", "sender@example.com")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_PASSWORD", "smtp-app-password")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_OAUTH_CLIENT_ID", "")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_OAUTH_CLIENT_SECRET", "")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_OAUTH_REFRESH_TOKEN", "")
+    smtp = FakeSMTP()
+
+    main_module._authenticate_smtp(smtp)
+
+    assert smtp.login_args == ("sender@example.com", "smtp-app-password")
+
+
+def test_smtp_auth_rejects_partial_oauth_configuration(monkeypatch: pytest.MonkeyPatch):
+    class FakeSMTP:
+        def login(self, *_args):
+            raise AssertionError("Password authentication must not be used with partial OAuth settings.")
+
+    monkeypatch.setattr(config, "HOSTEL_SMTP_USERNAME", "sender@example.com")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_OAUTH_CLIENT_ID", "test-client-id")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_OAUTH_CLIENT_SECRET", "")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_OAUTH_REFRESH_TOKEN", "")
+
+    with pytest.raises(RuntimeError, match="All Google SMTP OAuth client settings are required"):
+        main_module._authenticate_smtp(FakeSMTP())
 
 
 def test_cli_password_reset_updates_hash_and_revokes_sessions(logged_in_client, monkeypatch: pytest.MonkeyPatch):

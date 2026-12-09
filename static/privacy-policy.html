@@ -31,9 +31,10 @@
 
     <h2>Information handled by the service</h2>
     <p>
-      Depending on how the service is used, it may handle staff account names and
-      credentials; resident and applicant names, phone numbers, emergency-contact
-      details, purpose of stay, workplace or college address, Aadhaar details,
+      Depending on how the service is used, it may handle hostel client names;
+      staff account names and credentials; resident and applicant names, phone
+      numbers, emergency-contact details, purpose of stay, workplace or college
+      address, Aadhaar details,
       uploaded photographs, room and bed assignments, joining and check-out dates,
       payment status and balances, and records of administrative actions. Guest
       applications require an emergency contact and relationship, Aadhaar number
@@ -56,10 +57,14 @@
     <p>
       Information is used to provide hostel operations, respond to vacancy and
       visit enquiries, manage payments, send opted-in WhatsApp communications,
-      secure accounts, and maintain administrative records. Selected identifiers
-      and uploaded images are encrypted before storage. Operational information
-      such as room assignments, dates, and payment balances is stored in the
-      application database and is not field-encrypted. Access to resident records
+      secure accounts, classify client accounts by sign-in recency, and maintain
+      administrative records. Selected identifiers,
+      including hostel client names, and uploaded images are encrypted before
+      storage. Operational information such as room assignments, dates, and
+      payment balances is stored in the application database and is not
+      field-encrypted. For owner account onboarding and recovery, the service
+      stores the owner's verified email address in encrypted form and uses it
+      to send verification and password-reset codes. Access to resident records
       and documents is restricted to authorized staff accounts. Uploaded image
       metadata is removed during processing.
     </p>

@@ -17,6 +17,10 @@ CREATE TABLE IF NOT EXISTS staff (
     id TEXT PRIMARY KEY,
     owner_id TEXT REFERENCES staff(id),
     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    client_name_ciphertext TEXT,
+    email_ciphertext TEXT,
+    email_verified_at TEXT,
+    password_reset_required INTEGER NOT NULL DEFAULT 0 CHECK (password_reset_required IN (0, 1)),
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('admin', 'warden')),
     active INTEGER NOT NULL DEFAULT 1,
@@ -53,6 +57,27 @@ CREATE TABLE IF NOT EXISTS platform_password_resets (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS platform_password_reset_account ON platform_password_resets(account_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS staff_email_verifications (
+    id TEXT PRIMARY KEY,
+    staff_id TEXT NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+    email_ciphertext TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS staff_email_verification_account
+ON staff_email_verifications(staff_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS staff_password_resets (
+    id TEXT PRIMARY KEY,
+    staff_id TEXT NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS staff_password_reset_account
+ON staff_password_resets(staff_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS subscription_payments (
     id TEXT PRIMARY KEY,
     owner_id TEXT NOT NULL REFERENCES staff(id),
@@ -294,6 +319,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS audit_created_at ON audit_log(created_at DESC);
+CREATE INDEX IF NOT EXISTS audit_staff_action_created
+ON audit_log(staff_id, action, created_at DESC);
 CREATE TABLE IF NOT EXISTS login_attempts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL,
@@ -565,6 +592,7 @@ def initialize_database() -> None:
             now = datetime.now(timezone.utc).isoformat()
             connection.execute("ALTER TABLE platform_accounts ADD COLUMN IF NOT EXISTS recovery_email TEXT")
             connection.execute("ALTER TABLE staff ADD COLUMN IF NOT EXISTS owner_id TEXT REFERENCES staff(id)")
+            connection.execute("ALTER TABLE staff ADD COLUMN IF NOT EXISTS client_name_ciphertext TEXT")
             connection.execute("ALTER TABLE hostels ADD COLUMN IF NOT EXISTS owner_id TEXT REFERENCES staff(id)")
             connection.execute(
                 "UPDATE staff SET owner_id = (SELECT id FROM staff WHERE role = 'admin' ORDER BY created_at LIMIT 1) "
@@ -823,6 +851,29 @@ def initialize_database() -> None:
                 )
                 connection.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (23, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            migration_twenty_four = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 24"
+            ).fetchone()
+            if not migration_twenty_four:
+                connection.execute("ALTER TABLE staff ADD COLUMN IF NOT EXISTS client_name_ciphertext TEXT")
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (24, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            migration_twenty_five = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 25"
+            ).fetchone()
+            if not migration_twenty_five:
+                connection.execute("ALTER TABLE staff ADD COLUMN IF NOT EXISTS email_ciphertext TEXT")
+                connection.execute("ALTER TABLE staff ADD COLUMN IF NOT EXISTS email_verified_at TEXT")
+                connection.execute(
+                    "ALTER TABLE staff ADD COLUMN IF NOT EXISTS password_reset_required "
+                    "INTEGER NOT NULL DEFAULT 0"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (25, ?) ON CONFLICT DO NOTHING",
                     (now,),
                 )
         return
@@ -1388,6 +1439,37 @@ def initialize_database() -> None:
                 )
                 connection.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (23, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            migration_twenty_four = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 24"
+            ).fetchone()
+            if not migration_twenty_four:
+                staff_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(staff)").fetchall()
+                }
+                if "client_name_ciphertext" not in staff_columns:
+                    connection.execute("ALTER TABLE staff ADD COLUMN client_name_ciphertext TEXT")
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (24, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            migration_twenty_five = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 25"
+            ).fetchone()
+            if not migration_twenty_five:
+                staff_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(staff)").fetchall()
+                }
+                for column, definition in (
+                    ("email_ciphertext", "TEXT"),
+                    ("email_verified_at", "TEXT"),
+                    ("password_reset_required", "INTEGER NOT NULL DEFAULT 0"),
+                ):
+                    if column not in staff_columns:
+                        connection.execute(f"ALTER TABLE staff ADD COLUMN {column} {definition}")
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (25, ?)",
                     (datetime.now(timezone.utc).isoformat(),),
                 )
             connection.execute(

@@ -27,6 +27,18 @@
       "destination": "/api/pages/owner/setup"
     },
     {
+      "source": "/owner/verify-email",
+      "destination": "/api/pages/owner/verify-email"
+    },
+    {
+      "source": "/owner/forgot-password",
+      "destination": "/api/pages/owner/forgot-password"
+    },
+    {
+      "source": "/owner/reset-password",
+      "destination": "/api/pages/owner/reset-password"
+    },
+    {
       "source": "/platform/sign-in",
       "destination": "/api/pages/platform/sign-in"
     },

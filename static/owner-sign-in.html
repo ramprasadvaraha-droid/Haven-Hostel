@@ -9,7 +9,7 @@
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
   <title>Owner sign in | Haven Hostel</title>
   <link rel="stylesheet" href="/static/auth.css">
-  <script src="/static/auth.js" defer></script>
+  <script src="/static/auth.js?v=20261210-owner-onboarding" defer></script>
 </head>
 <body data-auth-page="owner-sign-in">
   <main class="auth-shell">
@@ -27,7 +27,7 @@
         <p class="auth-message" id="owner-sign-in-message" role="alert" hidden></p>
         <button class="auth-button" type="submit">Sign in</button>
       </form>
-      <p class="auth-footnote">Forgot your owner password? Contact your platform administrator to reset it.</p>
+      <p class="auth-footnote"><a href="/owner/forgot-password">Forgot your owner password?</a></p>
       <nav class="auth-links" aria-label="Owner sign-in links">
         <a href="/owner/setup">First-time setup</a>
         <a href="/">Back to Haven Hostel</a>

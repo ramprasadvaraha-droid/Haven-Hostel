@@ -11,6 +11,8 @@ import smtplib
 import sqlite3
 import ssl
 import uuid
+import urllib.request
+from calendar import monthrange
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -27,7 +29,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 from app import config, database
 from app.accounting import add_one_month, next_future_due_date
@@ -120,12 +122,51 @@ class PlatformPasswordResetConfirmRequest(StrongPasswordRequest):
     code: str = Field(min_length=8, max_length=8, pattern=r"^[0-9]{8}$")
 
 
+class OwnerEmailVerificationRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email_address(cls, email: str) -> str:
+        normalized = email.strip()
+        if not re.fullmatch(
+            r"[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?"
+            r"(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+",
+            normalized,
+            flags=re.IGNORECASE,
+        ):
+            raise ValueError("Enter a valid email address.")
+        return normalized.casefold()
+
+
+class OwnerEmailVerificationCodeRequest(BaseModel):
+    code: str = Field(min_length=8, max_length=8, pattern=r"^[0-9]{8}$")
+
+
+class OwnerPasswordResetCodeRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=40)
+
+
+class OwnerPasswordResetConfirmRequest(StrongPasswordRequest):
+    username: str = Field(min_length=3, max_length=40)
+    code: str = Field(min_length=8, max_length=8, pattern=r"^[0-9]{8}$")
+
+
 class PlatformClientRequest(StrongPasswordRequest):
+    client_name: str = Field(min_length=2, max_length=100)
     owner_username: str = Field(min_length=3, max_length=40, pattern=r"^[A-Za-z0-9._-]+$")
     hostel_name: str = Field(min_length=2, max_length=100)
     hostel_address: str = Field(min_length=5, max_length=300)
     location: str | None = Field(default=None, max_length=160)
     owner_mobile: str = Field(min_length=10, max_length=20, pattern=r"^\+?[0-9\s().-]{10,20}$")
+
+    @field_validator("client_name")
+    @classmethod
+    def clean_client_name(cls, client_name: str) -> str:
+        normalized = client_name.strip()
+        if not normalized:
+            raise ValueError("Enter the client name.")
+        return normalized
 
     @field_validator("hostel_address")
     @classmethod
@@ -418,6 +459,24 @@ def owner_sign_in_page() -> FileResponse:
     return _auth_page("owner-sign-in.html")
 
 
+@app.get("/owner/verify-email")
+@app.get("/api/pages/owner/verify-email", include_in_schema=False)
+def owner_verify_email_page() -> FileResponse:
+    return _auth_page("owner-verify-email.html")
+
+
+@app.get("/owner/forgot-password")
+@app.get("/api/pages/owner/forgot-password", include_in_schema=False)
+def owner_forgot_password_page() -> FileResponse:
+    return _auth_page("owner-forgot-password.html")
+
+
+@app.get("/owner/reset-password")
+@app.get("/api/pages/owner/reset-password", include_in_schema=False)
+def owner_reset_password_page() -> FileResponse:
+    return _auth_page("owner-reset-password.html")
+
+
 @app.get("/owner/setup")
 @app.get("/api/pages/owner/setup", include_in_schema=False)
 def owner_setup_page() -> FileResponse:
@@ -679,12 +738,27 @@ def current_staff(request: Request) -> dict[str, str]:
     token_hash = hash_session_token(raw_token)
     with database.read_connection() as connection:
         row = connection.execute(
-            "SELECT s.id, s.owner_id, s.username, s.role, s.active, ss.csrf_token, ss.expires_at "
+            "SELECT s.id, s.owner_id, s.username, s.role, s.active, s.email_verified_at, "
+            "s.password_reset_required, ss.csrf_token, ss.expires_at "
             "FROM sessions ss JOIN staff s ON s.id = ss.staff_id WHERE ss.token_hash = ?",
             (token_hash,),
         ).fetchone()
     if not row or not row["active"] or row["expires_at"] <= now:
         raise HTTPException(status_code=401, detail="Your session has expired. Sign in again.")
+    onboarding_required = bool(row["password_reset_required"])
+    request.state.owner_onboarding_required = onboarding_required
+    request.state.owner_email_verified = bool(row["email_verified_at"])
+    allowed_onboarding_paths = {
+        "/api/session",
+        "/api/session/logout",
+        "/api/session/email/verification/request",
+        "/api/session/email/verification/confirm",
+    }
+    if onboarding_required and request.url.path not in allowed_onboarding_paths:
+        raise HTTPException(
+            status_code=403,
+            detail="Verify your email and reset your temporary password to continue.",
+        )
     csrf_token, needs_encryption = decrypt_csrf_token(row["csrf_token"])
     if needs_encryption:
         with database.transaction() as connection:
@@ -937,10 +1011,14 @@ def request_platform_password_reset(payload: PlatformPasswordResetRequest, reque
         return {"message": "If an active Employer account has a recovery email, a code has been sent."}
     try:
         send_platform_password_reset_code(recovery_email, code)
-    except (OSError, smtplib.SMTPException, RuntimeError):
+    except (OSError, smtplib.SMTPException, RuntimeError) as error:
         logger.exception("Failed to send an Employer password reset email")
         with database.transaction() as connection:
             connection.execute("DELETE FROM platform_password_resets WHERE id = ?", (reset_id,))
+        raise HTTPException(
+            status_code=503,
+            detail="Email delivery is temporarily unavailable. Try again later or contact the platform administrator.",
+        ) from error
     return {"message": "If an active Employer account has a recovery email, a code has been sent."}
 
 
@@ -1011,8 +1089,97 @@ def send_platform_password_reset_code(email_address: str, code: str) -> None:
             smtp.ehlo()
             smtp.starttls(context=ssl.create_default_context())
             smtp.ehlo()
-        if config.HOSTEL_SMTP_USERNAME:
-            smtp.login(config.HOSTEL_SMTP_USERNAME, config.HOSTEL_SMTP_PASSWORD)
+        _authenticate_smtp(smtp)
+        smtp.send_message(message)
+
+
+def _google_smtp_access_token() -> str:
+    oauth_values = (
+        config.HOSTEL_SMTP_OAUTH_CLIENT_ID,
+        config.HOSTEL_SMTP_OAUTH_CLIENT_SECRET,
+        config.HOSTEL_SMTP_OAUTH_REFRESH_TOKEN,
+    )
+    if not all(oauth_values):
+        raise RuntimeError("All Google SMTP OAuth client settings are required.")
+    body = urlencode(
+        {
+            "client_id": oauth_values[0],
+            "client_secret": oauth_values[1],
+            "refresh_token": oauth_values[2],
+            "grant_type": "refresh_token",
+        }
+    ).encode("ascii")
+    request = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        token_response = json.load(response)
+    access_token = token_response.get("access_token")
+    if not isinstance(access_token, str) or not access_token:
+        raise RuntimeError("Google OAuth did not return an access token.")
+    return access_token
+
+
+def _authenticate_smtp(smtp: smtplib.SMTP) -> None:
+    oauth_values = (
+        config.HOSTEL_SMTP_OAUTH_CLIENT_ID,
+        config.HOSTEL_SMTP_OAUTH_CLIENT_SECRET,
+        config.HOSTEL_SMTP_OAUTH_REFRESH_TOKEN,
+    )
+    if any(oauth_values):
+        if not config.HOSTEL_SMTP_USERNAME:
+            raise RuntimeError("HOSTEL_SMTP_USERNAME is required for SMTP OAuth.")
+        access_token = _google_smtp_access_token()
+
+        def xoauth2_response(challenge: bytes | None) -> str:
+            if challenge is not None:
+                return ""
+            return f"user={config.HOSTEL_SMTP_USERNAME}\x01auth=Bearer {access_token}\x01\x01"
+
+        smtp.auth("XOAUTH2", xoauth2_response, initial_response_ok=True)
+    elif config.HOSTEL_SMTP_USERNAME:
+        smtp.login(config.HOSTEL_SMTP_USERNAME, config.HOSTEL_SMTP_PASSWORD)
+
+
+def send_owner_account_code(
+    email_address: str,
+    code: str,
+    purpose: Literal["email_verification", "password_reset"],
+) -> None:
+    if not config.HOSTEL_SMTP_HOST or not config.HOSTEL_SMTP_FROM:
+        raise RuntimeError("Owner account email is not configured.")
+    if purpose == "email_verification":
+        subject = "Verify your Haven Hostel email"
+        message_text = (
+            f"Your Haven Hostel email verification code is {code}. "
+            "It expires in 15 minutes. If you did not request this code, you can ignore this email."
+        )
+    elif purpose == "password_reset":
+        subject = "Your Haven Hostel password reset code"
+        message_text = (
+            f"Your Haven Hostel owner password reset code is {code}. "
+            "It expires in 15 minutes. If you did not request this code, you can ignore this email."
+        )
+    else:
+        raise ValueError("Unsupported owner account email code purpose.")
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = config.HOSTEL_SMTP_FROM
+    message["To"] = email_address
+    message.set_content(message_text)
+    smtp_class = smtplib.SMTP_SSL if config.HOSTEL_SMTP_USE_SSL else smtplib.SMTP
+    smtp_options = {"timeout": 10}
+    if config.HOSTEL_SMTP_USE_SSL:
+        smtp_options["context"] = ssl.create_default_context()
+    with smtp_class(config.HOSTEL_SMTP_HOST, config.HOSTEL_SMTP_PORT, **smtp_options) as smtp:
+        if not config.HOSTEL_SMTP_USE_SSL:
+            smtp.ehlo()
+            smtp.starttls(context=ssl.create_default_context())
+            smtp.ehlo()
+        _authenticate_smtp(smtp)
         smtp.send_message(message)
 
 
@@ -1059,8 +1226,7 @@ def _send_monthly_report_email(
             smtp.ehlo()
             smtp.starttls(context=ssl.create_default_context())
             smtp.ehlo()
-        if config.HOSTEL_SMTP_USERNAME:
-            smtp.login(config.HOSTEL_SMTP_USERNAME, config.HOSTEL_SMTP_PASSWORD)
+        _authenticate_smtp(smtp)
         smtp.send_message(message)
 
 
@@ -1292,7 +1458,8 @@ def login(payload: LoginRequest, request: Request, response: Response) -> dict[s
             (payload.username.casefold(), address_hash, cutoff),
         ).fetchone()[0]
         row = connection.execute(
-            "SELECT id, username, password_hash, role, active FROM staff WHERE username = ?",
+            "SELECT id, username, password_hash, role, active, password_reset_required, email_verified_at "
+            "FROM staff WHERE username = ?",
             (payload.username,),
         ).fetchone()
     if failures >= 8:
@@ -1327,12 +1494,28 @@ def login(payload: LoginRequest, request: Request, response: Response) -> dict[s
         samesite="strict",
         path="/",
     )
-    return {"user": {"username": row["username"], "role": row["role"]}, "csrf_token": csrf_token}
+    return {
+        "user": {
+            "username": row["username"],
+            "role": row["role"],
+            "onboarding_required": bool(row["password_reset_required"]),
+            "email_verified": bool(row["email_verified_at"]),
+        },
+        "csrf_token": csrf_token,
+    }
 
 
 @app.get("/api/session")
 def session_info(request: Request, staff: dict[str, str] = Depends(current_staff)) -> dict[str, object]:
-    return {"user": {"username": staff["username"], "role": staff["role"]}, "csrf_token": request.state.csrf_token}
+    return {
+        "user": {
+            "username": staff["username"],
+            "role": staff["role"],
+            "onboarding_required": request.state.owner_onboarding_required,
+            "email_verified": request.state.owner_email_verified,
+        },
+        "csrf_token": request.state.csrf_token,
+    }
 
 
 @app.post("/api/session/logout")
@@ -1343,6 +1526,201 @@ def logout(request: Request, response: Response, staff: dict[str, str] = Depends
         database.write_audit(connection, staff["id"], "auth.logout", "staff", staff["id"])
     response.delete_cookie(config.COOKIE_NAME, path="/", httponly=True, secure=config.COOKIE_SECURE, samesite="strict")
     return {"ok": True}
+
+
+@app.post("/api/session/email/verification/request")
+def request_owner_email_verification(
+    payload: OwnerEmailVerificationRequest,
+    request: Request,
+    staff: dict[str, str] = Depends(require_write),
+) -> dict[str, str]:
+    if not request.state.owner_onboarding_required:
+        raise HTTPException(status_code=409, detail="Email verification is not required for this account.")
+    if request.state.owner_email_verified:
+        raise HTTPException(status_code=409, detail="Your email is already verified.")
+    if not config.HOSTEL_SMTP_HOST or not config.HOSTEL_SMTP_FROM:
+        raise HTTPException(status_code=503, detail="Email verification is unavailable. Contact the platform administrator.")
+
+    now = datetime.now(timezone.utc)
+    now_text = now.isoformat()
+    address = request.client.host if request.client else "unknown"
+    address_hash = hash_address(address)
+    rate_key = f"owner:verify:{staff['id']}"
+    verification_id = str(uuid.uuid4())
+    code = f"{secrets.randbelow(100_000_000):08d}"
+    with database.transaction() as connection:
+        recent_requests = connection.execute(
+            "SELECT COUNT(*) FROM login_attempts WHERE username = ? AND address_hash = ? "
+            "AND succeeded = 0 AND attempted_at > ?",
+            (rate_key, address_hash, (now - timedelta(hours=1)).isoformat()),
+        ).fetchone()[0]
+        if recent_requests >= 3:
+            raise HTTPException(status_code=429, detail="Too many verification codes requested. Try again later.")
+        connection.execute(
+            "INSERT INTO login_attempts (username, address_hash, succeeded, attempted_at) VALUES (?, ?, 0, ?)",
+            (rate_key, address_hash, now_text),
+        )
+        connection.execute("DELETE FROM staff_email_verifications WHERE staff_id = ?", (staff["id"],))
+        connection.execute(
+            "INSERT INTO staff_email_verifications "
+            "(id, staff_id, email_ciphertext, code_hash, attempts, expires_at, created_at) "
+            "VALUES (?, ?, ?, ?, 0, ?, ?)",
+            (
+                verification_id,
+                staff["id"],
+                encrypt_text(payload.email),
+                hash_password(code),
+                (now + timedelta(minutes=15)).isoformat(),
+                now_text,
+            ),
+        )
+    try:
+        send_owner_account_code(payload.email, code, "email_verification")
+    except (OSError, smtplib.SMTPException, RuntimeError) as error:
+        logger.exception("Failed to send an owner email verification code for staff %s.", staff["id"])
+        with database.transaction() as connection:
+            connection.execute("DELETE FROM staff_email_verifications WHERE id = ?", (verification_id,))
+        raise HTTPException(status_code=503, detail="The verification email could not be sent. Try again later.") from error
+    return {"message": "A verification code has been sent to your email address."}
+
+
+@app.post("/api/session/email/verification/confirm")
+def confirm_owner_email_verification(
+    payload: OwnerEmailVerificationCodeRequest,
+    request: Request,
+    staff: dict[str, str] = Depends(require_write),
+) -> dict[str, str]:
+    if not request.state.owner_onboarding_required:
+        raise HTTPException(status_code=409, detail="Email verification is not required for this account.")
+    now_text = datetime.now(timezone.utc).isoformat()
+    verified = False
+    with database.transaction() as connection:
+        verification = connection.execute(
+            "SELECT id, email_ciphertext, code_hash, attempts FROM staff_email_verifications "
+            "WHERE staff_id = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+            (staff["id"], now_text),
+        ).fetchone()
+        if verification and verification["attempts"] < 5 and verify_password(
+            verification["code_hash"], payload.code
+        ):
+            connection.execute(
+                "UPDATE staff SET email_ciphertext = ?, email_verified_at = ? WHERE id = ?",
+                (verification["email_ciphertext"], now_text, staff["id"]),
+            )
+            connection.execute("DELETE FROM staff_email_verifications WHERE staff_id = ?", (staff["id"],))
+            database.write_audit(connection, staff["id"], "auth.email_verified", "staff", staff["id"])
+            verified = True
+        elif verification:
+            connection.execute(
+                "UPDATE staff_email_verifications SET attempts = attempts + 1 WHERE id = ?",
+                (verification["id"],),
+            )
+    if not verified:
+        raise HTTPException(status_code=400, detail="The verification code is invalid or expired.")
+    return {"status": "verified"}
+
+
+@app.post("/api/password/forgot")
+def request_owner_password_reset(
+    payload: OwnerPasswordResetCodeRequest,
+    request: Request,
+) -> dict[str, str]:
+    if not config.HOSTEL_SMTP_HOST or not config.HOSTEL_SMTP_FROM:
+        raise HTTPException(status_code=503, detail="Owner password recovery is not configured. Contact the platform administrator.")
+
+    now = datetime.now(timezone.utc)
+    now_text = now.isoformat()
+    cutoff = (now - timedelta(minutes=15)).isoformat()
+    address = request.client.host if request.client else "unknown"
+    address_hash = hash_address(address)
+    username_key = f"owner:reset:{payload.username.casefold()}"
+    code = f"{secrets.randbelow(100_000_000):08d}"
+    reset_id = str(uuid.uuid4())
+    reset_email = None
+    with database.transaction() as connection:
+        recent_requests = connection.execute(
+            "SELECT COUNT(*) FROM login_attempts WHERE username = ? AND address_hash = ? "
+            "AND succeeded = 0 AND attempted_at > ?",
+            (username_key, address_hash, cutoff),
+        ).fetchone()[0]
+        if recent_requests >= 5:
+            raise HTTPException(status_code=429, detail="Too many password reset requests. Try again later.")
+        connection.execute(
+            "INSERT INTO login_attempts (username, address_hash, succeeded, attempted_at) VALUES (?, ?, 0, ?)",
+            (username_key, address_hash, now_text),
+        )
+        owner = connection.execute(
+            "SELECT id, email_ciphertext FROM staff WHERE username = ? AND role = 'admin' "
+            "AND active = 1 AND email_verified_at IS NOT NULL",
+            (payload.username,),
+        ).fetchone()
+        if owner and owner["email_ciphertext"]:
+            recent_codes = connection.execute(
+                "SELECT COUNT(*) FROM staff_password_resets WHERE staff_id = ? AND created_at > ?",
+                (owner["id"], (now - timedelta(hours=1)).isoformat()),
+            ).fetchone()[0]
+            if recent_codes < 3:
+                reset_email = decrypt_text(owner["email_ciphertext"])
+                connection.execute("DELETE FROM staff_password_resets WHERE staff_id = ?", (owner["id"],))
+                connection.execute(
+                    "INSERT INTO staff_password_resets "
+                    "(id, staff_id, code_hash, attempts, expires_at, created_at) "
+                    "VALUES (?, ?, ?, 0, ?, ?)",
+                    (
+                        reset_id,
+                        owner["id"],
+                        hash_password(code),
+                        (now + timedelta(minutes=15)).isoformat(),
+                        now_text,
+                    ),
+                )
+    if not reset_email:
+        password_hasher.hash(payload.username)
+        return {"message": "If an active owner account has a verified email, a code has been sent."}
+    try:
+        send_owner_account_code(reset_email, code, "password_reset")
+    except (OSError, smtplib.SMTPException, RuntimeError) as error:
+        logger.exception("Failed to send an owner password reset code.")
+        with database.transaction() as connection:
+            connection.execute("DELETE FROM staff_password_resets WHERE id = ?", (reset_id,))
+        raise HTTPException(status_code=503, detail="The reset email could not be sent. Try again later.") from error
+    return {"message": "If an active owner account has a verified email, a code has been sent."}
+
+
+@app.post("/api/password/reset")
+def reset_owner_password(payload: OwnerPasswordResetConfirmRequest) -> dict[str, str]:
+    now_text = datetime.now(timezone.utc).isoformat()
+    reset_succeeded = False
+    reset_username = ""
+    with database.transaction() as connection:
+        owner = connection.execute(
+            "SELECT id, username FROM staff WHERE username = ? AND role = 'admin' AND active = 1",
+            (payload.username,),
+        ).fetchone()
+        reset = connection.execute(
+            "SELECT id, code_hash, attempts FROM staff_password_resets "
+            "WHERE staff_id = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+            (owner["id"], now_text),
+        ).fetchone() if owner else None
+        if reset and reset["attempts"] < 5 and verify_password(reset["code_hash"], payload.code):
+            connection.execute(
+                "UPDATE staff SET password_hash = ?, password_reset_required = 0 WHERE id = ?",
+                (hash_password(payload.password), owner["id"]),
+            )
+            connection.execute("DELETE FROM sessions WHERE staff_id = ?", (owner["id"],))
+            connection.execute("DELETE FROM staff_password_resets WHERE staff_id = ?", (owner["id"],))
+            connection.execute("DELETE FROM staff_email_verifications WHERE staff_id = ?", (owner["id"],))
+            database.write_audit(connection, owner["id"], "auth.password_reset", "staff", owner["id"])
+            reset_succeeded = True
+            reset_username = owner["username"]
+        elif reset:
+            connection.execute(
+                "UPDATE staff_password_resets SET attempts = attempts + 1 WHERE id = ?",
+                (reset["id"],),
+            )
+    if not reset_succeeded:
+        raise HTTPException(status_code=400, detail="The reset code is invalid or expired.")
+    return {"status": "reset", "username": reset_username}
 
 
 def due_date_after_one_month(joining_date: date) -> date:
@@ -2172,6 +2550,29 @@ def update_hostel_room_charges(
     return {"hostel_id": hostel_id, "charges": saved_charges}
 
 
+def _shift_calendar_month(value: date, months: int) -> date:
+    target_month_index = value.year * 12 + value.month - 1 + months
+    target_year, target_month_index = divmod(target_month_index, 12)
+    target_month = target_month_index + 1
+    return date(target_year, target_month, min(value.day, monthrange(target_year, target_month)[1]))
+
+
+def _client_tenure_label(registered_on: date, today: date) -> str:
+    elapsed_months = (today.year - registered_on.year) * 12 + today.month - registered_on.month
+    if elapsed_months > 0 and _shift_calendar_month(registered_on, elapsed_months) > today:
+        elapsed_months -= 1
+    if elapsed_months <= 0:
+        return "0.0"
+    return f"{(elapsed_months - 1) // 12}.{(elapsed_months - 1) % 12 + 1}"
+
+
+def _timestamp_local_date(value: str) -> date:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(ZoneInfo("Asia/Kolkata")).date()
+
+
 @app.get("/api/platform/dashboard")
 def platform_dashboard(account: dict[str, str] = Depends(current_platform_user)) -> dict[str, object]:
     with database.read_connection() as connection:
@@ -2185,19 +2586,25 @@ def platform_dashboard(account: dict[str, str] = Depends(current_platform_user))
             "AS subscription_pending_paise"
         ).fetchone()
         client_rows = connection.execute(
-            "SELECT owner.id AS owner_id, owner.username AS owner_username, hostel.id AS hostel_id, "
+            "SELECT owner.id AS owner_id, owner.username AS owner_username, "
+            "owner.client_name_ciphertext, owner.created_at AS registered_at, "
+            "recent_login.last_login_at, hostel.id AS hostel_id, "
             "hostel.name AS hostel_name, hostel.location_ciphertext, hostel.owner_mobile_ciphertext "
             "FROM hostels hostel JOIN staff owner ON owner.id = hostel.owner_id "
+            "LEFT JOIN (SELECT staff_id, MAX(created_at) AS last_login_at FROM audit_log "
+            "WHERE action = 'auth.login' GROUP BY staff_id) recent_login ON recent_login.staff_id = owner.id "
             "WHERE hostel.active = 1 ORDER BY owner.username COLLATE NOCASE, hostel.name COLLATE NOCASE"
         ).fetchall()
         owner_rows = connection.execute(
-            "SELECT owner.id AS owner_id, owner.username AS owner_username FROM staff owner "
+            "SELECT owner.id AS owner_id, owner.username AS owner_username, owner.client_name_ciphertext "
+            "FROM staff owner "
             "WHERE owner.role = 'admin' AND owner.active = 1 AND EXISTS "
             "(SELECT 1 FROM hostels hostel WHERE hostel.owner_id = owner.id AND hostel.active = 1) "
             "ORDER BY owner.username COLLATE NOCASE"
         ).fetchall()
         subscription_rows = connection.execute(
             "SELECT subscription.id, subscription.owner_id, owner.username AS owner_username, "
+            "owner.client_name_ciphertext, "
             "subscription.billing_period, subscription.amount_paise, subscription.due_date, subscription.status, "
             "subscription.received_at FROM subscription_payments subscription "
             "JOIN staff owner ON owner.id = subscription.owner_id "
@@ -2261,22 +2668,53 @@ def platform_dashboard(account: dict[str, str] = Depends(current_platform_user))
                     "occupied": 0,
                 }
             )
-    return {
-        "user": account,
-        "summary": dict(summary),
-        "clients": [
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    inactive_before = _shift_calendar_month(today, -2)
+    clients = []
+    for row in client_rows:
+        registered_on = _timestamp_local_date(row["registered_at"])
+        last_used_on = _timestamp_local_date(row["last_login_at"]) if row["last_login_at"] else registered_on
+        clients.append(
             {
                 "owner_id": row["owner_id"],
                 "owner_username": row["owner_username"],
+                "client_name": decrypt_text(row["client_name_ciphertext"])
+                if row["client_name_ciphertext"]
+                else row["owner_username"],
                 "hostel_id": row["hostel_id"],
                 "hostel_name": row["hostel_name"],
                 "location": decrypt_text(row["location_ciphertext"]) if row["location_ciphertext"] else "",
-                "owner_mobile": decrypt_text(row["owner_mobile_ciphertext"]) if row["owner_mobile_ciphertext"] else "",
+                "owner_mobile": decrypt_text(row["owner_mobile_ciphertext"])
+                if row["owner_mobile_ciphertext"]
+                else "",
+                "registered_on": registered_on.isoformat(),
+                "age": _client_tenure_label(registered_on, today),
+                "status": "inactive" if last_used_on < inactive_before else "active",
             }
-            for row in client_rows
+        )
+    return {
+        "user": account,
+        "summary": dict(summary),
+        "clients": clients,
+        "owners": [
+            {
+                "owner_id": row["owner_id"],
+                "owner_username": row["owner_username"],
+                "client_name": decrypt_text(row["client_name_ciphertext"])
+                if row["client_name_ciphertext"]
+                else row["owner_username"],
+            }
+            for row in owner_rows
         ],
-        "owners": [dict(row) for row in owner_rows],
-        "subscriptions": [dict(row) for row in subscription_rows],
+        "subscriptions": [
+            {
+                **dict(row),
+                "client_name": decrypt_text(row["client_name_ciphertext"])
+                if row["client_name_ciphertext"]
+                else row["owner_username"],
+            }
+            for row in subscription_rows
+        ],
         "hostels": list(hostels_by_id.values()),
         "room_type_charges": [dict(row) for row in room_type_charge_rows],
     }
@@ -2377,19 +2815,30 @@ def create_platform_client(
     owner_id = str(uuid.uuid4())
     hostel_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat()
+    client_name = payload.client_name.strip()
     owner_username = payload.owner_username.strip()
     hostel_name = payload.hostel_name.strip()
     hostel_address = payload.hostel_address.strip()
     location = payload.location.strip() if payload.location else ""
     owner_mobile = _normalize_phone(payload.owner_mobile)
+    if not client_name:
+        raise HTTPException(status_code=422, detail="Enter the client name.")
     if not hostel_name:
         raise HTTPException(status_code=422, detail="Enter a hostel name.")
     try:
         with database.transaction() as connection:
             connection.execute(
-                "INSERT INTO staff (id, owner_id, username, password_hash, role, created_at) "
-                "VALUES (?, ?, ?, ?, 'admin', ?)",
-                (owner_id, owner_id, owner_username, hash_password(payload.password), now),
+                "INSERT INTO staff "
+                "(id, owner_id, username, client_name_ciphertext, password_reset_required, password_hash, role, created_at) "
+                "VALUES (?, ?, ?, ?, 1, ?, 'admin', ?)",
+                (
+                    owner_id,
+                    owner_id,
+                    owner_username,
+                    encrypt_text(client_name),
+                    hash_password(payload.password),
+                    now,
+                ),
             )
             connection.execute(
                 "INSERT INTO hostels (id, owner_id, name, address_ciphertext, location_ciphertext, "
@@ -2411,11 +2860,21 @@ def create_platform_client(
                 "platform.client_create",
                 "hostel",
                 hostel_id,
-                {"owner_username": owner_username, "hostel_name": hostel_name, "created_by": account["username"]},
+                {
+                    "owner_username": owner_username,
+                    "hostel_name": hostel_name,
+                    "created_by": account["username"],
+                },
             )
     except sqlite3.IntegrityError as error:
         raise HTTPException(status_code=409, detail="That owner username or hostel name is already in use.") from error
-    return {"owner_id": owner_id, "owner_username": owner_username, "hostel_id": hostel_id, "hostel_name": hostel_name}
+    return {
+        "owner_id": owner_id,
+        "owner_username": owner_username,
+        "client_name": client_name,
+        "hostel_id": hostel_id,
+        "hostel_name": hostel_name,
+    }
 
 
 @app.put("/api/platform/hostels/{hostel_id}/setup")

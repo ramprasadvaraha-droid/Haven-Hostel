@@ -34,7 +34,11 @@
 
   async function initializeOwnerSignIn() {
     try {
-      await request('/api/session');
+      const session = await request('/api/session');
+      if (session.user.onboarding_required) {
+        window.location.replace('/owner/verify-email');
+        return;
+      }
       window.location.replace('/');
       return;
     } catch (error) {
@@ -48,6 +52,9 @@
       if (status.setup_required) window.location.replace('/owner/setup');
     } catch (error) {
       showMessage($('#owner-sign-in-message'), error.message);
+    }
+    if (new URLSearchParams(window.location.search).has('reset')) {
+      showMessage($('#owner-sign-in-message'), 'Password reset. Sign in with your new password.', 'success');
     }
   }
 
@@ -119,7 +126,7 @@
         }),
       });
       ownerCsrfToken = payload.csrf_token;
-      window.location.assign('/');
+      window.location.assign(payload.user.onboarding_required ? '/owner/verify-email' : '/');
     } catch (error) {
       showMessage(message, error.message);
     } finally {
@@ -251,6 +258,140 @@
     }
   }
 
+  async function initializeOwnerEmailVerification() {
+    try {
+      const session = await request('/api/session');
+      ownerCsrfToken = session.csrf_token;
+      sessionStorage.setItem('owner-onboarding-username', session.user.username);
+      if (!session.user.onboarding_required) {
+        window.location.replace('/');
+        return;
+      }
+      if (session.user.email_verified) {
+        window.location.replace('/owner/forgot-password');
+      }
+    } catch (error) {
+      if (error.status === 401) {
+        window.location.replace('/owner/sign-in');
+        return;
+      }
+      showMessage($('#owner-email-request-message'), error.message);
+    }
+  }
+
+  async function submitOwnerEmailVerificationRequest(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const message = $('#owner-email-request-message');
+    message.hidden = true;
+    setBusy(form, true);
+    try {
+      await request('/api/session/email/verification/request', {
+        method: 'POST',
+        body: JSON.stringify({ email: $('#owner-email').value.trim() }),
+      });
+      showMessage(message, 'Code sent. Check your email and enter the 8-digit code.', 'success');
+      $('#owner-email-confirm-form').hidden = false;
+      $('#owner-email-code').focus();
+    } catch (error) {
+      showMessage(message, error.message);
+    } finally {
+      setBusy(form, false);
+    }
+  }
+
+  async function submitOwnerEmailVerificationConfirm(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const message = $('#owner-email-confirm-message');
+    message.hidden = true;
+    setBusy(form, true);
+    try {
+      await request('/api/session/email/verification/confirm', {
+        method: 'POST',
+        body: JSON.stringify({ code: $('#owner-email-code').value.trim() }),
+      });
+      window.location.assign('/owner/forgot-password');
+    } catch (error) {
+      showMessage(message, error.message);
+    } finally {
+      setBusy(form, false);
+    }
+  }
+
+  async function initializeOwnerForgotPassword() {
+    const username = sessionStorage.getItem('owner-onboarding-username');
+    if (username) $('#owner-reset-username').value = username;
+    try {
+      const session = await request('/api/session');
+      ownerCsrfToken = session.csrf_token;
+      if (session.user.onboarding_required && session.user.email_verified) {
+        $('#owner-reset-username').value = session.user.username;
+        $('#owner-reset-username').readOnly = true;
+        sessionStorage.setItem('owner-onboarding-username', session.user.username);
+      }
+    } catch (error) {
+      if (error.status !== 401) {
+        showMessage($('#owner-forgot-password-message'), error.message);
+      }
+    }
+  }
+
+  async function submitOwnerForgotPassword(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const message = $('#owner-forgot-password-message');
+    message.hidden = true;
+    setBusy(form, true);
+    const username = $('#owner-reset-username').value.trim();
+    try {
+      await request('/api/password/forgot', {
+        method: 'POST',
+        body: JSON.stringify({ username }),
+      });
+      sessionStorage.setItem('owner-onboarding-username', username);
+      window.location.assign('/owner/reset-password');
+    } catch (error) {
+      showMessage(message, error.message);
+    } finally {
+      setBusy(form, false);
+    }
+  }
+
+  function initializeOwnerResetPassword() {
+    const username = sessionStorage.getItem('owner-onboarding-username');
+    if (username) $('#owner-reset-identity').value = username;
+  }
+
+  async function submitOwnerPasswordReset(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const message = $('#owner-reset-password-message');
+    message.hidden = true;
+    const password = $('#owner-new-password').value;
+    if (password !== $('#owner-confirm-password').value) {
+      showMessage(message, 'The passwords do not match.');
+      return;
+    }
+    setBusy(form, true);
+    try {
+      await request('/api/password/reset', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: $('#owner-reset-identity').value.trim(),
+          code: $('#owner-reset-code').value.trim(),
+          password,
+        }),
+      });
+      sessionStorage.removeItem('owner-onboarding-username');
+      window.location.assign('/owner/sign-in?reset=1');
+    } catch (error) {
+      showMessage(message, error.message);
+    } finally {
+      setBusy(form, false);
+    }
+  }
+
   const handlers = {
     'owner-sign-in': {
       initialize: initializeOwnerSignIn,
@@ -261,6 +402,23 @@
       initialize: initializeOwnerSetup,
       form: '#owner-setup-form',
       submit: submitOwnerSetup,
+    },
+    'owner-verify-email': {
+      initialize: initializeOwnerEmailVerification,
+      forms: [
+        ['#owner-email-request-form', submitOwnerEmailVerificationRequest],
+        ['#owner-email-confirm-form', submitOwnerEmailVerificationConfirm],
+      ],
+    },
+    'owner-forgot-password': {
+      initialize: initializeOwnerForgotPassword,
+      form: '#owner-forgot-password-form',
+      submit: submitOwnerForgotPassword,
+    },
+    'owner-reset-password': {
+      initialize: initializeOwnerResetPassword,
+      form: '#owner-reset-password-form',
+      submit: submitOwnerPasswordReset,
     },
     'platform-sign-in': {
       initialize: initializePlatformSignIn,
@@ -284,5 +442,8 @@
   const handler = handlers[page];
   if (!handler) return;
   if (handler.form) $(handler.form).addEventListener('submit', handler.submit);
+  if (handler.forms) {
+    for (const [form, submit] of handler.forms) $(form).addEventListener('submit', submit);
+  }
   if (handler.initialize) handler.initialize();
 })();
