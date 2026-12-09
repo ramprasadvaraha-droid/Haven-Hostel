@@ -3,6 +3,7 @@ import os
 import re
 import sqlite3
 import zipfile
+import asyncio
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
@@ -237,7 +238,8 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
     response = client.get("/")
 
     assert response.status_code == 200
-    assert 'href="/static/app.css"' in response.text
+    assert 'href="/static/app.css?v=20261209-dashboard-paid"' in response.text
+    assert 'src="/static/app.js?v=20261209-dashboard-paid"' in response.text
     assert 'id="landing-screen"' in response.text
     assert 'id="hostel-app"' in response.text
     assert 'id="platform-app"' in response.text
@@ -314,7 +316,7 @@ def test_floor_metadata_migration_preserves_existing_layout(tmp_path: Path, monk
         connection.execute("DROP INDEX IF EXISTS active_booking_source_ip_reservation")
         connection.execute("ALTER TABLE bookings DROP COLUMN source_ip_hash")
         connection.execute(
-            "DELETE FROM schema_migrations WHERE version IN (8, 9, 10, 11, 15, 16, 17, 18, 19)"
+            "DELETE FROM schema_migrations WHERE version IN (8, 9, 10, 11, 15, 16, 17, 18, 19, 20)"
         )
     with database.transaction() as connection:
         connection.execute(
@@ -356,9 +358,13 @@ def test_floor_metadata_migration_preserves_existing_layout(tmp_path: Path, monk
         ).fetchone()
         charge = connection.execute(
             "SELECT ac_type, monthly_rent_paise FROM room_type_charges "
-            "WHERE hostel_id = ? AND share_count = ?",
+            "WHERE hostel_id = ? AND floor_type = 'standard' AND share_count = ?",
             ("migration-hostel", 2),
         ).fetchone()
+        migrated_charge_count = connection.execute(
+            "SELECT COUNT(*) FROM room_type_charges WHERE hostel_id = ? AND share_count = ?",
+            ("migration-hostel", 2),
+        ).fetchone()[0]
     assert hostel["ac_type"] == "mixed"
     assert hostel["address_ciphertext"] is None
     assert hostel["location_ciphertext"] is None
@@ -368,6 +374,7 @@ def test_floor_metadata_migration_preserves_existing_layout(tmp_path: Path, monk
     assert room["ac_type"] == "non_ac"
     assert charge["ac_type"] == "non_ac"
     assert charge["monthly_rent_paise"] == 900000
+    assert migrated_charge_count == 4
     with database.read_connection() as connection:
         resident_columns = {row[1] for row in connection.execute("PRAGMA table_info(residents)").fetchall()}
         application_columns = {
@@ -377,6 +384,7 @@ def test_floor_metadata_migration_preserves_existing_layout(tmp_path: Path, monk
         roster_migration = connection.execute("SELECT 1 FROM schema_migrations WHERE version = 17").fetchone()
         booking_migration = connection.execute("SELECT 1 FROM schema_migrations WHERE version = 18").fetchone()
         tenant_migration = connection.execute("SELECT 1 FROM schema_migrations WHERE version = 19").fetchone()
+        floor_price_migration = connection.execute("SELECT 1 FROM schema_migrations WHERE version = 20").fetchone()
         booking_columns = {row[1] for row in connection.execute("PRAGMA table_info(bookings)").fetchall()}
     assert "emergency_contact_relationship_ciphertext" in resident_columns
     assert "retention_purging_at" in resident_columns
@@ -389,6 +397,7 @@ def test_floor_metadata_migration_preserves_existing_layout(tmp_path: Path, monk
     assert booking_migration
     assert "owner_id" in resident_columns
     assert tenant_migration
+    assert floor_price_migration
 
 
 def test_dashboard_returns_five_latest_checkins_and_checkouts(logged_in_client):
@@ -463,6 +472,7 @@ def test_dashboard_and_resident_list_paginate_without_losing_aggregate_counts(lo
         "has_next": True,
     }
     assert dashboard["summary"]["occupied"] == active_count
+    assert dashboard["summary"]["paid_count"] == active_count - unpaid_count
     assert dashboard["summary"]["unpaid_count"] == unpaid_count
     assert dashboard["summary"]["outstanding_paise"] == unpaid_count * 12_500
     assert dashboard["summary"]["reminder_eligible_count"] == reminder_eligible_count
@@ -480,6 +490,68 @@ def test_dashboard_and_resident_list_paginate_without_losing_aggregate_counts(lo
     clamped_page = client.get("/api/dashboard?resident_offset=500").json()["resident_pagination"]
     assert clamped_page["offset"] == 50
     assert client.get("/api/residents?limit=101").status_code == 422
+
+
+def test_active_resident_search_filters_before_pagination(logged_in_client):
+    client, _ = logged_in_client
+    with database.transaction() as connection:
+        for resident_id, name, mobile, bed_number, joining_date in (
+            ("resident-older", "Asha Resident", "+919876543210", 1, "2026-01-01"),
+            ("resident-newer", "Zed Resident", "+919876543211", 2, "2026-02-01"),
+        ):
+            connection.execute(
+                "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, room_id, bed_number, "
+                "joining_date, payment_due_date, payment_status, amount_due_paise, whatsapp_opt_in, "
+                "created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'paid', 0, 0, ?, ?)",
+                (
+                    resident_id,
+                    "admin-id",
+                    encrypt_text(name),
+                    encrypt_text(mobile),
+                    "room-101",
+                    bed_number,
+                    joining_date,
+                    "2026-03-01",
+                    "admin-id",
+                    f"{joining_date}T00:00:00+00:00",
+                ),
+            )
+
+    unfiltered = client.get("/api/residents?limit=1").json()
+    assert unfiltered["residents"][0]["id"] == "resident-newer"
+    assert unfiltered["pagination"]["total"] == 2
+
+    search = client.get("/api/residents", params={"limit": 1, "search": "asha resident"}).json()
+    assert [resident["id"] for resident in search["residents"]] == ["resident-older"]
+    assert search["pagination"] == {
+        "limit": 1,
+        "offset": 0,
+        "total": 1,
+        "has_previous": False,
+        "has_next": False,
+    }
+
+    room_search = client.get("/api/residents", params={"limit": 1, "search": "101"}).json()
+    assert room_search["pagination"]["total"] == 2
+    assert room_search["pagination"]["has_next"] is True
+    next_room_result = client.get(
+        "/api/residents",
+        params={"limit": 1, "offset": 1, "search": "101"},
+    ).json()
+    assert next_room_result["residents"][0]["id"] == "resident-older"
+
+    mobile_search = client.get(
+        "/api/residents",
+        params={"limit": 1, "search": "3210"},
+    ).json()
+    assert [resident["id"] for resident in mobile_search["residents"]] == ["resident-older"]
+
+    dashboard_search = client.get(
+        "/api/dashboard",
+        params={"resident_limit": 1, "resident_search": "asha"},
+    ).json()
+    assert [resident["id"] for resident in dashboard_search["residents"]] == ["resident-older"]
+    assert dashboard_search["summary"]["occupied"] == 2
 
 
 @pytest.mark.parametrize(
@@ -880,6 +952,8 @@ def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tm
     assert dashboard["summary"]["capacity"] == 4
     assert dashboard["summary"]["available"] == 3
     assert dashboard["summary"]["outstanding_paise"] == 125050
+    assert dashboard["summary"]["paid_count"] == 0
+    assert dashboard["summary"]["received_this_month_paise"] == 0
     assert [document["kind"] for document in resident["documents"]] == ["person_photo", "aadhaar_photo"]
 
     conflict = client.post(
@@ -900,13 +974,18 @@ def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tm
 
     paid = client.post(f"/api/residents/{resident['id']}/payment", headers=headers)
     assert paid.status_code == 200
-    assert client.get("/api/dashboard").json()["summary"]["outstanding_paise"] == 0
+    paid_summary = client.get("/api/dashboard").json()["summary"]
+    assert paid_summary["outstanding_paise"] == 0
+    assert paid_summary["paid_count"] == 1
+    assert paid_summary["received_this_month_paise"] == 125050
 
     checkout = client.delete(f"/api/residents/{resident['id']}", headers=headers)
     assert checkout.status_code == 200
     after_checkout = client.get("/api/dashboard").json()
     assert after_checkout["summary"]["occupied"] == 0
     assert after_checkout["summary"]["available"] == 4
+    assert after_checkout["summary"]["paid_count"] == 0
+    assert after_checkout["summary"]["received_this_month_paise"] == 125050
     assert next(room for room in after_checkout["rooms"] if room["id"] == "room-101")["beds"][1]["occupied"] is False
 
     audit = client.get("/api/audit").json()
@@ -933,39 +1012,419 @@ def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tm
         assert b"123456789012" not in archive.read("hostel.sqlite3")
 
 
-def test_add_resident_requires_all_details_and_both_photos(logged_in_client):
+def test_add_resident_requires_only_checkin_essentials(logged_in_client):
     client, csrf = logged_in_client
     headers = {"X-CSRF-Token": csrf}
+    essentials = {
+        "name": "Minimal Check-in",
+        "mobile": "9876543210",
+        "room": "room-101",
+        "bed_number": "1",
+        "joining_date": "2026-02-01",
+        "payment_status": "unpaid",
+    }
 
-    for field in (
-        "emergency_contact",
-        "emergency_contact_relationship",
-        "aadhaar",
-        "purpose_of_stay",
-        "office_address",
-    ):
-        missing_detail = client.post(
+    created = client.post("/api/residents", data=essentials, headers=headers)
+    assert created.status_code == 201
+    resident_id = created.json()["id"]
+    details = client.get(f"/api/residents/{resident_id}").json()
+    assert details["name"] == "Minimal Check-in"
+    assert details["emergency_contact"] == ""
+    assert details["aadhaar"] == ""
+    assert details["purpose_of_stay"] == ""
+    assert details["office_address"] == ""
+    assert details["documents"] == []
+    assert details["amount_due_paise"] == 0
+
+    for field in ("name", "mobile", "room", "bed_number", "joining_date", "payment_status"):
+        missing_essential = dict(essentials)
+        missing_essential.pop(field)
+        response = client.post("/api/residents", data=missing_essential, headers=headers)
+        assert response.status_code == 422, field
+
+
+def test_add_resident_validates_optional_details_when_provided(logged_in_client):
+    client, csrf = logged_in_client
+    headers = {"X-CSRF-Token": csrf}
+    essentials = {
+        "name": "Optional Detail Validation",
+        "mobile": "9876543210",
+        "room": "room-101",
+        "bed_number": "1",
+        "joining_date": "2026-02-01",
+        "payment_status": "unpaid",
+    }
+    invalid_optional_details = (
+        {"emergency_contact": "9123456789"},
+        {"emergency_contact_relationship": "Parent"},
+        {"aadhaar": "123"},
+        {"purpose_of_stay": "Other"},
+        {"purpose_other": "Internship"},
+    )
+
+    for optional_fields in invalid_optional_details:
+        response = client.post(
             "/api/residents",
-            data=resident_form(**{field: ""}),
-            files=resident_uploads(),
+            data={**essentials, **optional_fields},
             headers=headers,
         )
-        assert missing_detail.status_code == 422
+        assert response.status_code == 422
 
-    for missing_photo, provided_photo in (
-        ("person_photo", "aadhaar_photo"),
-        ("aadhaar_photo", "person_photo"),
-    ):
-        missing_upload = client.post(
-            "/api/residents",
-            data=resident_form(),
-            files={provided_photo: resident_uploads()[provided_photo]},
-            headers=headers,
+    assert client.get("/api/dashboard").json()["summary"]["occupied"] == 0
+
+
+def test_resident_profile_can_be_completed_securely_later(logged_in_client):
+    client, csrf = logged_in_client
+    headers = {"X-CSRF-Token": csrf}
+    created = client.post(
+        "/api/residents",
+        data={
+            "name": "Profile Completion",
+            "mobile": "9876543210",
+            "room": "room-101",
+            "bed_number": "1",
+            "joining_date": "2026-02-01",
+            "payment_status": "paid",
+        },
+        headers=headers,
+    )
+    assert created.status_code == 201
+    resident_id = created.json()["id"]
+
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE residents SET aadhaar_ciphertext = ?, aadhaar_last4_only = 1 WHERE id = ?",
+            (encrypt_text("9012"), resident_id),
         )
-        assert missing_upload.status_code == 422
+
+    profile = {
+        "emergency_contact": "91234 56789",
+        "emergency_contact_relationship": "Parent",
+        "purpose_of_stay": "Other",
+        "purpose_other": "Internship",
+        "office_address": "12 Example Road",
+    }
+    invalid_pair = client.patch(
+        f"/api/residents/{resident_id}/profile",
+        json={**profile, "emergency_contact_relationship": ""},
+        headers=headers,
+    )
+    assert invalid_pair.status_code == 422
+    invalid_aadhaar = client.patch(
+        f"/api/residents/{resident_id}/profile",
+        json={**profile, "aadhaar": "123"},
+        headers=headers,
+    )
+    assert invalid_aadhaar.status_code == 422
+
+    saved = client.patch(
+        f"/api/residents/{resident_id}/profile",
+        json=profile,
+        headers=headers,
+    )
+    assert saved.status_code == 200
+    details = client.get(f"/api/residents/{resident_id}").json()
+    assert details["emergency_contact"] == "+919123456789"
+    assert details["emergency_contact_relationship"] == "Parent"
+    assert details["aadhaar_is_partial"] is True
+    assert details["aadhaar_last4"] == "9012"
+    assert details["aadhaar"] == ""
+    assert details["purpose_of_stay"] == "Other: Internship"
+    assert details["office_address"] == "12 Example Road"
+
+    with database.read_connection() as connection:
+        stored_profile = connection.execute(
+            "SELECT emergency_contact_ciphertext, emergency_contact_relationship_ciphertext, "
+            "purpose_of_stay_ciphertext, office_address_ciphertext "
+            "FROM residents WHERE id = ?",
+            (resident_id,),
+        ).fetchone()
+    assert stored_profile["emergency_contact_ciphertext"] != "+919123456789"
+    assert stored_profile["emergency_contact_relationship_ciphertext"] != "Parent"
+    assert stored_profile["purpose_of_stay_ciphertext"] != "Other: Internship"
+    assert stored_profile["office_address_ciphertext"] != "12 Example Road"
+
+    full_aadhaar = client.patch(
+        f"/api/residents/{resident_id}/profile",
+        json={**profile, "aadhaar": "123456789012"},
+        headers=headers,
+    )
+    assert full_aadhaar.status_code == 200
+    updated = client.get(f"/api/residents/{resident_id}").json()
+    assert updated["aadhaar"] == "123456789012"
+    assert updated["aadhaar_is_partial"] is False
+    audit = client.get("/api/audit").json()
+    assert any(event["action"] == "resident.profile_update" for event in audit)
+    assert "123456789012" not in str(audit)
 
 
-def test_roster_import_is_atomic_one_time_and_keeps_aadhaar_partial(logged_in_client):
+def test_annual_report_settings_and_download_include_filterable_month_sheets(logged_in_client):
+    client, csrf = logged_in_client
+    headers = {"X-CSRF-Token": csrf}
+    resident_response = client.post(
+        "/api/residents",
+        data=resident_form(),
+        files=resident_uploads(),
+        headers=headers,
+    )
+    assert resident_response.status_code == 201
+
+    saved = client.put(
+        "/api/hostels/test-hostel/monthly-report-settings",
+        json={
+            "email_recipients": "owner@example.com; finance@example.com",
+            "whatsapp_number": "+919876543210",
+        },
+        headers=headers,
+    )
+    assert saved.status_code == 200
+    settings = client.get("/api/monthly-reports/settings")
+    assert settings.status_code == 200
+    assert settings.json()["hostels"][0]["email_recipients"] == "owner@example.com, finance@example.com"
+    assert settings.json()["hostels"][0]["whatsapp_number"] == "+919876543210"
+    with database.read_connection() as connection:
+        stored_settings = connection.execute(
+            "SELECT email_recipients_ciphertext, whatsapp_number_ciphertext "
+            "FROM monthly_report_settings WHERE hostel_id = ?",
+            ("test-hostel",),
+        ).fetchone()
+    assert stored_settings["email_recipients_ciphertext"] != "owner@example.com, finance@example.com"
+    assert stored_settings["whatsapp_number_ciphertext"] != "+919876543210"
+
+    download = client.get("/api/hostels/test-hostel/reports/annual.xlsx?year=2026")
+    assert download.status_code == 200
+    assert download.headers["content-type"].startswith(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(BytesIO(download.content), data_only=True)
+    assert workbook.sheetnames == ["Annual Summary", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    january = workbook["Jan"]
+    assert january.freeze_panes == "A8"
+    assert january.auto_filter.ref == "A7:L8"
+    assert january["A8"].value == "Asha Resident"
+    assert january["B8"].value == "+919876543210"
+    assert january["H8"].value == 1250.5
+
+
+def test_monthly_rent_job_charges_due_residents_once_and_records_payment_ledger(logged_in_client):
+    client, csrf = logged_in_client
+    headers = {"X-CSRF-Token": csrf}
+    created = client.post(
+        "/api/residents",
+        data=resident_form(),
+        files=resident_uploads(),
+        headers=headers,
+    )
+    assert created.status_code == 201
+    resident_id = client.get("/api/dashboard").json()["residents"][0]["id"]
+    assert client.post(f"/api/residents/{resident_id}/payment", headers=headers).status_code == 200
+    today = date.today()
+    with database.transaction() as connection:
+        connection.execute("UPDATE rooms SET monthly_rent_paise = ? WHERE id = ?", (200000, "room-101"))
+        connection.execute(
+            "UPDATE residents SET next_rent_charge_date = ? WHERE id = ?",
+            (today.isoformat(), resident_id),
+        )
+
+    first_run = main_module.post_due_monthly_rent(today)
+    second_run = main_module.post_due_monthly_rent(today)
+    assert first_run["charge_count"] == 1
+    assert first_run["total_charged_paise"] == 200000
+    assert second_run["charge_count"] == 0
+    with database.read_connection() as connection:
+        resident = connection.execute(
+            "SELECT payment_status, amount_due_paise, next_rent_charge_date FROM residents WHERE id = ?",
+            (resident_id,),
+        ).fetchone()
+        entries = connection.execute(
+            "SELECT entry_type, amount_paise, balance_delta_paise FROM resident_account_entries "
+            "WHERE resident_ref = ? ORDER BY effective_date, created_at",
+            (resident_id,),
+        ).fetchall()
+    assert resident["payment_status"] == "unpaid"
+    assert resident["amount_due_paise"] == 200000
+    assert resident["next_rent_charge_date"] == main_module.add_one_month(today).isoformat()
+    assert [(entry["entry_type"], entry["balance_delta_paise"]) for entry in entries] == [
+        ("charge", 125050),
+        ("payment", -125050),
+        ("charge", 200000),
+    ]
+
+
+def test_existing_residents_begin_rent_charges_at_next_future_due_date(logged_in_client):
+    client, csrf = logged_in_client
+    today = date.today()
+    joining_date = today - timedelta(days=180)
+    created = client.post(
+        "/api/residents",
+        data=resident_form(joining_date=joining_date.isoformat()),
+        files=resident_uploads(),
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert created.status_code == 201
+    resident_id = client.get("/api/dashboard").json()["residents"][0]["id"]
+    with database.transaction() as connection:
+        connection.execute("DELETE FROM resident_account_entries WHERE resident_ref = ?", (resident_id,))
+        connection.execute("UPDATE residents SET next_rent_charge_date = NULL WHERE id = ?", (resident_id,))
+        connection.execute("DELETE FROM schema_migrations WHERE version = 22")
+
+    database.initialize_database()
+    with database.read_connection() as connection:
+        resident = connection.execute(
+            "SELECT next_rent_charge_date FROM residents WHERE id = ?", (resident_id,)
+        ).fetchone()
+        entry_count = connection.execute(
+            "SELECT COUNT(*) FROM resident_account_entries WHERE resident_ref = ?", (resident_id,)
+        ).fetchone()[0]
+    assert resident["next_rent_charge_date"] > today.isoformat()
+    assert entry_count >= 1
+    assert main_module.post_due_monthly_rent(today)["charge_count"] == 0
+
+
+def test_monthly_report_delivery_sends_both_channels_once(logged_in_client, monkeypatch: pytest.MonkeyPatch):
+    client, csrf = logged_in_client
+    response = client.put(
+        "/api/hostels/test-hostel/monthly-report-settings",
+        json={
+            "email_recipients": "owner@example.com",
+            "whatsapp_number": "+919876543210",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert response.status_code == 200
+    sent = []
+
+    def fake_email(email_addresses, hostel_name, report_year, attachment):
+        sent.append(("email", email_addresses, report_year, attachment))
+
+    async def fake_whatsapp(number, hostel_name, report_year, report_month, attachment):
+        sent.append(("whatsapp", number, report_year, report_month, attachment))
+
+    monkeypatch.setattr(main_module, "_send_monthly_report_email", fake_email)
+    monkeypatch.setattr(main_module, "_send_monthly_report_whatsapp", fake_whatsapp)
+    report_date = date(2026, 2, 1)
+    first = asyncio.run(main_module.dispatch_monthly_reports(report_date))
+    duplicate = asyncio.run(main_module.dispatch_monthly_reports(report_date))
+
+    assert first["sent_count"] == 2
+    assert duplicate["skipped_count"] == 2
+    assert [item[0] for item in sent] == ["email", "whatsapp"]
+    assert sent[0][1] == ["owner@example.com"]
+    assert sent[1][1] == "+919876543210"
+    latest = client.get("/api/monthly-reports/settings").json()["latest_deliveries"]
+    assert {item["channel"]: item["status"] for item in latest} == {
+        "email": "sent",
+        "whatsapp": "sent",
+    }
+
+
+def test_monthly_report_email_attaches_the_excel_workbook(monkeypatch: pytest.MonkeyPatch):
+    sent_messages = []
+
+    class FakeSMTP:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def send_message(self, message):
+            sent_messages.append(message)
+
+    monkeypatch.setattr(config, "HOSTEL_SMTP_HOST", "smtp.example.com")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_PORT", 465)
+    monkeypatch.setattr(config, "HOSTEL_SMTP_FROM", "reports@example.com")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_USE_SSL", True)
+    monkeypatch.setattr(config, "HOSTEL_SMTP_USERNAME", "")
+    monkeypatch.setattr("app.main.smtplib.SMTP_SSL", FakeSMTP)
+    workbook_bytes = b"example-xlsx"
+
+    main_module._send_monthly_report_email(
+        ["owner@example.com"], "Test Hostel", 2026, workbook_bytes
+    )
+
+    assert len(sent_messages) == 1
+    message = sent_messages[0]
+    assert message["To"] == "owner@example.com"
+    attachment = message.iter_attachments().__next__()
+    assert attachment.get_filename() == "Test Hostel Hostel Report - 2026.xlsx"
+    assert attachment.get_payload(decode=True) == workbook_bytes
+
+
+def test_monthly_report_whatsapp_uploads_document_and_uses_template(monkeypatch: pytest.MonkeyPatch):
+    requests = []
+
+    class FakeResponse:
+        def __init__(self, media_response=False):
+            self.media_response = media_response
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"id": "uploaded-media-id"} if self.media_response else {"messages": [{}]}
+
+    class FakeHTTPClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def post(self, url, **kwargs):
+            requests.append((url, kwargs))
+            return FakeResponse(media_response=url.endswith("/media"))
+
+    monkeypatch.setattr(config, "WHATSAPP_ACCESS_TOKEN", "test-token")
+    monkeypatch.setattr(config, "WHATSAPP_PHONE_NUMBER_ID", "test-phone-id")
+    monkeypatch.setattr(config, "WHATSAPP_MONTHLY_REPORT_TEMPLATE", "monthly_report")
+    monkeypatch.setattr(config, "WHATSAPP_MONTHLY_REPORT_LANGUAGE", "en_US")
+    monkeypatch.setattr(main_module.httpx, "AsyncClient", FakeHTTPClient)
+
+    asyncio.run(
+        main_module._send_monthly_report_whatsapp(
+            "+919876543210", "Test Hostel", 2026, 1, b"example-xlsx"
+        )
+    )
+
+    assert requests[0][0].endswith("/test-phone-id/media")
+    uploaded_file = requests[0][1]["files"]["file"]
+    assert uploaded_file[1] == b"example-xlsx"
+    assert requests[0][1]["data"]["type"] == main_module.REPORT_MIME_TYPE
+    message = requests[1][1]["json"]
+    assert message["to"] == "919876543210"
+    assert message["template"]["name"] == "monthly_report"
+    assert message["template"]["language"]["code"] == "en_US"
+    assert message["template"]["components"][0]["parameters"][0]["document"]["id"] == "uploaded-media-id"
+
+
+def test_monthly_report_cron_requires_authorization(logged_in_client, monkeypatch: pytest.MonkeyPatch):
+    client, _ = logged_in_client
+    monkeypatch.setattr(config, "CRON_SECRET", "test-cron-secret")
+
+    async def fake_dispatch():
+        return {"status": "ok", "sent_count": 0, "failed_count": 0, "skipped_count": 0}
+
+    monkeypatch.setattr(main_module, "dispatch_monthly_reports", fake_dispatch)
+
+    assert client.get("/api/cron/monthly-reports").status_code == 401
+    response = client.get(
+        "/api/cron/monthly-reports",
+        headers={"Authorization": "Bearer test-cron-secret"},
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+
+
+def test_roster_import_is_atomic_repeatable_and_keeps_contacts_and_payment_date(logged_in_client):
     client, csrf = logged_in_client
     headers = {"X-CSRF-Token": csrf}
     payload = {
@@ -975,19 +1434,16 @@ def test_roster_import_is_atomic_one_time_and_keeps_aadhaar_partial(logged_in_cl
                 "name": "Existing Resident One",
                 "room_number": "101",
                 "mobile": "9876543210",
-                "aadhaar_last4": "1234",
-                "joining_date": "2026-03-01",
-                "payment_status": "paid",
-                "amount_due": 0,
+                "payment_due_date": "2026-03-15",
+                "emergency_contact": "9123456780",
+                "whatsapp_opt_in": True,
             },
             {
                 "name": "Existing Resident Two",
                 "room_number": "101",
                 "mobile": "9876543212",
-                "aadhaar_last4": "5678",
-                "joining_date": "2026-03-02",
-                "payment_status": "unpaid",
-                "amount_due": 2500,
+                "payment_due_date": "2026-03-16",
+                "emergency_contact": "9123456781",
             },
         ],
     }
@@ -998,20 +1454,25 @@ def test_roster_import_is_atomic_one_time_and_keeps_aadhaar_partial(logged_in_cl
     assert imported.status_code == 201
     assert [row["bed_number"] for row in imported.json()["assignments"]] == [1, 2]
     resident_id = imported.json()["assignments"][0]["id"]
+    second_resident_id = imported.json()["assignments"][1]["id"]
 
     dashboard = client.get("/api/dashboard").json()
     resident = next(item for item in dashboard["residents"] if item["id"] == resident_id)
-    assert resident["aadhaar_last4"] == "1234"
-    assert resident["aadhaar_is_partial"] is True
+    second_resident = next(item for item in dashboard["residents"] if item["id"] == second_resident_id)
+    assert resident["emergency_contact"] == "+919123456780"
+    assert resident["payment_due_date"] == "2026-03-15"
+    assert resident["joining_date"] == date.today().isoformat()
+    assert resident["payment_status"] == "unpaid"
+    assert resident["amount_due_paise"] == 0
+    assert resident["whatsapp_opt_in"] is True
+    assert second_resident["whatsapp_opt_in"] is False
     assert resident["documents"] == []
     details = client.get(f"/api/residents/{resident_id}").json()
-    assert details["aadhaar"] == ""
-    assert details["aadhaar_last4"] == "1234"
-    assert details["aadhaar_is_partial"] is True
+    assert details["emergency_contact"] == "+919123456780"
 
     with database.read_connection() as connection:
         stored = connection.execute(
-            "SELECT aadhaar_ciphertext, aadhaar_last4_only FROM residents WHERE id = ?",
+            "SELECT emergency_contact_ciphertext, aadhaar_ciphertext FROM residents WHERE id = ?",
             (resident_id,),
         ).fetchone()
         marker = connection.execute(
@@ -1022,13 +1483,51 @@ def test_roster_import_is_atomic_one_time_and_keeps_aadhaar_partial(logged_in_cl
             "SELECT details_json FROM audit_log WHERE action = 'resident.roster_import' AND entity_id = ?",
             ("test-hostel",),
         ).fetchone()
-    assert decrypt_text(stored["aadhaar_ciphertext"]) == "1234"
-    assert stored["aadhaar_last4_only"] == 1
+        consent_audit = connection.execute(
+            "SELECT details_json FROM audit_log "
+            "WHERE action = 'resident.whatsapp_consent' AND entity_id = ?",
+            (resident_id,),
+        ).fetchone()
+    assert decrypt_text(stored["emergency_contact_ciphertext"]) == "+919123456780"
+    assert stored["aadhaar_ciphertext"] is None
     assert marker["imported_count"] == 2
-    assert audit and "1234" not in audit["details_json"]
+    assert audit and "9123456780" not in audit["details_json"]
+    assert consent_audit and json.loads(consent_audit["details_json"])["enabled"] is True
+
+    updated_balance = client.patch(
+        f"/api/residents/{resident_id}/payment",
+        json={"amount_due": 2500},
+        headers=headers,
+    )
+    assert updated_balance.status_code == 200
+    assert updated_balance.json()["amount_due_paise"] == 250000
 
     retry = client.post("/api/residents/roster-import", json=payload, headers=headers)
-    assert retry.status_code == 409
+    assert retry.status_code == 422
+    assert "mobile number is already assigned" in retry.json()["detail"]
+
+    next_batch = client.post(
+        "/api/residents/roster-import",
+        json={
+            "hostel_id": "test-hostel",
+            "rows": [
+                {
+                    "name": "Existing Resident Three",
+                    "room_number": "101",
+                    "mobile": "9876543214",
+                    "payment_due_date": "2026-03-17",
+                }
+            ],
+        },
+        headers=headers,
+    )
+    assert next_batch.status_code == 201
+    assert next_batch.json()["assignments"][0]["bed_number"] == 3
+    with database.read_connection() as connection:
+        batch_count = connection.execute(
+            "SELECT COUNT(*) FROM resident_roster_imports WHERE hostel_id = ?", ("test-hostel",)
+        ).fetchone()[0]
+    assert batch_count == 2
 
     uploaded = client.post(
         f"/api/residents/{resident_id}/documents",
@@ -1040,6 +1539,69 @@ def test_roster_import_is_atomic_one_time_and_keeps_aadhaar_partial(logged_in_cl
     assert client.get(f"/api/residents/{resident_id}").json()["documents"][0]["kind"] == "person_photo"
 
 
+def test_roster_import_allows_missing_emergency_contact(logged_in_client):
+    client, csrf = logged_in_client
+    response = client.post(
+        "/api/residents/roster-import",
+        json={
+            "hostel_id": "test-hostel",
+            "rows": [
+                {
+                    "name": "Roster Resident",
+                    "room_number": "101",
+                    "mobile": "9876543210",
+                    "payment_due_date": date.today().isoformat(),
+                }
+            ],
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    assert response.status_code == 201
+    resident_id = response.json()["assignments"][0]["id"]
+    resident = next(
+        item for item in client.get("/api/dashboard").json()["residents"] if item["id"] == resident_id
+    )
+    assert resident["emergency_contact"] == ""
+    assert resident["whatsapp_opt_in"] is False
+    with database.read_connection() as connection:
+        stored = connection.execute(
+            "SELECT emergency_contact_ciphertext FROM residents WHERE id = ?", (resident_id,)
+        ).fetchone()
+    assert stored["emergency_contact_ciphertext"] is None
+
+
+def test_roster_import_migration_allows_multiple_batches(logged_in_client):
+    client, _ = logged_in_client
+    with sqlite3.connect(config.DATABASE_PATH) as connection:
+        connection.execute("DROP TABLE resident_roster_imports")
+        connection.execute(
+            "CREATE TABLE resident_roster_imports ("
+            "id TEXT PRIMARY KEY, hostel_id TEXT NOT NULL UNIQUE REFERENCES hostels(id), "
+            "imported_by TEXT NOT NULL REFERENCES staff(id), imported_at TEXT NOT NULL, "
+            "imported_count INTEGER NOT NULL CHECK (imported_count > 0))"
+        )
+        connection.execute("DELETE FROM schema_migrations WHERE version = 21")
+
+    database.initialize_database()
+    with database.transaction() as connection:
+        for import_id in ("batch-one", "batch-two"):
+            connection.execute(
+                "INSERT INTO resident_roster_imports "
+                "(id, hostel_id, imported_by, imported_at, imported_count) VALUES (?, ?, ?, ?, ?)",
+                (import_id, "test-hostel", "admin-id", "2026-12-08T00:00:00+00:00", 1),
+            )
+    with database.read_connection() as connection:
+        batch_count = connection.execute(
+            "SELECT COUNT(*) FROM resident_roster_imports WHERE hostel_id = ?", ("test-hostel",)
+        ).fetchone()[0]
+    assert batch_count == 2
+    dashboard = client.get("/api/dashboard")
+    assert dashboard.status_code == 200
+    hostel = next(item for item in dashboard.json()["hostels"] if item["id"] == "test-hostel")
+    assert hostel["roster_import_count"] == 2
+
+
 def test_roster_import_rejects_duplicate_capacity_cross_owner_and_full_aadhaar(logged_in_client):
     client, csrf = logged_in_client
     headers = {"X-CSRF-Token": csrf}
@@ -1048,10 +1610,8 @@ def test_roster_import_rejects_duplicate_capacity_cross_owner_and_full_aadhaar(l
             "name": f"Resident {index}",
             "room_number": "101",
             "mobile": f"98765432{index:02d}",
-            "aadhaar_last4": f"{index:04d}",
-            "joining_date": "2026-03-01",
-            "payment_status": "paid",
-            "amount_due": 0,
+            "payment_due_date": "2026-03-15",
+            "emergency_contact": f"91234567{index:02d}",
         }
         for index in range(6)
     ]
@@ -1074,10 +1634,9 @@ def test_roster_import_rejects_duplicate_capacity_cross_owner_and_full_aadhaar(l
             "name": "Resident",
             "room_number": "101",
             "mobile": "9876543210",
-            "aadhaar_last4": "1234",
+            "payment_due_date": "2026-03-15",
+            "emergency_contact": "9123456780",
             "aadhaar": "123456789012",
-            "joining_date": "2026-03-01",
-            "payment_status": "paid",
         }],
     }
     assert client.post("/api/residents/roster-import", json=full_aadhaar, headers=headers).status_code == 422
@@ -1100,7 +1659,8 @@ def test_roster_import_rejects_duplicate_capacity_cross_owner_and_full_aadhaar(l
     assert cross_owner.status_code == 404
 
 
-def test_joiner_registration_invite_review_and_approval(logged_in_client):
+def test_joiner_registration_invite_review_and_approval(logged_in_client, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(main_module, "PUBLIC_REGISTRATION_SUBMIT_RATE_LIMIT", 50)
     client, csrf = logged_in_client
     headers = {"X-CSRF-Token": csrf}
     invite = client.post(
@@ -1119,56 +1679,98 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client):
     assert 'name="purpose_other"' in registration_page.text
     assert 'name="office_address"' in registration_page.text
     assert "Workplace/college address" in registration_page.text
+    assert 'name="emergency_contact" type="tel" inputmode="tel" autocomplete="tel" maxlength="20" placeholder="10-digit Indian number" required' in registration_page.text
+    assert 'name="aadhaar" type="password" inputmode="numeric" pattern="[0-9 ]{12,14}" maxlength="14" autocomplete="off" required' in registration_page.text
+    assert 'name="purpose_of_stay" required' in registration_page.text
+    assert 'name="office_address" maxlength="300" autocomplete="street-address" placeholder="Workplace or college address" required' in registration_page.text
+    assert 'name="aadhaar_photo" type="file" accept="image/jpeg,image/png,image/webp" required' in registration_page.text
     assert "Encrypted backups may retain older copies." in registration_page.text
     assert "<details class=" in registration_page.text
     assert registration_page.text.count("<li>") == 19
     assert 'name="terms_accepted" type="checkbox" value="true" required' in registration_page.text
     assert client.get(f"/api/join/{token}").json() == {"hostel_name": "Test Hostel"}
+
+    required_registration_data = {
+        "name": "New Joiner",
+        "mobile": "9876543210",
+        "emergency_contact": "91234 56789",
+        "emergency_contact_relationship": "Parent",
+        "aadhaar": "123456789012",
+        "purpose_of_stay": "Work",
+        "office_address": "45 College Road",
+        "consent": "true",
+        "terms_accepted": "true",
+        "terms_version": "hostel-rules-v1",
+    }
+    registration_files = {
+        "person_photo": ("person.png", PERSON_PNG, "image/png"),
+        "aadhaar_photo": ("aadhaar.png", PERSON_PNG, "image/png"),
+    }
+    for required_field in (
+        "emergency_contact",
+        "emergency_contact_relationship",
+        "aadhaar",
+        "purpose_of_stay",
+        "office_address",
+    ):
+        missing_required_field = dict(required_registration_data)
+        missing_required_field.pop(required_field)
+        response = client.post(
+            f"/api/join/{token}",
+            data=missing_required_field,
+            files=registration_files,
+        )
+        assert response.status_code == 422, required_field
+
+        blank_required_field = dict(required_registration_data)
+        blank_required_field[required_field] = " "
+        response = client.post(
+            f"/api/join/{token}",
+            data=blank_required_field,
+            files=registration_files,
+        )
+        assert response.status_code == 422, required_field
+
     missing_photo = client.post(
         f"/api/join/{token}",
-        data={
-            "name": "New Joiner",
-            "mobile": "9876543210",
-            "consent": "true",
-            "terms_accepted": "true",
-            "terms_version": "hostel-rules-v1",
-        },
+        data=required_registration_data,
+        files={"aadhaar_photo": registration_files["aadhaar_photo"]},
     )
     assert missing_photo.status_code == 422
 
+    missing_aadhaar_photo = client.post(
+        f"/api/join/{token}",
+        data=required_registration_data,
+        files={"person_photo": registration_files["person_photo"]},
+    )
+    assert missing_aadhaar_photo.status_code == 422
+
     missing_terms_acceptance = client.post(
         f"/api/join/{token}",
-        data={
-            "name": "New Joiner",
-            "mobile": "9876543210",
-            "consent": "true",
-            "terms_version": "hostel-rules-v1",
-        },
-        files={"person_photo": ("person.png", PERSON_PNG, "image/png")},
+        data={key: value for key, value in required_registration_data.items() if key != "terms_accepted"},
+        files=registration_files,
     )
     assert missing_terms_acceptance.status_code == 422
+
     outdated_terms = client.post(
         f"/api/join/{token}",
-        data={
-            "name": "New Joiner",
-            "mobile": "9876543210",
-            "consent": "true",
-            "terms_accepted": "true",
-            "terms_version": "old-version",
-        },
+        data={**required_registration_data, "terms_version": "old-version"},
+        files=registration_files,
     )
     assert outdated_terms.status_code == 409
+
+    incomplete_aadhaar = dict(required_registration_data)
+    incomplete_aadhaar["aadhaar"] = "1234"
+    assert client.post(
+        f"/api/join/{token}",
+        data=incomplete_aadhaar,
+        files=registration_files,
+    ).status_code == 422
+
     missing_other_details = client.post(
         f"/api/join/{token}",
-        data={
-            "name": "New Joiner",
-            "mobile": "9876543210",
-            "purpose_of_stay": "Other",
-            "consent": "true",
-            "terms_accepted": "true",
-            "terms_version": "hostel-rules-v1",
-        },
-        files={"person_photo": ("person.png", PERSON_PNG, "image/png")},
+        data={**required_registration_data, "purpose_of_stay": "Other"},
+        files=registration_files,
     )
     assert missing_other_details.status_code == 422
 
@@ -1186,14 +1788,14 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client):
             "consent": "true",
             "terms_accepted": "true",
             "terms_version": "hostel-rules-v1",
-            "whatsapp_opt_in": "true",
         },
-        files={"person_photo": ("person.png", PERSON_PNG, "image/png")},
+        files=registration_files,
     )
     assert submitted.status_code == 201
     assert client.post(
         f"/api/join/{token}",
-        data={"name": "New Joiner", "mobile": "9876543210", "consent": "true"},
+        data=required_registration_data,
+        files=registration_files,
     ).status_code == 410
 
     workspace = client.get("/api/registration-workspace").json()
@@ -1205,9 +1807,10 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client):
     assert application["purpose_of_stay"] == "Other: Volunteer work"
     assert application["office_address"] == "45 College Road"
     assert application["aadhaar_last4"] == "9012"
-    assert application["whatsapp_opt_in"] is True
+    assert application["whatsapp_opt_in"] is False
     assert application["terms_accepted_at"]
     assert application["terms_version"] == "hostel-rules-v1"
+    assert {document["kind"] for document in application["documents"]} == {"person_photo", "aadhaar_photo"}
     assert application["documents"][0]["kind"] == "person_photo"
     application_preview = client.get(application["documents"][0]["preview_url"])
     assert application_preview.status_code == 200
@@ -1259,9 +1862,9 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client):
     assert resident["office_address"] == "45 College Road"
     assert resident["room"] == "101"
     assert resident["bed_number"] == 3
-    assert resident["whatsapp_opt_in"] is True
+    assert resident["whatsapp_opt_in"] is False
     assert resident["terms_accepted_at"] == application["terms_accepted_at"]
-    assert [document["kind"] for document in resident["documents"]] == ["person_photo"]
+    assert [document["kind"] for document in resident["documents"]] == ["person_photo", "aadhaar_photo"]
     resident_preview = client.get(resident["documents"][0]["preview_url"])
     assert resident_preview.status_code == 200
     assert resident_preview.content == PERSON_PNG
@@ -1295,11 +1898,19 @@ def test_retention_cron_removes_expired_records_and_documents_but_keeps_backups(
         data={
             "name": "Expired Applicant",
             "mobile": "9876543210",
+            "emergency_contact": "9123456789",
+            "emergency_contact_relationship": "Parent",
+            "aadhaar": "123456789012",
+            "purpose_of_stay": "Work",
+            "office_address": "45 College Road",
             "consent": "true",
             "terms_accepted": "true",
             "terms_version": "hostel-rules-v1",
         },
-        files={"person_photo": ("person.png", PERSON_PNG, "image/png")},
+        files={
+            "person_photo": ("person.png", PERSON_PNG, "image/png"),
+            "aadhaar_photo": ("aadhaar.png", PERSON_PNG, "image/png"),
+        },
     )
     assert application_response.status_code == 201
     application_id = client.get("/api/registration-workspace").json()["applications"][0]["id"]
@@ -2026,16 +2637,25 @@ def test_owner_room_type_charges_flow_through_rooms_vacancy_and_booking(logged_i
                 {"share_count": 2, "ac_type": "ac", "monthly_rent": 12000},
                 {"share_count": 3, "monthly_rent": 8500},
                 {"share_count": 4, "monthly_rent": 7500},
+                {"floor_type": "basement", "share_count": 2, "ac_type": "non_ac", "monthly_rent": 11000},
+                {"floor_type": "ground", "share_count": 2, "ac_type": "non_ac", "monthly_rent": 11500},
+                {"floor_type": "penthouse", "share_count": 2, "ac_type": "non_ac", "monthly_rent": 15000},
             ]
         },
         headers={"X-CSRF-Token": owner_csrf},
     )
     assert saved.status_code == 200
-    assert {(item["share_count"], item["ac_type"]): item["monthly_rent_paise"] for item in saved.json()["charges"]} == {
-        (2, "non_ac"): 1000000,
-        (2, "ac"): 1200000,
-        (3, "non_ac"): 850000,
-        (4, "non_ac"): 750000,
+    assert {
+        (item["floor_type"], item["share_count"], item["ac_type"]): item["monthly_rent_paise"]
+        for item in saved.json()["charges"]
+    } == {
+        ("standard", 2, "non_ac"): 1000000,
+        ("standard", 2, "ac"): 1200000,
+        ("standard", 3, "non_ac"): 850000,
+        ("standard", 4, "non_ac"): 750000,
+        ("basement", 2, "non_ac"): 1100000,
+        ("ground", 2, "non_ac"): 1150000,
+        ("penthouse", 2, "non_ac"): 1500000,
     }
 
     owner_created_ac_room = client.post(
@@ -2046,7 +2666,37 @@ def test_owner_room_type_charges_flow_through_rooms_vacancy_and_booking(logged_i
     assert owner_created_ac_room.status_code == 201
     assert owner_created_ac_room.json()["monthly_rent_paise"] == 1200000
 
+    floor_room_prices = (
+        ("basement", 2, "201", 1100000),
+        ("ground", 3, "301", 1150000),
+        ("penthouse", 4, "401", 1500000),
+    )
+    for floor_type, floor_number, room_number, expected_rent in floor_room_prices:
+        floor = client.post(
+            "/api/hostels/test-hostel/floors",
+            json={"floor_number": floor_number, "floor_type": floor_type},
+            headers={"X-CSRF-Token": owner_csrf},
+        )
+        assert floor.status_code == 201
+        room = client.post(
+            f"/api/floors/{floor.json()['id']}/rooms",
+            json={"room_number": room_number, "share_count": 2, "ac_type": "non_ac"},
+            headers={"X-CSRF-Token": owner_csrf},
+        )
+        assert room.status_code == 201
+        assert room.json()["monthly_rent_paise"] == expected_rent
+
     platform_headers = {"X-CSRF-Token": login_platform(client)}
+    platform_dashboard = client.get("/api/platform/dashboard").json()
+    platform_basement_rate = next(
+        charge
+        for charge in platform_dashboard["room_type_charges"]
+        if charge["hostel_id"] == "test-hostel"
+        and charge["floor_type"] == "basement"
+        and charge["share_count"] == 2
+        and charge["ac_type"] == "non_ac"
+    )
+    assert platform_basement_rate["monthly_rent_paise"] == 1100000
     created_room = client.post(
         "/api/platform/floors/test-floor-1/rooms",
         json={"room_number": "102", "share_count": 2, "ac_type": "non_ac"},
@@ -2055,11 +2705,30 @@ def test_owner_room_type_charges_flow_through_rooms_vacancy_and_booking(logged_i
     assert created_room.status_code == 201
     assert created_room.json()["monthly_rent_paise"] == 1000000
     dashboard = client.get("/api/dashboard").json()
-    room_rates = {(room["share_count"], room["ac_type"]): room["monthly_rent_paise"] for room in dashboard["rooms"]}
-    assert room_rates == {(2, "non_ac"): 1000000, (2, "ac"): 1200000, (4, "non_ac"): 750000}
+    room_rates = {
+        (room["floor_type"], room["share_count"], room["ac_type"]): room["monthly_rent_paise"]
+        for room in dashboard["rooms"]
+    }
+    assert room_rates == {
+        ("standard", 2, "non_ac"): 1000000,
+        ("standard", 2, "ac"): 1200000,
+        ("standard", 4, "non_ac"): 750000,
+        ("basement", 2, "non_ac"): 1100000,
+        ("ground", 2, "non_ac"): 1150000,
+        ("penthouse", 2, "non_ac"): 1500000,
+    }
     vacancy = client.get("/api/vacancy/live", params={"hostel_id": "test-hostel"}).json()
     four_share_vacancy = next(item for item in vacancy["vacant_list"] if item["share_count"] == 4)
     assert four_share_vacancy["rent"] == 7500
+    assert four_share_vacancy["floor_type"] == "standard"
+    sharing_prices = main_module._whatsapp_sharing_prices(
+        [
+            {"floor_type": "basement", "share_count": 2, "rent": 11000},
+            {"floor_type": "ground", "share_count": 2, "rent": 11500},
+        ]
+    )
+    assert "2 sharing: Rs 11,000/month (Basement)" in sharing_prices
+    assert "2 sharing: Rs 11,500/month (Ground floor)" in sharing_prices
 
     booking = client.post(
         "/api/bookings/create",
@@ -2357,6 +3026,226 @@ def test_owner_data_is_isolated_from_other_admins(logged_in_client):
 
     assert owner_client.get("/api/dashboard").json()["residents"][0]["id"] == resident_id
     assert len(owner_client.get("/api/bookings").json()) == 1
+
+
+def test_admin_can_add_multiple_floors_in_one_batch_and_reject_overflow(logged_in_client):
+    client, csrf = logged_in_client
+    headers = {"X-CSRF-Token": csrf}
+
+    invalid_count = client.post(
+        "/api/hostels/test-hostel/floors/batch",
+        json={"floor_count": 0, "floor_type": "standard"},
+        headers=headers,
+    )
+    assert invalid_count.status_code == 422
+
+    created = client.post(
+        "/api/hostels/test-hostel/floors/batch",
+        json={"floor_count": 5, "floor_type": "standard"},
+        headers=headers,
+    )
+    assert created.status_code == 201
+    assert [floor["floor_number"] for floor in created.json()["floors"]] == [2, 3, 4, 5, 6]
+    assert {floor["floor_type"] for floor in created.json()["floors"]} == {"standard"}
+
+    appended = client.post(
+        "/api/hostels/test-hostel/floors/batch",
+        json={"floor_count": 2, "floor_type": "ground"},
+        headers=headers,
+    )
+    assert appended.status_code == 201
+    assert [floor["floor_number"] for floor in appended.json()["floors"]] == [7, 8]
+
+    floor_99 = client.post(
+        "/api/hostels/test-hostel/floors",
+        json={"floor_number": 99, "floor_type": "penthouse"},
+        headers=headers,
+    )
+    assert floor_99.status_code == 201
+    overflow = client.post(
+        "/api/hostels/test-hostel/floors/batch",
+        json={"floor_count": 1, "floor_type": "standard"},
+        headers=headers,
+    )
+    assert overflow.status_code == 422
+    with database.read_connection() as connection:
+        floor_numbers = [
+            row["floor_number"]
+            for row in connection.execute(
+                "SELECT floor_number FROM floors WHERE hostel_id = ? AND active = 1 ORDER BY floor_number",
+                ("test-hostel",),
+            ).fetchall()
+        ]
+    assert floor_numbers == [1, 2, 3, 4, 5, 6, 7, 8, 99]
+
+
+def test_admin_can_correct_room_number_without_losing_resident_assignment(logged_in_client):
+    client, csrf = logged_in_client
+    headers = {"X-CSRF-Token": csrf}
+    resident = client.post(
+        "/api/residents",
+        data=resident_form(),
+        files=resident_uploads(),
+        headers=headers,
+    )
+    assert resident.status_code == 201
+    assert client.post(
+        "/api/floors/test-floor-1/rooms",
+        json={"room_number": "103", "share_count": 3, "ac_type": "non_ac"},
+        headers=headers,
+    ).status_code == 201
+
+    updated = client.patch(
+        "/api/rooms/room-101/number",
+        json={"room_number": "102"},
+        headers=headers,
+    )
+    assert updated.status_code == 200
+    assert updated.json()["previous_room_number"] == "101"
+    assert updated.json()["room_number"] == "102"
+    assert client.patch(
+        "/api/rooms/room-101/number",
+        json={"room_number": "103"},
+        headers=headers,
+    ).status_code == 409
+
+    dashboard = client.get("/api/dashboard").json()
+    assert dashboard["residents"][0]["id"] == resident.json()["id"]
+    assert dashboard["residents"][0]["room"] == "102"
+    with database.read_connection() as connection:
+        room = connection.execute(
+            "SELECT id, floor_id, room_number FROM rooms WHERE id = ?",
+            ("room-101",),
+        ).fetchone()
+        stored_resident = connection.execute(
+            "SELECT room_id, bed_number FROM residents WHERE id = ?",
+            (resident.json()["id"],),
+        ).fetchone()
+    assert dict(room) == {"id": "room-101", "floor_id": "test-floor-1", "room_number": "102"}
+    assert stored_resident["room_id"] == "room-101"
+    assert stored_resident["bed_number"] == 2
+
+
+def test_admin_can_copy_existing_floor_layout_to_selected_empty_floor(logged_in_client):
+    client, csrf = logged_in_client
+    headers = {"X-CSRF-Token": csrf}
+    target_floor = client.post(
+        "/api/hostels/test-hostel/floors",
+        json={"floor_number": 2, "floor_type": "standard"},
+        headers=headers,
+    )
+    assert target_floor.status_code == 201
+    response = client.post(
+        f"/api/floors/{target_floor.json()['id']}/rooms/copy-layout",
+        json={"source_floor_id": "test-floor-1"},
+        headers=headers,
+    )
+    assert response.status_code == 201
+    assert response.json()["created_count"] == 1
+    assert response.json()["floor_number"] == 2
+    assert [
+        (room["room_number"], room["share_count"], room["ac_type"])
+        for room in response.json()["rooms"]
+    ] == [("201", 4, "non_ac")]
+    dashboard = client.get("/api/dashboard").json()
+    floor_two = next(floor for floor in dashboard["hostels"][0]["floors"] if floor["floor_number"] == 2)
+    assert [room["room_number"] for room in floor_two["rooms"]] == ["201"]
+
+
+def test_copy_floor_layout_requires_an_empty_target_and_rolls_back_duplicates(logged_in_client):
+    client, csrf = logged_in_client
+    headers = {"X-CSRF-Token": csrf}
+    target_floor = client.post(
+        "/api/hostels/test-hostel/floors",
+        json={"floor_number": 2, "floor_type": "standard"},
+        headers=headers,
+    )
+    assert target_floor.status_code == 201
+    target_floor_id = target_floor.json()["id"]
+    assert client.post(
+        f"/api/floors/{target_floor_id}/rooms",
+        json={"room_number": "201", "share_count": 2, "ac_type": "non_ac"},
+        headers=headers,
+    ).status_code == 201
+    nonempty_target = client.post(
+        f"/api/floors/{target_floor_id}/rooms/copy-layout",
+        json={"source_floor_id": "test-floor-1"},
+        headers=headers,
+    )
+    assert nonempty_target.status_code == 409
+
+    with database.transaction() as connection:
+        connection.execute("DELETE FROM rooms WHERE floor_id = ?", (target_floor_id,))
+        connection.execute(
+            "INSERT INTO rooms (id, floor_id, room_number, share_count, ac_type, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("source-room-201", "test-floor-1", "201", 3, "non_ac", "2026-01-01T00:00:00+00:00"),
+        )
+    duplicated_suffixes = client.post(
+        f"/api/floors/{target_floor_id}/rooms/copy-layout",
+        json={"source_floor_id": "test-floor-1"},
+        headers=headers,
+    )
+    assert duplicated_suffixes.status_code == 409
+    with database.read_connection() as connection:
+        rooms = connection.execute(
+            "SELECT id, room_number FROM rooms WHERE floor_id = ? AND active = 1 ORDER BY room_number",
+            (target_floor_id,),
+        ).fetchall()
+    assert rooms == []
+
+
+def test_archived_floor_and_room_numbers_can_be_reused_after_migration(logged_in_client):
+    client, csrf = logged_in_client
+    headers = {"X-CSRF-Token": csrf}
+    with database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO floors (id, hostel_id, floor_number, floor_type, active, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("test-floor-2", "test-hostel", 2, "standard", 1, "2026-01-01T00:00:00+00:00"),
+        )
+        connection.execute(
+            "INSERT INTO rooms "
+            "(id, floor_id, room_number, share_count, ac_type, monthly_rent_paise, active, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("room-201", "test-floor-2", "201", 4, "non_ac", 0, 0, "2026-01-01T00:00:00+00:00"),
+        )
+        connection.execute("CREATE UNIQUE INDEX legacy_floor_number ON floors(hostel_id, floor_number)")
+        connection.execute("CREATE UNIQUE INDEX legacy_room_number ON rooms(floor_id, room_number)")
+        connection.execute("UPDATE floors SET active = 0 WHERE id = 'test-floor-1'")
+        connection.execute("UPDATE rooms SET active = 0 WHERE id = 'room-101'")
+        connection.execute("DELETE FROM schema_migrations WHERE version = 23")
+
+    database.initialize_database()
+
+    recreated_floor = client.post(
+        "/api/hostels/test-hostel/floors",
+        json={"floor_number": 1, "floor_type": "standard"},
+        headers=headers,
+    )
+    assert recreated_floor.status_code == 201
+    recreated_room = client.post(
+        "/api/floors/test-floor-2/rooms",
+        json={"room_number": "201", "share_count": 4, "ac_type": "non_ac"},
+        headers=headers,
+    )
+    assert recreated_room.status_code == 201
+
+    dashboard = client.get("/api/dashboard").json()
+    hostel = next(item for item in dashboard["hostels"] if item["id"] == "test-hostel")
+    assert [floor["floor_number"] for floor in hostel["floors"]] == [1, 2]
+    assert [room["room_number"] for room in hostel["floors"][1]["rooms"]] == ["201"]
+    with database.read_connection() as connection:
+        archived_floor = connection.execute(
+            "SELECT active FROM floors WHERE id = 'test-floor-1'"
+        ).fetchone()
+        archived_room = connection.execute(
+            "SELECT active FROM rooms WHERE id = 'room-101'"
+        ).fetchone()
+        foreign_key_violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+    assert archived_floor["active"] == 0
+    assert archived_room["active"] == 0
+    assert foreign_key_violations == []
 
 
 def test_multiple_hostels_floors_rooms_and_sharing_are_flexible(logged_in_client):

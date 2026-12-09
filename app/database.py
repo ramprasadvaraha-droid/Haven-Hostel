@@ -2,11 +2,14 @@ import json
 import os
 import re
 import sqlite3
+import uuid
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Iterator
+from zoneinfo import ZoneInfo
 
 from app import config
+from app.accounting import next_future_due_date
 
 
 SCHEMA = """
@@ -93,16 +96,16 @@ CREATE TABLE IF NOT EXISTS rooms (
     ac_type TEXT NOT NULL DEFAULT 'non_ac' CHECK (ac_type IN ('ac', 'non_ac')),
     monthly_rent_paise INTEGER NOT NULL DEFAULT 0 CHECK (monthly_rent_paise >= 0),
     active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
-    created_at TEXT NOT NULL,
-    UNIQUE (floor_id, room_number)
+    created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS room_type_charges (
     hostel_id TEXT NOT NULL REFERENCES hostels(id) ON DELETE CASCADE,
+    floor_type TEXT NOT NULL DEFAULT 'standard' CHECK (floor_type IN ('basement', 'ground', 'standard', 'penthouse')),
     share_count INTEGER NOT NULL CHECK (share_count BETWEEN 1 AND 20),
     ac_type TEXT NOT NULL DEFAULT 'non_ac' CHECK (ac_type IN ('ac', 'non_ac')),
     monthly_rent_paise INTEGER NOT NULL CHECK (monthly_rent_paise >= 0),
     updated_at TEXT NOT NULL,
-    PRIMARY KEY (hostel_id, share_count, ac_type)
+    PRIMARY KEY (hostel_id, floor_type, share_count, ac_type)
 );
 CREATE TABLE IF NOT EXISTS residents (
     id TEXT PRIMARY KEY,
@@ -120,6 +123,7 @@ CREATE TABLE IF NOT EXISTS residents (
     payment_due_date TEXT NOT NULL,
     payment_status TEXT NOT NULL CHECK (payment_status IN ('paid', 'unpaid')),
     amount_due_paise INTEGER NOT NULL DEFAULT 0 CHECK (amount_due_paise >= 0),
+    next_rent_charge_date TEXT,
     aadhaar_last4_only INTEGER NOT NULL DEFAULT 0 CHECK (aadhaar_last4_only IN (0, 1)),
     whatsapp_opt_in INTEGER NOT NULL DEFAULT 0 CHECK (whatsapp_opt_in IN (0, 1)),
     created_by TEXT NOT NULL REFERENCES staff(id),
@@ -131,9 +135,58 @@ CREATE UNIQUE INDEX IF NOT EXISTS active_bed_assignment
 ON residents(room_id, bed_number) WHERE checked_out_at IS NULL;
 CREATE INDEX IF NOT EXISTS active_resident_joining_order
 ON residents(joining_date DESC, created_at DESC, id DESC) WHERE checked_out_at IS NULL;
+CREATE TABLE IF NOT EXISTS resident_account_entries (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    resident_ref TEXT NOT NULL,
+    resident_id TEXT REFERENCES residents(id) ON DELETE SET NULL,
+    hostel_id TEXT NOT NULL REFERENCES hostels(id) ON DELETE CASCADE,
+    entry_type TEXT NOT NULL CHECK (entry_type IN ('charge', 'payment', 'adjustment', 'opening_balance')),
+    amount_paise INTEGER NOT NULL CHECK (amount_paise >= 0),
+    balance_delta_paise INTEGER NOT NULL,
+    effective_date TEXT NOT NULL,
+    billing_period TEXT NOT NULL,
+    resident_name_ciphertext TEXT NOT NULL,
+    resident_mobile_ciphertext TEXT NOT NULL,
+    floor_number INTEGER NOT NULL,
+    room_number TEXT NOT NULL,
+    bed_number INTEGER NOT NULL,
+    payment_due_date TEXT NOT NULL,
+    description TEXT NOT NULL,
+    created_by TEXT REFERENCES staff(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS resident_account_hostel_date
+ON resident_account_entries(hostel_id, effective_date, resident_ref);
+CREATE INDEX IF NOT EXISTS resident_account_resident_date
+ON resident_account_entries(resident_ref, effective_date);
+CREATE INDEX IF NOT EXISTS resident_account_created_at
+ON resident_account_entries(created_at);
+CREATE TABLE IF NOT EXISTS monthly_report_settings (
+    hostel_id TEXT PRIMARY KEY REFERENCES hostels(id) ON DELETE CASCADE,
+    email_recipients_ciphertext TEXT NOT NULL,
+    whatsapp_number_ciphertext TEXT NOT NULL,
+    updated_by TEXT REFERENCES staff(id) ON DELETE SET NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS monthly_report_deliveries (
+    id TEXT PRIMARY KEY,
+    hostel_id TEXT NOT NULL REFERENCES hostels(id) ON DELETE CASCADE,
+    report_year INTEGER NOT NULL,
+    report_month INTEGER NOT NULL CHECK (report_month BETWEEN 1 AND 12),
+    channel TEXT NOT NULL CHECK (channel IN ('email', 'whatsapp')),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'failed')),
+    error_message TEXT,
+    sent_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS monthly_report_delivery_lookup
+ON monthly_report_deliveries(hostel_id, report_year, report_month, channel, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS monthly_report_delivery_once
+ON monthly_report_deliveries(hostel_id, report_year, report_month, channel);
 CREATE TABLE IF NOT EXISTS resident_roster_imports (
     id TEXT PRIMARY KEY,
-    hostel_id TEXT NOT NULL UNIQUE REFERENCES hostels(id),
+    hostel_id TEXT NOT NULL REFERENCES hostels(id),
     imported_by TEXT NOT NULL REFERENCES staff(id),
     imported_at TEXT NOT NULL,
     imported_count INTEGER NOT NULL CHECK (imported_count > 0)
@@ -377,6 +430,133 @@ def transaction() -> Iterator[sqlite3.Connection | PostgresConnection]:
         connection.close()
 
 
+def _migrate_accounting_history(connection) -> None:
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    history_start = date(today.year - 1, 1, 1)
+    residents = connection.execute(
+        "SELECT resident.id, resident.owner_id, resident.name_ciphertext, resident.mobile_ciphertext, "
+        "resident.room_id, resident.bed_number, resident.joining_date, resident.payment_due_date, "
+        "resident.amount_due_paise, resident.checked_out_at, room.room_number, floor.floor_number, "
+        "hostel.id AS hostel_id FROM residents resident "
+        "JOIN rooms room ON room.id = resident.room_id "
+        "JOIN floors floor ON floor.id = room.floor_id "
+        "JOIN hostels hostel ON hostel.id = floor.hostel_id"
+    ).fetchall()
+    residents_by_id = {row["id"]: row for row in residents}
+    for resident in residents:
+        if resident["checked_out_at"] is None:
+            due_date = date.fromisoformat(resident["payment_due_date"])
+            next_due = next_future_due_date(due_date, today)
+            connection.execute(
+                "UPDATE residents SET next_rent_charge_date = ? WHERE id = ?",
+                (next_due.isoformat(), resident["id"]),
+            )
+
+    audit_rows = connection.execute(
+        "SELECT id, staff_id, action, entity_id, details_json, created_at FROM audit_log "
+        "WHERE action IN ('resident.checkin', 'payment.mark_paid', 'payment.balance_updated') "
+        "AND created_at >= ? ORDER BY created_at, id",
+        (datetime.combine(history_start, datetime.min.time(), timezone.utc).isoformat(),),
+    ).fetchall()
+    deltas_by_resident: dict[str, int] = {}
+    for audit in audit_rows:
+        resident = residents_by_id.get(audit["entity_id"])
+        if not resident:
+            continue
+        details = json.loads(audit["details_json"])
+        action = audit["action"]
+        if action == "resident.checkin":
+            amount = int(details.get("amount_due_paise", 0) or 0)
+            entry_type = "charge"
+            delta = amount
+        elif action == "payment.mark_paid":
+            amount = int(details.get("amount_paid_paise", 0) or 0)
+            entry_type = "payment"
+            delta = -amount
+        else:
+            previous = int(details.get("previous_amount_due_paise", 0) or 0)
+            current = int(details.get("amount_due_paise", 0) or 0)
+            delta = current - previous
+            amount = abs(delta)
+            entry_type = "adjustment"
+        if amount <= 0:
+            continue
+        created_at = datetime.fromisoformat(audit["created_at"].replace("Z", "+00:00"))
+        effective_date = created_at.astimezone(ZoneInfo("Asia/Kolkata")).date()
+        if effective_date < history_start:
+            continue
+        description = {
+            "charge": "Legacy check-in balance",
+            "payment": "Legacy recorded payment",
+            "adjustment": "Legacy balance update",
+        }[entry_type]
+        connection.execute(
+            "INSERT OR IGNORE INTO resident_account_entries "
+            "(id, idempotency_key, resident_ref, resident_id, hostel_id, entry_type, amount_paise, "
+            "balance_delta_paise, effective_date, billing_period, resident_name_ciphertext, "
+            "resident_mobile_ciphertext, floor_number, room_number, bed_number, payment_due_date, "
+            "description, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                str(uuid.uuid4()),
+                f"legacy-audit:{audit['id']}",
+                resident["id"],
+                resident["id"],
+                resident["hostel_id"],
+                entry_type,
+                amount,
+                delta,
+                effective_date.isoformat(),
+                effective_date.strftime("%Y-%m"),
+                resident["name_ciphertext"],
+                resident["mobile_ciphertext"],
+                resident["floor_number"],
+                resident["room_number"],
+                resident["bed_number"],
+                resident["payment_due_date"],
+                description,
+                audit["staff_id"],
+                audit["created_at"],
+            ),
+        )
+        deltas_by_resident[resident["id"]] = deltas_by_resident.get(resident["id"], 0) + delta
+
+    for resident in residents:
+        joined_date = date.fromisoformat(resident["joining_date"])
+        baseline_date = max(history_start, joined_date)
+        opening_balance = int(resident["amount_due_paise"]) - deltas_by_resident.get(resident["id"], 0)
+        if opening_balance == 0:
+            continue
+        connection.execute(
+            "INSERT OR IGNORE INTO resident_account_entries "
+            "(id, idempotency_key, resident_ref, resident_id, hostel_id, entry_type, amount_paise, "
+            "balance_delta_paise, effective_date, billing_period, resident_name_ciphertext, "
+            "resident_mobile_ciphertext, floor_number, room_number, bed_number, payment_due_date, "
+            "description, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 'opening_balance', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                str(uuid.uuid4()),
+                f"opening-balance:{resident['id']}:{baseline_date.isoformat()}",
+                resident["id"],
+                resident["id"],
+                resident["hostel_id"],
+                abs(opening_balance),
+                opening_balance,
+                baseline_date.isoformat(),
+                baseline_date.strftime("%Y-%m"),
+                resident["name_ciphertext"],
+                resident["mobile_ciphertext"],
+                resident["floor_number"],
+                resident["room_number"],
+                resident["bed_number"],
+                resident["payment_due_date"],
+                "Balance at report-history start",
+                None,
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+
+
 def initialize_database() -> None:
     if config.DATABASE_URL:
         with read_connection() as connection:
@@ -571,6 +751,78 @@ def initialize_database() -> None:
                 )
                 connection.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (19, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            migration_twenty = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 20"
+            ).fetchone()
+            if not migration_twenty:
+                connection.execute(
+                    "ALTER TABLE room_type_charges ADD COLUMN IF NOT EXISTS floor_type TEXT NOT NULL "
+                    "DEFAULT 'standard' CHECK (floor_type IN ('basement', 'ground', 'standard', 'penthouse'))"
+                )
+                connection.execute("ALTER TABLE room_type_charges DROP CONSTRAINT IF EXISTS room_type_charges_pkey")
+                connection.execute(
+                    "INSERT INTO room_type_charges "
+                    "(hostel_id, floor_type, share_count, ac_type, monthly_rent_paise, updated_at) "
+                    "SELECT charge.hostel_id, floor_types.floor_type, charge.share_count, charge.ac_type, "
+                    "charge.monthly_rent_paise, charge.updated_at FROM room_type_charges charge "
+                    "CROSS JOIN (VALUES ('basement'), ('ground'), ('penthouse')) AS floor_types(floor_type) "
+                    "WHERE charge.floor_type = 'standard'"
+                )
+                connection.execute(
+                    "ALTER TABLE room_type_charges ADD CONSTRAINT room_type_charges_pkey "
+                    "PRIMARY KEY (hostel_id, floor_type, share_count, ac_type)"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (20, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            migration_twenty_one = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 21"
+            ).fetchone()
+            if not migration_twenty_one:
+                connection.execute(
+                    "ALTER TABLE resident_roster_imports "
+                    "DROP CONSTRAINT IF EXISTS resident_roster_imports_hostel_id_key"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (21, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            migration_twenty_two = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 22"
+            ).fetchone()
+            if not migration_twenty_two:
+                connection.execute(
+                    "ALTER TABLE residents ADD COLUMN IF NOT EXISTS next_rent_charge_date TEXT"
+                )
+                _migrate_accounting_history(connection)
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (22, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            migration_twenty_three = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 23"
+            ).fetchone()
+            if not migration_twenty_three:
+                connection.execute(
+                    "ALTER TABLE floors DROP CONSTRAINT IF EXISTS floors_hostel_id_floor_number_key"
+                )
+                connection.execute(
+                    "ALTER TABLE rooms DROP CONSTRAINT IF EXISTS rooms_floor_id_room_number_key"
+                )
+                connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS active_floor_number "
+                    "ON floors(hostel_id, floor_number) "
+                    "WHERE CAST(active AS TEXT) IN ('1', 'true')"
+                )
+                connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS active_room_number "
+                    "ON rooms(floor_id, room_number) WHERE active = 1"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (23, ?) ON CONFLICT DO NOTHING",
                     (now,),
                 )
         return
@@ -1009,6 +1261,133 @@ def initialize_database() -> None:
                 )
                 connection.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (19, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            migration_twenty = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 20"
+            ).fetchone()
+            if not migration_twenty:
+                charge_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(room_type_charges)").fetchall()
+                }
+                connection.execute("DROP TABLE IF EXISTS room_type_charges_new")
+                connection.execute(
+                    "CREATE TABLE room_type_charges_new ("
+                    "hostel_id TEXT NOT NULL REFERENCES hostels(id) ON DELETE CASCADE, "
+                    "floor_type TEXT NOT NULL DEFAULT 'standard' "
+                    "CHECK (floor_type IN ('basement', 'ground', 'standard', 'penthouse')), "
+                    "share_count INTEGER NOT NULL CHECK (share_count BETWEEN 1 AND 20), "
+                    "ac_type TEXT NOT NULL DEFAULT 'non_ac' CHECK (ac_type IN ('ac', 'non_ac')), "
+                    "monthly_rent_paise INTEGER NOT NULL CHECK (monthly_rent_paise >= 0), "
+                    "updated_at TEXT NOT NULL, "
+                    "PRIMARY KEY (hostel_id, floor_type, share_count, ac_type))"
+                )
+                if "floor_type" in charge_columns:
+                    connection.execute(
+                        "INSERT INTO room_type_charges_new "
+                        "(hostel_id, floor_type, share_count, ac_type, monthly_rent_paise, updated_at) "
+                        "SELECT hostel_id, floor_type, share_count, ac_type, monthly_rent_paise, updated_at "
+                        "FROM room_type_charges"
+                    )
+                else:
+                    connection.execute(
+                        "INSERT INTO room_type_charges_new "
+                        "(hostel_id, floor_type, share_count, ac_type, monthly_rent_paise, updated_at) "
+                        "SELECT charge.hostel_id, floor_types.floor_type, charge.share_count, charge.ac_type, "
+                        "charge.monthly_rent_paise, charge.updated_at FROM room_type_charges charge "
+                        "CROSS JOIN (SELECT 'basement' AS floor_type UNION ALL SELECT 'ground' "
+                        "UNION ALL SELECT 'standard' UNION ALL SELECT 'penthouse') floor_types"
+                    )
+                connection.execute("DROP TABLE room_type_charges")
+                connection.execute("ALTER TABLE room_type_charges_new RENAME TO room_type_charges")
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (20, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            migration_twenty_one = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 21"
+            ).fetchone()
+            if not migration_twenty_one:
+                connection.execute("DROP TABLE IF EXISTS resident_roster_imports_new")
+                connection.execute(
+                    "CREATE TABLE resident_roster_imports_new ("
+                    "id TEXT PRIMARY KEY, "
+                    "hostel_id TEXT NOT NULL REFERENCES hostels(id), "
+                    "imported_by TEXT NOT NULL REFERENCES staff(id), "
+                    "imported_at TEXT NOT NULL, "
+                    "imported_count INTEGER NOT NULL CHECK (imported_count > 0))"
+                )
+                connection.execute(
+                    "INSERT INTO resident_roster_imports_new "
+                    "(id, hostel_id, imported_by, imported_at, imported_count) "
+                    "SELECT id, hostel_id, imported_by, imported_at, imported_count "
+                    "FROM resident_roster_imports"
+                )
+                connection.execute("DROP TABLE resident_roster_imports")
+                connection.execute(
+                    "ALTER TABLE resident_roster_imports_new RENAME TO resident_roster_imports"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (21, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            migration_twenty_two = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 22"
+            ).fetchone()
+            if not migration_twenty_two:
+                resident_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(residents)").fetchall()
+                }
+                if "next_rent_charge_date" not in resident_columns:
+                    connection.execute("ALTER TABLE residents ADD COLUMN next_rent_charge_date TEXT")
+                _migrate_accounting_history(connection)
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (22, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            migration_twenty_three = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 23"
+            ).fetchone()
+            if not migration_twenty_three:
+                connection.execute(
+                    "CREATE TABLE floors_new ("
+                    "id TEXT PRIMARY KEY, hostel_id TEXT NOT NULL REFERENCES hostels(id) ON DELETE CASCADE, "
+                    "floor_number INTEGER NOT NULL CHECK (floor_number BETWEEN 1 AND 99), "
+                    "floor_type TEXT NOT NULL DEFAULT 'standard' "
+                    "CHECK (floor_type IN ('basement', 'ground', 'standard', 'penthouse')), "
+                    "active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)), created_at TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "INSERT INTO floors_new (id, hostel_id, floor_number, floor_type, active, created_at) "
+                    "SELECT id, hostel_id, floor_number, floor_type, active, created_at FROM floors"
+                )
+                connection.execute(
+                    "CREATE TABLE rooms_new ("
+                    "id TEXT PRIMARY KEY, floor_id TEXT NOT NULL REFERENCES floors(id) ON DELETE CASCADE, "
+                    "room_number TEXT NOT NULL, share_count INTEGER NOT NULL CHECK (share_count BETWEEN 1 AND 20), "
+                    "ac_type TEXT NOT NULL DEFAULT 'non_ac' CHECK (ac_type IN ('ac', 'non_ac')), "
+                    "monthly_rent_paise INTEGER NOT NULL DEFAULT 0 CHECK (monthly_rent_paise >= 0), "
+                    "active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)), created_at TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "INSERT INTO rooms_new "
+                    "(id, floor_id, room_number, share_count, ac_type, monthly_rent_paise, active, created_at) "
+                    "SELECT id, floor_id, room_number, share_count, ac_type, monthly_rent_paise, active, created_at "
+                    "FROM rooms"
+                )
+                connection.execute("DROP TABLE rooms")
+                connection.execute("DROP TABLE floors")
+                connection.execute("ALTER TABLE floors_new RENAME TO floors")
+                connection.execute("ALTER TABLE rooms_new RENAME TO rooms")
+                connection.execute(
+                    "CREATE UNIQUE INDEX active_floor_number ON floors(hostel_id, floor_number) "
+                    "WHERE CAST(active AS TEXT) IN ('1', 'true')"
+                )
+                connection.execute(
+                    "CREATE UNIQUE INDEX active_room_number ON rooms(floor_id, room_number) WHERE active = 1"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (23, ?)",
                     (datetime.now(timezone.utc).isoformat(),),
                 )
             connection.execute(

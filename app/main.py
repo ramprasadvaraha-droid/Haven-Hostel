@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from email.message import EmailMessage
+from email.utils import parseaddr
 from io import BytesIO
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -29,7 +30,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from urllib.parse import quote, urlparse
 
 from app import config, database
+from app.accounting import add_one_month, next_future_due_date
 from app.backup import create_backup
+from app.monthly_reports import MONTHS, REPORT_MIME_TYPE, build_annual_workbook
 from app.security import (
     decrypt_csrf_token,
     decrypt_text,
@@ -171,6 +174,11 @@ class FloorRequest(BaseModel):
     floor_type: Literal["basement", "ground", "standard", "penthouse"] = "standard"
 
 
+class FloorBatchRequest(BaseModel):
+    floor_count: int = Field(ge=1, le=99)
+    floor_type: Literal["basement", "ground", "standard", "penthouse"] = "standard"
+
+
 class RoomRequest(BaseModel):
     room_number: str = Field(min_length=1, max_length=20, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
     share_count: int = Field(ge=1, le=20)
@@ -178,18 +186,27 @@ class RoomRequest(BaseModel):
     monthly_rent: Decimal = Field(default=Decimal("0"), ge=0, le=1000000)
 
 
+class RoomNumberUpdateRequest(BaseModel):
+    room_number: str = Field(min_length=1, max_length=20, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+class CopyFloorRoomLayoutRequest(BaseModel):
+    source_floor_id: str = Field(min_length=1, max_length=64)
+
+
 class RoomRentRequest(BaseModel):
     monthly_rent: Decimal = Field(ge=0, le=1000000)
 
 
 class RoomTypeChargeItem(BaseModel):
+    floor_type: Literal["basement", "ground", "standard", "penthouse"] = "standard"
     share_count: int = Field(ge=1, le=20)
     ac_type: Literal["ac", "non_ac"] | None = None
     monthly_rent: Decimal = Field(ge=0, le=1000000)
 
 
 class RoomTypeChargesRequest(BaseModel):
-    charges: list[RoomTypeChargeItem] = Field(min_length=1, max_length=40)
+    charges: list[RoomTypeChargeItem] = Field(min_length=1, max_length=160)
 
 
 class BookingCreateRequest(BaseModel):
@@ -229,10 +246,9 @@ class RosterImportResident(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     room_number: str = Field(min_length=1, max_length=20)
     mobile: str = Field(min_length=10, max_length=20)
-    aadhaar_last4: str = Field(pattern=r"^[0-9]{4}$")
-    joining_date: date
-    payment_status: Literal["paid", "unpaid"]
-    amount_due: Decimal | None = Field(default=None, ge=0, le=1000000)
+    payment_due_date: date
+    emergency_contact: str | None = Field(default=None, min_length=10, max_length=20)
+    whatsapp_opt_in: bool = False
 
 
 class RosterImportRequest(BaseModel):
@@ -240,6 +256,30 @@ class RosterImportRequest(BaseModel):
 
     hostel_id: str = Field(min_length=1, max_length=64)
     rows: list[RosterImportResident] = Field(min_length=1, max_length=1000)
+
+
+class PaymentBalanceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    amount_due: Decimal = Field(gt=0, le=1000000)
+
+
+class ResidentProfileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    emergency_contact: str = Field(max_length=20)
+    emergency_contact_relationship: str = Field(max_length=80)
+    aadhaar: str | None = Field(default=None, max_length=14)
+    purpose_of_stay: str = Field(max_length=120)
+    purpose_other: str = Field(default="", max_length=120)
+    office_address: str = Field(max_length=300)
+
+
+class MonthlyReportSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email_recipients: str = Field(min_length=3, max_length=1000)
+    whatsapp_number: str = Field(min_length=10, max_length=20)
 
 
 @asynccontextmanager
@@ -466,6 +506,80 @@ def run_scheduled_backup(request: Request) -> dict[str, str]:
     create_backup()
     logger.info("Scheduled encrypted Postgres backup completed and verified.")
     return {"status": "ok"}
+
+
+def post_due_monthly_rent(today: date | None = None) -> dict[str, int | str]:
+    billing_day = today or datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    charged_residents = 0
+    charge_count = 0
+    total_charged_paise = 0
+    with database.transaction() as connection:
+        residents = connection.execute(
+            "SELECT resident.id, resident.amount_due_paise, resident.next_rent_charge_date, "
+            "room.monthly_rent_paise FROM residents resident "
+            "JOIN rooms room ON room.id = resident.room_id "
+            "JOIN floors floor ON floor.id = room.floor_id "
+            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE resident.checked_out_at IS NULL AND resident.next_rent_charge_date IS NOT NULL "
+            "AND resident.next_rent_charge_date <= ? AND hostel.active = 1 "
+            "ORDER BY resident.next_rent_charge_date, resident.id",
+            (billing_day.isoformat(),),
+        ).fetchall()
+        for resident in residents:
+            next_due = date.fromisoformat(resident["next_rent_charge_date"])
+            balance = int(resident["amount_due_paise"])
+            rent = int(resident["monthly_rent_paise"])
+            resident_charged = False
+            while next_due <= billing_day:
+                if rent > 0:
+                    inserted = _record_resident_account_entry(
+                        connection,
+                        resident["id"],
+                        "charge",
+                        rent,
+                        rent,
+                        next_due,
+                        None,
+                        "Scheduled monthly rent",
+                        idempotency_key=f"monthly-rent:{resident['id']}:{next_due.isoformat()}",
+                        payment_due_date=next_due.isoformat(),
+                    )
+                    if inserted:
+                        balance += rent
+                        connection.execute(
+                            "UPDATE residents SET payment_status = 'unpaid', amount_due_paise = ?, "
+                            "payment_due_date = ? WHERE id = ?",
+                            (balance, next_due.isoformat(), resident["id"]),
+                        )
+                        database.write_audit(
+                            connection,
+                            None,
+                            "payment.rent_charged",
+                            "resident",
+                            resident["id"],
+                            {"amount_paise": rent, "billing_period": next_due.strftime("%Y-%m")},
+                        )
+                        charge_count += 1
+                        total_charged_paise += rent
+                        resident_charged = True
+                next_due = add_one_month(next_due)
+            connection.execute(
+                "UPDATE residents SET next_rent_charge_date = ? WHERE id = ?",
+                (next_due.isoformat(), resident["id"]),
+            )
+            charged_residents += int(resident_charged)
+    return {
+        "status": "ok",
+        "charged_residents": charged_residents,
+        "charge_count": charge_count,
+        "total_charged_paise": total_charged_paise,
+    }
+
+
+@app.get("/api/cron/monthly-charges")
+def run_scheduled_monthly_charges(request: Request) -> dict[str, int | str]:
+    authorize_cron_request(request)
+    return post_due_monthly_rent()
 
 
 @app.get("/api/cron/payment-reminders")
@@ -902,6 +1016,269 @@ def send_platform_password_reset_code(email_address: str, code: str) -> None:
         smtp.send_message(message)
 
 
+def _validated_report_emails(value: str) -> list[str]:
+    addresses = [address.strip() for address in re.split(r"[,;\n]+", value) if address.strip()]
+    if not addresses or len(addresses) > 10:
+        raise HTTPException(status_code=422, detail="Enter between 1 and 10 report email addresses.")
+    for address in addresses:
+        display_name, parsed = parseaddr(address)
+        if display_name or parsed != address or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", address):
+            raise HTTPException(status_code=422, detail="Enter valid report email addresses.")
+    return addresses
+
+
+def _send_monthly_report_email(
+    email_addresses: list[str],
+    hostel_name: str,
+    report_year: int,
+    attachment: bytes,
+) -> None:
+    if not config.HOSTEL_SMTP_HOST or not config.HOSTEL_SMTP_FROM:
+        raise RuntimeError("Report email delivery is not configured.")
+    filename = f"{hostel_name} Hostel Report - {report_year}.xlsx"
+    message = EmailMessage()
+    message["Subject"] = f"{hostel_name} Hostel Report - {report_year}"
+    message["From"] = config.HOSTEL_SMTP_FROM
+    message["To"] = ", ".join(email_addresses)
+    message.set_content(
+        f"Attached is the {report_year} annual hostel report for {hostel_name}, "
+        "with an annual summary and one filterable worksheet for each month."
+    )
+    message.add_attachment(
+        attachment,
+        maintype="application",
+        subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename=filename,
+    )
+    smtp_class = smtplib.SMTP_SSL if config.HOSTEL_SMTP_USE_SSL else smtplib.SMTP
+    smtp_options = {"timeout": 20}
+    if config.HOSTEL_SMTP_USE_SSL:
+        smtp_options["context"] = ssl.create_default_context()
+    with smtp_class(config.HOSTEL_SMTP_HOST, config.HOSTEL_SMTP_PORT, **smtp_options) as smtp:
+        if not config.HOSTEL_SMTP_USE_SSL:
+            smtp.ehlo()
+            smtp.starttls(context=ssl.create_default_context())
+            smtp.ehlo()
+        if config.HOSTEL_SMTP_USERNAME:
+            smtp.login(config.HOSTEL_SMTP_USERNAME, config.HOSTEL_SMTP_PASSWORD)
+        smtp.send_message(message)
+
+
+async def _send_monthly_report_whatsapp(
+    number: str,
+    hostel_name: str,
+    report_year: int,
+    report_month: int,
+    attachment: bytes,
+) -> None:
+    if not config.WHATSAPP_ACCESS_TOKEN or not config.WHATSAPP_PHONE_NUMBER_ID:
+        raise RuntimeError("WhatsApp Cloud API credentials are not configured.")
+    if not config.WHATSAPP_MONTHLY_REPORT_TEMPLATE:
+        raise RuntimeError(
+            "Configure a Meta-approved WhatsApp document-header report template before sending reports."
+        )
+    filename = f"{hostel_name} Hostel Report - {report_year}.xlsx"
+    base_url = f"https://graph.facebook.com/{config.WHATSAPP_API_VERSION}/{config.WHATSAPP_PHONE_NUMBER_ID}"
+    headers = {"Authorization": f"Bearer {config.WHATSAPP_ACCESS_TOKEN}"}
+    async with httpx.AsyncClient(timeout=30) as client:
+        upload = await client.post(
+            f"{base_url}/media",
+            headers=headers,
+            data={"messaging_product": "whatsapp", "type": REPORT_MIME_TYPE},
+            files={"file": (filename, attachment, REPORT_MIME_TYPE)},
+        )
+        upload.raise_for_status()
+        media_id = upload.json().get("id")
+        if not media_id:
+            raise RuntimeError("WhatsApp did not return a media ID for the report attachment.")
+        message = await client.post(
+            f"{base_url}/messages",
+            headers=headers,
+            json={
+                "messaging_product": "whatsapp",
+                "to": number.lstrip("+"),
+                "type": "template",
+                "template": {
+                    "name": config.WHATSAPP_MONTHLY_REPORT_TEMPLATE,
+                    "language": {"code": config.WHATSAPP_MONTHLY_REPORT_LANGUAGE},
+                    "components": [
+                        {
+                            "type": "header",
+                            "parameters": [
+                                {
+                                    "type": "document",
+                                    "document": {"id": media_id, "filename": filename},
+                                }
+                            ],
+                        },
+                        {
+                            "type": "body",
+                            "parameters": [
+                                {"type": "text", "text": f"{MONTHS[report_month - 1]} {report_year}"}
+                            ],
+                        },
+                    ],
+                },
+            },
+        )
+        message.raise_for_status()
+
+
+def _claim_monthly_report_delivery(
+    hostel_id: str,
+    report_year: int,
+    report_month: int,
+    channel: str,
+) -> bool:
+    now = datetime.now(timezone.utc)
+    stale_before = (now - timedelta(minutes=15)).isoformat()
+    with database.transaction() as connection:
+        inserted = connection.execute(
+            "INSERT OR IGNORE INTO monthly_report_deliveries "
+            "(id, hostel_id, report_year, report_month, channel, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+            (str(uuid.uuid4()), hostel_id, report_year, report_month, channel, now.isoformat()),
+        )
+        if inserted.rowcount == 1:
+            return True
+        existing = connection.execute(
+            "SELECT status, created_at FROM monthly_report_deliveries "
+            "WHERE hostel_id = ? AND report_year = ? AND report_month = ? AND channel = ?",
+            (hostel_id, report_year, report_month, channel),
+        ).fetchone()
+        if not existing or existing["status"] == "sent":
+            return False
+        if existing["status"] == "pending" and existing["created_at"] > stale_before:
+            return False
+        connection.execute(
+            "UPDATE monthly_report_deliveries SET status = 'pending', error_message = NULL, "
+            "sent_at = NULL, created_at = ? WHERE hostel_id = ? AND report_year = ? "
+            "AND report_month = ? AND channel = ?",
+            (now.isoformat(), hostel_id, report_year, report_month, channel),
+        )
+        return True
+
+
+def _finish_monthly_report_delivery(
+    hostel_id: str,
+    report_year: int,
+    report_month: int,
+    channel: str,
+    error_message: str | None = None,
+) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE monthly_report_deliveries SET status = ?, error_message = ?, sent_at = ? "
+            "WHERE hostel_id = ? AND report_year = ? AND report_month = ? AND channel = ?",
+            (
+                "failed" if error_message else "sent",
+                error_message[:1000] if error_message else None,
+                None if error_message else now,
+                hostel_id,
+                report_year,
+                report_month,
+                channel,
+            ),
+        )
+
+
+async def dispatch_monthly_reports(today: date | None = None) -> dict[str, int | str]:
+    report_date = today or datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    if report_date.month == 1:
+        report_year, report_month = report_date.year - 1, 12
+    else:
+        report_year, report_month = report_date.year, report_date.month - 1
+    with database.read_connection() as connection:
+        hosts = connection.execute(
+            "SELECT hostel.id, hostel.name, settings.email_recipients_ciphertext, "
+            "settings.whatsapp_number_ciphertext FROM hostels hostel "
+            "JOIN monthly_report_settings settings ON settings.hostel_id = hostel.id "
+            "WHERE hostel.active = 1 ORDER BY hostel.name"
+        ).fetchall()
+        configured_count = len(hosts)
+        active_count = connection.execute(
+            "SELECT COUNT(*) FROM hostels WHERE active = 1"
+        ).fetchone()[0]
+    result = {
+        "status": "ok",
+        "sent_count": 0,
+        "failed_count": 0,
+        "skipped_count": active_count - configured_count,
+    }
+    for hostel in hosts:
+        email_addresses = _validated_report_emails(
+            decrypt_text(hostel["email_recipients_ciphertext"])
+        )
+        whatsapp_number = decrypt_text(hostel["whatsapp_number_ciphertext"])
+        with database.read_connection() as connection:
+            attachment = build_annual_workbook(
+                connection,
+                hostel["id"],
+                report_year,
+                through_month=report_month,
+            )
+        for channel in ("email", "whatsapp"):
+            if not _claim_monthly_report_delivery(hostel["id"], report_year, report_month, channel):
+                result["skipped_count"] += 1
+                continue
+            try:
+                if channel == "email":
+                    _send_monthly_report_email(
+                        email_addresses,
+                        hostel["name"],
+                        report_year,
+                        attachment,
+                    )
+                else:
+                    await _send_monthly_report_whatsapp(
+                        whatsapp_number,
+                        hostel["name"],
+                        report_year,
+                        report_month,
+                        attachment,
+                    )
+            except (httpx.HTTPError, OSError, RuntimeError, smtplib.SMTPException, ValueError) as error:
+                logger.exception(
+                    "Monthly hostel report delivery failed for hostel %s via %s.",
+                    hostel["id"],
+                    channel,
+                )
+                _finish_monthly_report_delivery(
+                    hostel["id"],
+                    report_year,
+                    report_month,
+                    channel,
+                    str(error),
+                )
+                result["failed_count"] += 1
+            else:
+                _finish_monthly_report_delivery(
+                    hostel["id"],
+                    report_year,
+                    report_month,
+                    channel,
+                )
+                result["sent_count"] += 1
+    return result
+
+
+@app.get("/api/cron/monthly-reports")
+async def run_scheduled_monthly_reports(request: Request) -> dict[str, int | str]:
+    authorize_cron_request(request)
+    result = await dispatch_monthly_reports()
+    if result["failed_count"]:
+        logger.error(
+            "Scheduled monthly hostel report delivery had %s failure(s).",
+            result["failed_count"],
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Some monthly hostel reports could not be delivered; check the report delivery status.",
+        )
+    return result
+
+
 @app.post("/api/session")
 def login(payload: LoginRequest, request: Request, response: Response) -> dict[str, object]:
     address = request.client.host if request.client else "unknown"
@@ -969,12 +1346,7 @@ def logout(request: Request, response: Response, staff: dict[str, str] = Depends
 
 
 def due_date_after_one_month(joining_date: date) -> date:
-    month = joining_date.month % 12 + 1
-    year = joining_date.year + int(joining_date.month == 12)
-    following_month = month % 12 + 1
-    following_year = year + int(month == 12)
-    last_day = (date(following_year, following_month, 1) - timedelta(days=1)).day
-    return date(year, month, min(joining_date.day, last_day))
+    return add_one_month(joining_date)
 
 
 def parse_date(value: str, field_name: str) -> date:
@@ -1004,17 +1376,74 @@ def rent_to_paise(value: str) -> int:
     return int(amount * 100)
 
 
+def _record_resident_account_entry(
+    connection,
+    resident_id: str,
+    entry_type: Literal["charge", "payment", "adjustment", "opening_balance"],
+    amount_paise: int,
+    balance_delta_paise: int,
+    effective_date: date,
+    created_by: str | None,
+    description: str,
+    idempotency_key: str | None = None,
+    payment_due_date: str | None = None,
+) -> bool:
+    resident = connection.execute(
+        "SELECT resident.id, resident.name_ciphertext, resident.mobile_ciphertext, "
+        "resident.bed_number, resident.payment_due_date, room.room_number, floor.floor_number, "
+        "hostel.id AS hostel_id FROM residents resident "
+        "JOIN rooms room ON room.id = resident.room_id "
+        "JOIN floors floor ON floor.id = room.floor_id "
+        "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+        "WHERE resident.id = ?",
+        (resident_id,),
+    ).fetchone()
+    if not resident:
+        raise RuntimeError("Cannot record a resident account entry without an active resident record.")
+    cursor = connection.execute(
+        "INSERT OR IGNORE INTO resident_account_entries "
+        "(id, idempotency_key, resident_ref, resident_id, hostel_id, entry_type, amount_paise, "
+        "balance_delta_paise, effective_date, billing_period, resident_name_ciphertext, "
+        "resident_mobile_ciphertext, floor_number, room_number, bed_number, payment_due_date, "
+        "description, created_by, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            str(uuid.uuid4()),
+            idempotency_key or str(uuid.uuid4()),
+            resident_id,
+            resident_id,
+            resident["hostel_id"],
+            entry_type,
+            amount_paise,
+            balance_delta_paise,
+            effective_date.isoformat(),
+            effective_date.strftime("%Y-%m"),
+            resident["name_ciphertext"],
+            resident["mobile_ciphertext"],
+            resident["floor_number"],
+            resident["room_number"],
+            resident["bed_number"],
+            payment_due_date or resident["payment_due_date"],
+            description,
+            created_by,
+            datetime.now(timezone.utc).isoformat(),
+        ),
+    )
+    return cursor.rowcount == 1
+
+
 def room_type_charge_or_fallback(
     connection: sqlite3.Connection | database.PostgresConnection,
     hostel_id: str,
+    floor_type: str,
     share_count: int,
     ac_type: str,
     fallback_paise: int,
 ) -> int:
     charge = connection.execute(
         "SELECT monthly_rent_paise FROM room_type_charges "
-        "WHERE hostel_id = ? AND share_count = ? AND ac_type = ?",
-        (hostel_id, share_count, ac_type),
+        "WHERE hostel_id = ? AND floor_type = ? AND share_count = ? AND ac_type = ?",
+        (hostel_id, floor_type, share_count, ac_type),
     ).fetchone()
     return charge["monthly_rent_paise"] if charge else fallback_paise
 
@@ -1122,20 +1551,10 @@ def _resident_page(
     limit: int,
     offset: int,
     total: int | None = None,
+    search: str = "",
 ) -> tuple[list[dict[str, object]], dict[str, int | bool]]:
-    if total is None:
-        total = connection.execute(
-            "SELECT COUNT(*) FROM residents resident "
-            "JOIN rooms room ON room.id = resident.room_id "
-            "JOIN floors floor ON floor.id = room.floor_id "
-            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
-            "WHERE resident.checked_out_at IS NULL AND resident.owner_id = ? AND hostel.owner_id = ?",
-            (owner_id, owner_id),
-        ).fetchone()[0]
-
-    max_offset = ((total - 1) // limit) * limit if total else 0
-    offset = min(offset, max_offset)
-    rows = connection.execute(
+    search_value = search.strip().casefold()
+    resident_query = (
         "SELECT resident.*, room.room_number, floor.floor_number, hostel.id AS hostel_id, "
         "hostel.name AS hostel_name, "
         "(SELECT MAX(application.terms_accepted_at) FROM registration_applications application "
@@ -1145,10 +1564,50 @@ def _resident_page(
         "JOIN floors floor ON floor.id = room.floor_id "
         "JOIN hostels hostel ON hostel.id = floor.hostel_id "
         "WHERE resident.checked_out_at IS NULL AND resident.owner_id = ? AND hostel.owner_id = ? "
-        "ORDER BY resident.joining_date DESC, resident.created_at DESC, resident.id DESC "
-        "LIMIT ? OFFSET ?",
-        (owner_id, owner_id, limit, offset),
-    ).fetchall()
+    )
+    parameters = (owner_id, owner_id)
+
+    if search_value:
+        rows = connection.execute(
+            resident_query + "ORDER BY resident.joining_date DESC, resident.created_at DESC, resident.id DESC",
+            parameters,
+        ).fetchall()
+        rows = [
+            row
+            for row in rows
+            if search_value
+            in " ".join(
+                (
+                    decrypt_text(row["name_ciphertext"]),
+                    decrypt_text(row["mobile_ciphertext"]),
+                    row["room_number"],
+                    row["hostel_name"],
+                )
+            ).casefold()
+        ]
+        total = len(rows)
+        max_offset = ((total - 1) // limit) * limit if total else 0
+        offset = min(offset, max_offset)
+        rows = rows[offset : offset + limit]
+    else:
+        if total is None:
+            total = connection.execute(
+                "SELECT COUNT(*) FROM residents resident "
+                "JOIN rooms room ON room.id = resident.room_id "
+                "JOIN floors floor ON floor.id = room.floor_id "
+                "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+                "WHERE resident.checked_out_at IS NULL AND resident.owner_id = ? AND hostel.owner_id = ?",
+                parameters,
+            ).fetchone()[0]
+
+        max_offset = ((total - 1) // limit) * limit if total else 0
+        offset = min(offset, max_offset)
+        rows = connection.execute(
+            resident_query
+            + "ORDER BY resident.joining_date DESC, resident.created_at DESC, resident.id DESC "
+            + "LIMIT ? OFFSET ?",
+            (*parameters, limit, offset),
+        ).fetchall()
 
     documents_by_resident: dict[str, list[dict[str, str]]] = {}
     if rows:
@@ -1187,9 +1646,21 @@ def _resident_page(
 def dashboard(
     resident_limit: int = Query(default=RESIDENT_PAGE_SIZE, ge=1, le=RESIDENT_PAGE_MAX),
     resident_offset: int = Query(default=0, ge=0),
+    resident_search: str = Query(default="", max_length=100),
     staff: dict[str, str] = Depends(current_staff),
 ) -> dict[str, object]:
     with database.read_connection() as connection:
+        today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        month_start = today.replace(day=1)
+        next_month_start = add_one_month(month_start)
+        payment_totals = connection.execute(
+            "SELECT COALESCE(SUM(account_entry.amount_paise), 0) AS received_this_month_paise "
+            "FROM resident_account_entries account_entry "
+            "JOIN hostels hostel ON hostel.id = account_entry.hostel_id "
+            "WHERE hostel.owner_id = ? AND account_entry.entry_type = 'payment' "
+            "AND account_entry.effective_date >= ? AND account_entry.effective_date < ?",
+            (staff["owner_id"], month_start.isoformat(), next_month_start.isoformat()),
+        ).fetchone()
         occupancy_rows = connection.execute(
             "SELECT resident.room_id, MIN(hostel.id) AS hostel_id, COUNT(*) AS occupied_count, "
             "SUM(1 << (resident.bed_number - 1)) AS occupied_bed_mask, "
@@ -1234,18 +1705,24 @@ def dashboard(
             resident_limit,
             resident_offset,
             resident_totals["active_count"],
+            resident_search,
         )
         hostel_rows = connection.execute(
             "SELECT hostel.id, hostel.name, hostel.ac_type, hostel.address_ciphertext, "
-            "hostel.location_ciphertext, hostel.owner_mobile_ciphertext, roster.imported_at AS roster_imported_at "
-            "FROM hostels hostel LEFT JOIN resident_roster_imports roster ON roster.hostel_id = hostel.id "
+            "hostel.location_ciphertext, hostel.owner_mobile_ciphertext, "
+            "roster.imported_at AS roster_imported_at, COALESCE(roster.import_batch_count, 0) AS roster_import_count "
+            "FROM hostels hostel LEFT JOIN ("
+            "SELECT hostel_id, MAX(imported_at) AS imported_at, COUNT(*) AS import_batch_count "
+            "FROM resident_roster_imports GROUP BY hostel_id) roster ON roster.hostel_id = hostel.id "
             "WHERE hostel.active = 1 AND hostel.owner_id = ? ORDER BY hostel.name COLLATE NOCASE",
             (staff["owner_id"],),
         ).fetchall()
         room_type_charge_rows = connection.execute(
-            "SELECT charge.hostel_id, charge.share_count, charge.ac_type, charge.monthly_rent_paise "
+            "SELECT charge.hostel_id, charge.floor_type, charge.share_count, charge.ac_type, "
+            "charge.monthly_rent_paise "
             "FROM room_type_charges charge JOIN hostels hostel ON hostel.id = charge.hostel_id "
-            "WHERE hostel.active = 1 AND hostel.owner_id = ? ORDER BY charge.hostel_id, charge.share_count",
+            "WHERE hostel.active = 1 AND hostel.owner_id = ? "
+            "ORDER BY charge.hostel_id, charge.floor_type, charge.share_count, charge.ac_type",
             (staff["owner_id"],),
         ).fetchall()
         floor_rows = connection.execute(
@@ -1256,11 +1733,13 @@ def dashboard(
             (staff["owner_id"],),
         ).fetchall()
         room_rows = connection.execute(
-            "SELECT room.id, room.room_number, room.share_count, room.ac_type, room.monthly_rent_paise, room.floor_id, floor.floor_number, "
+            "SELECT room.id, room.room_number, room.share_count, room.ac_type, room.monthly_rent_paise, "
+            "room.floor_id, floor.floor_number, floor.floor_type, "
             "hostel.id AS hostel_id, hostel.name AS hostel_name "
             "FROM rooms room JOIN floors floor ON floor.id = room.floor_id "
             "JOIN hostels hostel ON hostel.id = floor.hostel_id "
-            "WHERE room.active = 1 AND hostel.active = 1 AND hostel.owner_id = ? "
+            "WHERE room.active = 1 AND CAST(floor.active AS TEXT) IN ('1', 'true') "
+            "AND hostel.active = 1 AND hostel.owner_id = ? "
             "ORDER BY hostel.name COLLATE NOCASE, floor.floor_number, room.room_number COLLATE NOCASE",
             (staff["owner_id"],),
         ).fetchall()
@@ -1298,6 +1777,7 @@ def dashboard(
             "location": decrypt_text(row["location_ciphertext"]) if row["location_ciphertext"] else "",
             "owner_mobile": decrypt_text(row["owner_mobile_ciphertext"]) if row["owner_mobile_ciphertext"] else "",
             "roster_imported_at": row["roster_imported_at"] or "",
+            "roster_import_count": row["roster_import_count"],
             "floors": [],
             "occupied": 0,
         }
@@ -1342,7 +1822,12 @@ def dashboard(
         )
         floor = floors_by_id.get(row["floor_id"])
         if floor is None:
-            floor = {"id": row["floor_id"], "floor_number": row["floor_number"], "rooms": []}
+            floor = {
+                "id": row["floor_id"],
+                "floor_number": row["floor_number"],
+                "floor_type": row["floor_type"],
+                "rooms": [],
+            }
             floors_by_id[row["floor_id"]] = floor
             hostel["floors"].append(floor)
         occupancy = occupied_by_room.get(row["id"], {"count": 0, "bed_mask": 0})
@@ -1365,6 +1850,7 @@ def dashboard(
             "hostel_name": row["hostel_name"],
             "floor_id": row["floor_id"],
             "floor_number": row["floor_number"],
+            "floor_type": row["floor_type"],
             "occupied": occupancy["count"],
             "reserved": reservation is not None,
             "reservation_name": decrypt_text(reservation["student_name"]) if reservation and reservation["student_name"] else "",
@@ -1405,6 +1891,7 @@ def dashboard(
             "rooms_open": sum(room["available_beds"] > 0 for room in rooms),
             "outstanding_paise": resident_totals["outstanding_paise"],
             "paid_count": resident_totals["paid_count"],
+            "received_this_month_paise": payment_totals["received_this_month_paise"],
             "unpaid_count": resident_totals["unpaid_count"],
             "reminder_eligible_count": resident_totals["reminder_eligible_count"],
             "whatsapp_opt_in_by_hostel": whatsapp_opt_in_by_hostel,
@@ -1421,12 +1908,19 @@ def dashboard(
 
 @app.get("/api/residents")
 def list_residents(
+    search: str = Query(default="", max_length=100),
     limit: int = Query(default=RESIDENT_PAGE_SIZE, ge=1, le=RESIDENT_PAGE_MAX),
     offset: int = Query(default=0, ge=0),
     staff: dict[str, str] = Depends(current_staff),
 ) -> dict[str, object]:
     with database.read_connection() as connection:
-        residents, pagination = _resident_page(connection, staff["owner_id"], limit, offset)
+        residents, pagination = _resident_page(
+            connection,
+            staff["owner_id"],
+            limit,
+            offset,
+            search=search,
+        )
         return {"residents": residents, "pagination": pagination}
 
 
@@ -1547,6 +2041,76 @@ def resident_details(
     return details
 
 
+@app.patch("/api/residents/{resident_id}/profile")
+def update_resident_profile(
+    resident_id: str,
+    payload: ResidentProfileRequest,
+    staff: dict[str, str] = Depends(require_write),
+) -> dict[str, bool]:
+    emergency_contact = payload.emergency_contact.strip()
+    emergency_contact_relationship = payload.emergency_contact_relationship.strip()
+    if bool(emergency_contact) != bool(emergency_contact_relationship):
+        raise HTTPException(
+            status_code=422,
+            detail="Enter both the emergency contact number and relationship, or leave both blank.",
+        )
+    normalized_emergency_contact = _normalize_phone(emergency_contact) if emergency_contact else ""
+    purpose_of_stay = _validated_purpose_of_stay(
+        payload.purpose_of_stay.strip(),
+        payload.purpose_other.strip(),
+    )
+    office_address = payload.office_address.strip()
+
+    updates: dict[str, object] = {
+        "emergency_contact_ciphertext": encrypt_text(normalized_emergency_contact)
+        if normalized_emergency_contact
+        else None,
+        "emergency_contact_relationship_ciphertext": encrypt_text(emergency_contact_relationship)
+        if emergency_contact_relationship
+        else None,
+        "purpose_of_stay_ciphertext": encrypt_text(purpose_of_stay) if purpose_of_stay else None,
+        "office_address_ciphertext": encrypt_text(office_address) if office_address else None,
+    }
+    updated_fields = [
+        "emergency_contact",
+        "emergency_contact_relationship",
+        "purpose_of_stay",
+        "office_address",
+    ]
+    if "aadhaar" in payload.model_fields_set:
+        normalized_aadhaar = re.sub(r"\s", "", payload.aadhaar or "")
+        if normalized_aadhaar and not re.fullmatch(r"[0-9]{12}", normalized_aadhaar):
+            raise HTTPException(status_code=422, detail="Aadhaar must contain 12 digits.")
+        updates["aadhaar_ciphertext"] = encrypt_text(normalized_aadhaar) if normalized_aadhaar else None
+        updates["aadhaar_last4_only"] = 0
+        updated_fields.append("aadhaar")
+
+    with database.transaction() as connection:
+        resident = connection.execute(
+            "SELECT resident.id FROM residents resident "
+            "JOIN rooms room ON room.id = resident.room_id JOIN floors floor ON floor.id = room.floor_id "
+            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE resident.id = ? AND resident.checked_out_at IS NULL AND hostel.owner_id = ?",
+            (resident_id, staff["owner_id"]),
+        ).fetchone()
+        if not resident:
+            raise HTTPException(status_code=404, detail="Active resident not found.")
+        assignments = ", ".join(f"{column} = ?" for column in updates)
+        connection.execute(
+            f"UPDATE residents SET {assignments} WHERE id = ?",
+            (*updates.values(), resident_id),
+        )
+        database.write_audit(
+            connection,
+            staff["id"],
+            "resident.profile_update",
+            "resident",
+            resident_id,
+            {"updated_fields": updated_fields},
+        )
+    return {"ok": True}
+
+
 @app.put("/api/hostels/{hostel_id}/room-charges")
 def update_hostel_room_charges(
     hostel_id: str,
@@ -1562,28 +2126,41 @@ def update_hostel_room_charges(
         ).fetchone()
         if not hostel:
             raise HTTPException(status_code=404, detail="Active hostel not found.")
-        seen_charge_keys: set[tuple[int, str]] = set()
+        seen_charge_keys: set[tuple[str, int, str]] = set()
         for charge in payload.charges:
             ac_type = charge.ac_type or ("ac" if hostel["ac_type"] == "ac" else "non_ac")
-            charge_key = (charge.share_count, ac_type)
+            charge_key = (charge.floor_type, charge.share_count, ac_type)
             if charge_key in seen_charge_keys:
-                raise HTTPException(status_code=422, detail="Each sharing and AC type combination can only be listed once.")
+                raise HTTPException(
+                    status_code=422,
+                    detail="Each floor, sharing and AC type combination can only be listed once.",
+                )
             seen_charge_keys.add(charge_key)
             if hostel["ac_type"] == "ac" and ac_type != "ac":
                 raise HTTPException(status_code=422, detail="This hostel only supports AC rooms.")
             rent_paise = rent_to_paise(str(charge.monthly_rent))
             connection.execute(
-                "INSERT INTO room_type_charges (hostel_id, share_count, ac_type, monthly_rent_paise, updated_at) "
-                "VALUES (?, ?, ?, ?, ?) ON CONFLICT (hostel_id, share_count, ac_type) DO UPDATE SET "
+                "INSERT INTO room_type_charges "
+                "(hostel_id, floor_type, share_count, ac_type, monthly_rent_paise, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (hostel_id, floor_type, share_count, ac_type) DO UPDATE SET "
                 "monthly_rent_paise = excluded.monthly_rent_paise, updated_at = excluded.updated_at",
-                (hostel_id, charge.share_count, ac_type, rent_paise, now),
+                (hostel_id, charge.floor_type, charge.share_count, ac_type, rent_paise, now),
             )
             connection.execute(
                 "UPDATE rooms SET monthly_rent_paise = ? WHERE share_count = ? AND active = 1 "
-                "AND ac_type = ? AND floor_id IN (SELECT id FROM floors WHERE hostel_id = ?)",
-                (rent_paise, charge.share_count, ac_type, hostel_id),
+                "AND ac_type = ? AND floor_id IN "
+                "(SELECT id FROM floors WHERE hostel_id = ? AND floor_type = ?)",
+                (rent_paise, charge.share_count, ac_type, hostel_id, charge.floor_type),
             )
-            saved_charges.append({"share_count": charge.share_count, "ac_type": ac_type, "monthly_rent_paise": rent_paise})
+            saved_charges.append(
+                {
+                    "floor_type": charge.floor_type,
+                    "share_count": charge.share_count,
+                    "ac_type": ac_type,
+                    "monthly_rent_paise": rent_paise,
+                }
+            )
         database.write_audit(
             connection,
             staff["id"],
@@ -1637,6 +2214,13 @@ def platform_dashboard(account: dict[str, str] = Depends(current_platform_user))
             "LEFT JOIN rooms room ON room.floor_id = floor.id AND room.active = 1 "
             "WHERE hostel.active = 1 ORDER BY hostel.name COLLATE NOCASE, floor.floor_number, room.room_number COLLATE NOCASE"
         ).fetchall()
+        room_type_charge_rows = connection.execute(
+            "SELECT charge.hostel_id, charge.floor_type, charge.share_count, charge.ac_type, "
+            "charge.monthly_rent_paise FROM room_type_charges charge "
+            "JOIN hostels hostel ON hostel.id = charge.hostel_id "
+            "WHERE hostel.active = 1 "
+            "ORDER BY charge.hostel_id, charge.floor_type, charge.share_count, charge.ac_type"
+        ).fetchall()
 
     hostels_by_id: dict[str, dict[str, object]] = {}
     floors_by_id: dict[str, dict[str, object]] = {}
@@ -1671,6 +2255,7 @@ def platform_dashboard(account: dict[str, str] = Depends(current_platform_user))
                     "id": row["room_id"],
                     "room_number": row["room_number"],
                     "share_count": row["share_count"],
+                    "floor_type": row["floor_type"],
                     "ac_type": row["ac_type"],
                     "monthly_rent_paise": row["monthly_rent_paise"],
                     "occupied": 0,
@@ -1693,6 +2278,7 @@ def platform_dashboard(account: dict[str, str] = Depends(current_platform_user))
         "owners": [dict(row) for row in owner_rows],
         "subscriptions": [dict(row) for row in subscription_rows],
         "hostels": list(hostels_by_id.values()),
+        "room_type_charges": [dict(row) for row in room_type_charge_rows],
     }
 
 
@@ -1971,7 +2557,8 @@ def platform_create_room(
     try:
         with database.transaction() as connection:
             floor = connection.execute(
-                "SELECT floor.floor_number, hostel.id AS hostel_id, hostel.name AS hostel_name, hostel.ac_type "
+                "SELECT floor.floor_number, floor.floor_type, hostel.id AS hostel_id, "
+                "hostel.name AS hostel_name, hostel.ac_type "
                 "FROM floors floor JOIN hostels hostel ON hostel.id = floor.hostel_id "
                 "WHERE floor.id = ? AND CAST(floor.active AS TEXT) IN ('1', 'true') AND hostel.active = 1",
                 (floor_id,),
@@ -1984,6 +2571,7 @@ def platform_create_room(
             rent_paise = room_type_charge_or_fallback(
                 connection,
                 floor["hostel_id"],
+                floor["floor_type"],
                 payload.share_count,
                 ac_type,
                 rent_to_paise(str(payload.monthly_rent)),
@@ -2218,6 +2806,67 @@ def create_floor(
     }
 
 
+@app.post("/api/hostels/{hostel_id}/floors/batch", status_code=201)
+def create_floors(
+    hostel_id: str,
+    payload: FloorBatchRequest,
+    staff: dict[str, str] = Depends(require_admin),
+) -> dict[str, object]:
+    created_floors: list[dict[str, object]] = []
+    try:
+        with database.transaction() as connection:
+            hostel = connection.execute(
+                "SELECT id FROM hostels WHERE id = ? AND active = 1 AND owner_id = ?",
+                (hostel_id, staff["owner_id"]),
+            ).fetchone()
+            if not hostel:
+                raise HTTPException(status_code=404, detail="Hostel not found.")
+            current_max = connection.execute(
+                "SELECT COALESCE(MAX(floor_number), 0) AS max_floor_number FROM floors "
+                "WHERE hostel_id = ? AND CAST(active AS TEXT) IN ('1', 'true')",
+                (hostel_id,),
+            ).fetchone()["max_floor_number"]
+            last_floor_number = current_max + payload.floor_count
+            if last_floor_number > 99:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Only {99 - current_max} more floor(s) can be added to this hostel.",
+                )
+            created_at = datetime.now(timezone.utc).isoformat()
+            for floor_number in range(current_max + 1, last_floor_number + 1):
+                floor_id = str(uuid.uuid4())
+                connection.execute(
+                    "INSERT INTO floors (id, hostel_id, floor_number, floor_type, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (floor_id, hostel_id, floor_number, payload.floor_type, created_at),
+                )
+                database.write_audit(
+                    connection,
+                    staff["id"],
+                    "floor.create",
+                    "floor",
+                    floor_id,
+                    {
+                        "hostel_id": hostel_id,
+                        "floor_number": floor_number,
+                        "floor_type": payload.floor_type,
+                        "created_by": staff["username"],
+                    },
+                )
+                created_floors.append(
+                    {
+                        "id": floor_id,
+                        "hostel_id": hostel_id,
+                        "floor_number": floor_number,
+                        "floor_type": payload.floor_type,
+                        "name": floor_name(floor_number),
+                    }
+                )
+    except sqlite3.IntegrityError as error:
+        raise HTTPException(status_code=409, detail="A floor number is already in use in this hostel.") from error
+    return {"floors": created_floors}
+
+
 @app.post("/api/floors/{floor_id}/rooms", status_code=201)
 def create_room(
     floor_id: str,
@@ -2229,7 +2878,8 @@ def create_room(
     try:
         with database.transaction() as connection:
             floor = connection.execute(
-                "SELECT floor_number, hostel.id AS hostel_id, hostel.name AS hostel_name, hostel.ac_type "
+                "SELECT floors.floor_number, floors.floor_type, hostel.id AS hostel_id, "
+                "hostel.name AS hostel_name, hostel.ac_type "
                 "FROM floors JOIN hostels hostel ON hostel.id = floors.hostel_id "
                 "WHERE floors.id = ? AND CAST(floors.active AS TEXT) IN ('1', 'true') "
                 "AND hostel.active = 1 AND hostel.owner_id = ?",
@@ -2243,6 +2893,7 @@ def create_room(
             rent_paise = room_type_charge_or_fallback(
                 connection,
                 floor["hostel_id"],
+                floor["floor_type"],
                 payload.share_count,
                 ac_type,
                 rent_to_paise(str(payload.monthly_rent)),
@@ -2287,6 +2938,189 @@ def create_room(
         "floor_number": floor["floor_number"],
         "hostel_id": floor["hostel_id"],
         "hostel_name": floor["hostel_name"],
+    }
+
+
+@app.post("/api/floors/{floor_id}/rooms/copy-layout", status_code=201)
+def copy_floor_room_layout(
+    floor_id: str,
+    payload: CopyFloorRoomLayoutRequest,
+    staff: dict[str, str] = Depends(require_admin),
+) -> dict[str, object]:
+    created_rooms: list[dict[str, object]] = []
+    try:
+        with database.transaction() as connection:
+            target_floor = connection.execute(
+                "SELECT floor.id, floor.hostel_id, floor.floor_number, floor.floor_type, "
+                "hostel.name AS hostel_name, hostel.ac_type "
+                "FROM floors floor JOIN hostels hostel ON hostel.id = floor.hostel_id "
+                "WHERE floor.id = ? AND CAST(floor.active AS TEXT) IN ('1', 'true') "
+                "AND hostel.active = 1 AND hostel.owner_id = ?",
+                (floor_id, staff["owner_id"]),
+            ).fetchone()
+            if not target_floor:
+                raise HTTPException(status_code=404, detail="Active target floor not found.")
+            if payload.source_floor_id == floor_id:
+                raise HTTPException(status_code=422, detail="Choose a different floor as the layout source.")
+            source_floor = connection.execute(
+                "SELECT id, floor_number FROM floors "
+                "WHERE id = ? AND hostel_id = ? AND CAST(active AS TEXT) IN ('1', 'true')",
+                (payload.source_floor_id, target_floor["hostel_id"]),
+            ).fetchone()
+            if not source_floor:
+                raise HTTPException(status_code=404, detail="Active source floor not found in this hostel.")
+            if connection.execute(
+                "SELECT 1 FROM rooms room WHERE room.floor_id = ? AND room.active = 1 LIMIT 1",
+                (floor_id,),
+            ).fetchone():
+                raise HTTPException(status_code=409, detail="This floor already has rooms; copy a layout only to an empty floor.")
+            source_rooms = connection.execute(
+                "SELECT id, room_number, share_count, ac_type FROM rooms "
+                "WHERE floor_id = ? AND active = 1 ORDER BY room_number",
+                (source_floor["id"],),
+            ).fetchall()
+            if not source_rooms:
+                raise HTTPException(status_code=422, detail="The selected source floor has no active rooms to copy.")
+
+            created_at = datetime.now(timezone.utc).isoformat()
+            for source_room in source_rooms:
+                source_number = str(source_room["room_number"])
+                if not source_number.isdigit():
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Room {source_number} is not numeric, so its room number cannot be generated on the target floor.",
+                    )
+                suffix = source_number[-2:].zfill(2)
+                if int(suffix) < 1:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Room {source_number} must end in a suffix from 01 to 99 to copy this layout.",
+                    )
+                room_number = f"{target_floor['floor_number']}{suffix}"
+                ac_type = source_room["ac_type"] or ("ac" if target_floor["ac_type"] == "ac" else "non_ac")
+                if target_floor["ac_type"] == "ac" and ac_type != "ac":
+                    raise HTTPException(status_code=422, detail="This hostel only supports AC rooms.")
+                rent_paise = room_type_charge_or_fallback(
+                    connection,
+                    target_floor["hostel_id"],
+                    target_floor["floor_type"],
+                    source_room["share_count"],
+                    ac_type,
+                    0,
+                )
+                room_id = str(uuid.uuid4())
+                connection.execute(
+                    "INSERT INTO rooms (id, floor_id, room_number, share_count, ac_type, monthly_rent_paise, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        room_id,
+                        floor_id,
+                        room_number,
+                        source_room["share_count"],
+                        ac_type,
+                        rent_paise,
+                        created_at,
+                    ),
+                )
+                database.write_audit(
+                    connection,
+                    staff["id"],
+                    "room.create",
+                    "room",
+                    room_id,
+                    {
+                        "room_number": room_number,
+                        "share_count": source_room["share_count"],
+                        "ac_type": ac_type,
+                        "floor_number": target_floor["floor_number"],
+                        "hostel_name": target_floor["hostel_name"],
+                        "copied_from_floor_number": source_floor["floor_number"],
+                        "created_by": staff["username"],
+                    },
+                )
+                created_rooms.append(
+                    {
+                        "id": room_id,
+                        "floor_id": floor_id,
+                        "floor_number": target_floor["floor_number"],
+                        "room_number": room_number,
+                        "share_count": source_room["share_count"],
+                        "ac_type": ac_type,
+                        "monthly_rent_paise": rent_paise,
+                    }
+                )
+    except sqlite3.IntegrityError as error:
+        raise HTTPException(
+            status_code=409,
+            detail="A generated room number is already in use. No rooms were added.",
+        ) from error
+    return {
+        "created_count": len(created_rooms),
+        "source_floor_id": source_floor["id"],
+        "floor_id": floor_id,
+        "floor_number": target_floor["floor_number"],
+        "rooms": created_rooms,
+    }
+
+
+@app.patch("/api/rooms/{room_id}/number")
+def update_room_number(
+    room_id: str,
+    payload: RoomNumberUpdateRequest,
+    staff: dict[str, str] = Depends(require_admin),
+) -> dict[str, object]:
+    room_number = payload.room_number.strip()
+    try:
+        with database.transaction() as connection:
+            room = connection.execute(
+                "SELECT room.id, room.room_number, floor.floor_number, floor.id AS floor_id, "
+                "hostel.name AS hostel_name "
+                "FROM rooms room JOIN floors floor ON floor.id = room.floor_id "
+                "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+                "WHERE room.id = ? AND room.active = 1 "
+                "AND CAST(floor.active AS TEXT) IN ('1', 'true') "
+                "AND hostel.active = 1 AND hostel.owner_id = ?",
+                (room_id, staff["owner_id"]),
+            ).fetchone()
+            if not room:
+                raise HTTPException(status_code=404, detail="Active room not found.")
+            if room["room_number"] == room_number:
+                return {
+                    "id": room_id,
+                    "previous_room_number": room["room_number"],
+                    "room_number": room_number,
+                    "floor_id": room["floor_id"],
+                    "floor_number": room["floor_number"],
+                }
+            connection.execute(
+                "UPDATE rooms SET room_number = ? WHERE id = ?",
+                (room_number, room_id),
+            )
+            database.write_audit(
+                connection,
+                staff["id"],
+                "room.number_updated",
+                "room",
+                room_id,
+                {
+                    "previous_room_number": room["room_number"],
+                    "room_number": room_number,
+                    "floor_number": room["floor_number"],
+                    "hostel_name": room["hostel_name"],
+                    "updated_by": staff["username"],
+                },
+            )
+    except sqlite3.IntegrityError as error:
+        raise HTTPException(
+            status_code=409,
+            detail="That room number already exists on this floor.",
+        ) from error
+    return {
+        "id": room_id,
+        "previous_room_number": room["room_number"],
+        "room_number": room_number,
+        "floor_id": room["floor_id"],
+        "floor_number": room["floor_number"],
     }
 
 
@@ -2351,7 +3185,7 @@ def _room_vacancy_rows(
     owner_id: str | None = None,
 ) -> list[sqlite3.Row]:
     now = datetime.now(timezone.utc).isoformat()
-    conditions = ["room.active = 1", "hostel.active = 1"]
+    conditions = ["room.active = 1", "CAST(floor.active AS TEXT) IN ('1', 'true')", "hostel.active = 1"]
     parameters: list[object] = [now]
     if hostel_id:
         conditions.append("hostel.id = ?")
@@ -2361,7 +3195,8 @@ def _room_vacancy_rows(
         parameters.append(owner_id)
     return connection.execute(
         "SELECT room.id, room.room_number, room.share_count, room.monthly_rent_paise, "
-        "floor.floor_number, hostel.id AS hostel_id, hostel.name AS hostel_name, hostel.owner_id, "
+        "floor.floor_number, floor.floor_type, hostel.id AS hostel_id, "
+        "hostel.name AS hostel_name, hostel.owner_id, "
         "(SELECT COUNT(*) FROM residents resident WHERE resident.room_id = room.id "
         "AND resident.checked_out_at IS NULL) AS occupied, "
         "(SELECT COUNT(*) FROM bookings booking WHERE booking.room_id_reserved = room.id "
@@ -2390,6 +3225,7 @@ def _vacancy_payload(
             "share_count": row["share_count"],
             "rent": row["monthly_rent_paise"] / 100 if row["monthly_rent_paise"] else None,
             "floor": row["floor_number"],
+            "floor_type": row["floor_type"],
             "hostel_id": row["hostel_id"],
             "hostel_name": row["hostel_name"],
         }
@@ -2789,6 +3625,145 @@ def create_booking(payload: BookingCreateRequest, request: Request) -> dict[str,
     )
 
 
+@app.get("/api/monthly-reports/settings")
+def get_monthly_report_settings(
+    staff: dict[str, str] = Depends(require_admin_read),
+) -> dict[str, object]:
+    with database.read_connection() as connection:
+        rows = connection.execute(
+            "SELECT hostel.id, hostel.name, settings.email_recipients_ciphertext, "
+            "settings.whatsapp_number_ciphertext FROM hostels hostel "
+            "LEFT JOIN monthly_report_settings settings ON settings.hostel_id = hostel.id "
+            "WHERE hostel.owner_id = ? AND hostel.active = 1 ORDER BY hostel.name",
+            (staff["owner_id"],),
+        ).fetchall()
+        deliveries = connection.execute(
+            "SELECT delivery.hostel_id, delivery.report_year, delivery.report_month, "
+            "delivery.channel, delivery.status, delivery.error_message, delivery.sent_at "
+            "FROM monthly_report_deliveries delivery JOIN hostels hostel ON hostel.id = delivery.hostel_id "
+            "WHERE hostel.owner_id = ? ORDER BY delivery.created_at DESC",
+            (staff["owner_id"],),
+        ).fetchall()
+    latest_by_channel = {}
+    for delivery in deliveries:
+        key = (delivery["hostel_id"], delivery["channel"])
+        if key not in latest_by_channel:
+            latest_by_channel[key] = {
+                "report_year": delivery["report_year"],
+                "report_month": delivery["report_month"],
+                "channel": delivery["channel"],
+                "status": delivery["status"],
+                "error_message": delivery["error_message"],
+                "sent_at": delivery["sent_at"],
+            }
+    return {
+        "hostels": [
+            {
+                "id": row["id"],
+                "name": row["name"],
+                "email_recipients": (
+                    decrypt_text(row["email_recipients_ciphertext"])
+                    if row["email_recipients_ciphertext"]
+                    else ""
+                ),
+                "whatsapp_number": (
+                    decrypt_text(row["whatsapp_number_ciphertext"])
+                    if row["whatsapp_number_ciphertext"]
+                    else ""
+                ),
+            }
+            for row in rows
+        ],
+        "latest_deliveries": [
+            {"hostel_id": hostel_id, **delivery}
+            for (hostel_id, _), delivery in latest_by_channel.items()
+        ],
+        "email_ready": bool(config.HOSTEL_SMTP_HOST and config.HOSTEL_SMTP_FROM),
+        "whatsapp_template_ready": bool(
+            config.WHATSAPP_ACCESS_TOKEN
+            and config.WHATSAPP_PHONE_NUMBER_ID
+            and config.WHATSAPP_MONTHLY_REPORT_TEMPLATE
+        ),
+    }
+
+
+@app.put("/api/hostels/{hostel_id}/monthly-report-settings")
+def save_monthly_report_settings(
+    hostel_id: str,
+    payload: MonthlyReportSettingsRequest,
+    staff: dict[str, str] = Depends(require_admin),
+) -> dict[str, str]:
+    email_addresses = _validated_report_emails(payload.email_recipients)
+    whatsapp_number = _normalize_phone(payload.whatsapp_number)
+    now = datetime.now(timezone.utc).isoformat()
+    with database.transaction() as connection:
+        hostel = connection.execute(
+            "SELECT id FROM hostels WHERE id = ? AND owner_id = ? AND active = 1",
+            (hostel_id, staff["owner_id"]),
+        ).fetchone()
+        if not hostel:
+            raise HTTPException(status_code=404, detail="Active hostel not found.")
+        connection.execute(
+            "INSERT INTO monthly_report_settings "
+            "(hostel_id, email_recipients_ciphertext, whatsapp_number_ciphertext, updated_by, updated_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(hostel_id) DO UPDATE SET "
+            "email_recipients_ciphertext = excluded.email_recipients_ciphertext, "
+            "whatsapp_number_ciphertext = excluded.whatsapp_number_ciphertext, "
+            "updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            (
+                hostel_id,
+                encrypt_text(", ".join(email_addresses)),
+                encrypt_text(whatsapp_number),
+                staff["id"],
+                now,
+            ),
+        )
+        database.write_audit(
+            connection,
+            staff["id"],
+            "monthly_report.settings_updated",
+            "hostel",
+            hostel_id,
+            {"email_recipient_count": len(email_addresses), "whatsapp_configured": True},
+        )
+    return {"status": "saved"}
+
+
+@app.get("/api/hostels/{hostel_id}/reports/annual.xlsx")
+def download_annual_hostel_report(
+    hostel_id: str,
+    year: int = Query(ge=2000, le=2100),
+    staff: dict[str, str] = Depends(require_admin_read),
+) -> Response:
+    with database.read_connection() as connection:
+        hostel = connection.execute(
+            "SELECT id, name FROM hostels WHERE id = ? AND owner_id = ? AND active = 1",
+            (hostel_id, staff["owner_id"]),
+        ).fetchone()
+        if not hostel:
+            raise HTTPException(status_code=404, detail="Active hostel not found.")
+        content = build_annual_workbook(connection, hostel_id, year)
+    with database.transaction() as connection:
+        database.write_audit(
+            connection,
+            staff["id"],
+            "monthly_report.downloaded",
+            "hostel",
+            hostel_id,
+            {"report_year": year},
+        )
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", hostel["name"]).strip("-") or "Hostel"
+    return Response(
+        content=content,
+        media_type=REPORT_MIME_TYPE,
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}-Report-{year}.xlsx"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @app.get("/api/bookings")
 def list_bookings(staff: dict[str, str] = Depends(current_staff)) -> list[dict[str, object]]:
     with database.read_connection() as connection:
@@ -2864,8 +3839,9 @@ def confirm_booking(
         rent_paise = booking["monthly_rent_paise"]
         connection.execute(
             "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, aadhaar_ciphertext, room_id, "
-            "bed_number, joining_date, payment_due_date, payment_status, amount_due_paise, created_by, created_at) "
-            "VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, 'unpaid', ?, ?, ?)",
+            "bed_number, joining_date, payment_due_date, next_rent_charge_date, payment_status, "
+            "amount_due_paise, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'unpaid', ?, ?, ?)",
             (
                 resident_id,
                 staff["owner_id"],
@@ -2875,11 +3851,23 @@ def confirm_booking(
                 bed_number,
                 joined.isoformat(),
                 payment_due.isoformat(),
+                next_future_due_date(payment_due, datetime.now(ZoneInfo("Asia/Kolkata")).date()).isoformat(),
                 rent_paise,
                 staff["id"],
                 now.isoformat(),
             ),
         )
+        if rent_paise > 0:
+            _record_resident_account_entry(
+                connection,
+                resident_id,
+                "charge",
+                rent_paise,
+                rent_paise,
+                joined,
+                staff["id"],
+                "Initial rent at check-in",
+            )
         connection.execute(
             "UPDATE bookings SET status = 'joined', reservation_expires_at = NULL, source_ip_hash = NULL, resident_id = ?, "
             "confirmed_by = ?, updated_at = ? WHERE id = ?",
@@ -3051,28 +4039,38 @@ def _whatsapp_text(language: str, key: str, **values: object) -> str:
 
 
 def _whatsapp_sharing_prices(vacant_rooms: list[dict[str, object]]) -> str:
-    prices_by_share: dict[int, set[int]] = {}
-    shares_without_prices: set[int] = set()
+    prices_by_floor_share: dict[tuple[str, int], set[int]] = {}
+    floor_shares_without_prices: set[tuple[str, int]] = set()
     for room in vacant_rooms:
         share_count = int(room["share_count"])
+        floor_type = str(room.get("floor_type") or "standard")
+        key = (floor_type, share_count)
         rent = room["rent"]
         if isinstance(rent, (int, float)) and rent > 0:
-            prices_by_share.setdefault(share_count, set()).add(int(rent))
+            prices_by_floor_share.setdefault(key, set()).add(int(rent))
         else:
-            shares_without_prices.add(share_count)
+            floor_shares_without_prices.add(key)
 
     price_options = []
-    for share_count in sorted(set(prices_by_share) | shares_without_prices):
-        prices = sorted(prices_by_share.get(share_count, set()))
+    floor_labels = {
+        "basement": "Basement",
+        "ground": "Ground floor",
+        "standard": "Standard floor",
+        "penthouse": "Pent house",
+    }
+    for floor_type, share_count in sorted(set(prices_by_floor_share) | floor_shares_without_prices):
+        key = (floor_type, share_count)
+        prices = sorted(prices_by_floor_share.get(key, set()))
         if not prices:
             price_text = "price not set"
         elif len(prices) == 1:
             price_text = f"Rs {prices[0]:,}/month"
         else:
             price_text = f"Rs {prices[0]:,}-{prices[-1]:,}/month"
-        if prices and share_count in shares_without_prices:
+        if prices and key in floor_shares_without_prices:
             price_text += " (some rents not set)"
-        price_options.append(f"{share_count} sharing: {price_text}")
+        floor_label = floor_labels.get(floor_type, floor_type.replace("_", " ").title())
+        price_options.append(f"{share_count} sharing: {price_text} ({floor_label})")
     return "; ".join(price_options)
 
 
@@ -3699,18 +4697,18 @@ async def submit_join_registration(
     token: str,
     name: str = Form(min_length=1, max_length=80),
     mobile: str = Form(min_length=10, max_length=20),
-    emergency_contact: str = Form(default="", max_length=20),
-    emergency_contact_relationship: str = Form(default="", max_length=80),
-    aadhaar: str = Form(default="", max_length=14),
-    purpose_of_stay: str = Form(default="", max_length=120),
+    emergency_contact: str = Form(..., max_length=20),
+    emergency_contact_relationship: str = Form(..., max_length=80),
+    aadhaar: str = Form(..., max_length=14),
+    purpose_of_stay: str = Form(..., max_length=120),
     purpose_other: str = Form(default="", max_length=120),
-    office_address: str = Form(default="", max_length=300),
+    office_address: str = Form(..., max_length=300),
     consent: str = Form(),
     terms_accepted: str = Form(default=""),
     terms_version: str = Form(default=""),
     whatsapp_opt_in: bool = Form(default=False),
     person_photo: UploadFile | None = File(default=None),
-    aadhaar_photo: UploadFile | None = File(default=None),
+    aadhaar_photo: UploadFile = File(...),
 ) -> dict[str, str]:
     invite = active_registration_invite(token)
     name, mobile = name.strip(), mobile.strip()
@@ -3721,16 +4719,20 @@ async def submit_join_registration(
     if not name:
         raise HTTPException(status_code=422, detail="Enter a valid full name.")
     normalized_mobile = _normalize_phone(mobile)
-    normalized_emergency_contact = _normalize_phone(emergency_contact) if emergency_contact else ""
-    if bool(normalized_emergency_contact) != bool(emergency_contact_relationship):
+    normalized_emergency_contact = _normalize_phone(emergency_contact)
+    if not emergency_contact_relationship:
         raise HTTPException(
             status_code=422,
             detail="Enter the relationship for the emergency contact number.",
         )
     purpose_of_stay = _validated_purpose_of_stay(purpose_of_stay, purpose_other)
+    if not purpose_of_stay:
+        raise HTTPException(status_code=422, detail="Choose Work, Studies, or Other as the purpose of stay.")
+    if not office_address:
+        raise HTTPException(status_code=422, detail="Enter the workplace or college address.")
     normalized_aadhaar = re.sub(r"\s", "", aadhaar)
-    if normalized_aadhaar and not re.fullmatch(r"[0-9]{12}", normalized_aadhaar):
-        raise HTTPException(status_code=422, detail="Aadhaar must contain 12 digits when provided.")
+    if not re.fullmatch(r"[0-9]{12}", normalized_aadhaar):
+        raise HTTPException(status_code=422, detail="Aadhaar must contain 12 digits.")
     if consent.lower() not in {"true", "on", "yes", "1"}:
         raise HTTPException(status_code=422, detail="Consent is required to submit this registration.")
     if terms_accepted.lower() not in {"true", "on", "yes", "1"}:
@@ -3742,6 +4744,8 @@ async def submit_join_registration(
     aadhaar_image = await read_optional_image(aadhaar_photo, "Aadhaar photo")
     if not person_image:
         raise HTTPException(status_code=422, detail="A person photo is required.")
+    if not aadhaar_image:
+        raise HTTPException(status_code=422, detail="An Aadhaar photo is required.")
     application_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat()
     stored_documents: dict[str, tuple[str, str]] = {}
@@ -3892,7 +4896,8 @@ def approve_registration_application(
         if claimed.rowcount != 1:
             raise HTTPException(status_code=409, detail="This application has already been reviewed.")
         room = connection.execute(
-            "SELECT room.room_number, room.share_count, room.floor_id, floor.floor_number, hostel.id AS hostel_id, "
+            "SELECT room.room_number, room.share_count, room.floor_id, room.monthly_rent_paise, "
+            "floor.floor_number, hostel.id AS hostel_id, "
             "hostel.name AS hostel_name FROM rooms room JOIN floors floor ON floor.id = room.floor_id "
             "JOIN hostels hostel ON hostel.id = floor.hostel_id "
             "WHERE room.id = ? AND room.active = 1 AND hostel.active = 1 AND hostel.owner_id = ? "
@@ -3921,8 +4926,9 @@ def approve_registration_application(
             "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, emergency_contact_ciphertext, "
             "emergency_contact_relationship_ciphertext, "
             "aadhaar_ciphertext, purpose_of_stay_ciphertext, office_address_ciphertext, room_id, bed_number, "
-            "joining_date, payment_due_date, payment_status, amount_due_paise, whatsapp_opt_in, created_by, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "joining_date, payment_due_date, next_rent_charge_date, payment_status, amount_due_paise, "
+            "whatsapp_opt_in, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 resident_id,
                 staff["owner_id"],
@@ -3937,6 +4943,7 @@ def approve_registration_application(
                 payload.bed_number,
                 joined.isoformat(),
                 payment_due.isoformat(),
+                next_future_due_date(payment_due, datetime.now(ZoneInfo("Asia/Kolkata")).date()).isoformat(),
                 payload.payment_status,
                 amount_due_paise,
                 application["whatsapp_opt_in"],
@@ -3944,6 +4951,29 @@ def approve_registration_application(
                 now,
             ),
         )
+        initial_charge = amount_due_paise if payload.payment_status == "unpaid" else room["monthly_rent_paise"]
+        if initial_charge > 0:
+            _record_resident_account_entry(
+                connection,
+                resident_id,
+                "charge",
+                initial_charge,
+                initial_charge,
+                joined,
+                staff["id"],
+                "Initial rent at check-in",
+            )
+            if payload.payment_status == "paid":
+                _record_resident_account_entry(
+                    connection,
+                    resident_id,
+                    "payment",
+                    initial_charge,
+                    -initial_charge,
+                    joined,
+                    staff["id"],
+                    "Initial rent recorded as paid",
+                )
         for kind, path_column, media_type_column in (
             ("person_photo", "person_photo_path", "person_photo_media_type"),
             ("aadhaar_photo", "aadhaar_photo_path", "aadhaar_photo_media_type"),
@@ -4007,20 +5037,20 @@ def approve_registration_application(
 async def create_resident(
     name: str = Form(min_length=1, max_length=80),
     mobile: str = Form(min_length=10, max_length=20),
-    emergency_contact: str = Form(min_length=10, max_length=20),
-    emergency_contact_relationship: str = Form(min_length=1, max_length=80),
-    aadhaar: str = Form(min_length=12, max_length=14),
-    purpose_of_stay: str = Form(min_length=1, max_length=120),
+    emergency_contact: str = Form(default="", max_length=20),
+    emergency_contact_relationship: str = Form(default="", max_length=80),
+    aadhaar: str = Form(default="", max_length=14),
+    purpose_of_stay: str = Form(default="", max_length=120),
     purpose_other: str = Form(default="", max_length=120),
-    office_address: str = Form(min_length=1, max_length=300),
+    office_address: str = Form(default="", max_length=300),
     room: str = Form(min_length=1, max_length=64),
     bed_number: int = Form(ge=1, le=20),
     joining_date: str = Form(),
     payment_status: Literal["paid", "unpaid"] = Form(),
     amount_due: str = Form(default=""),
     whatsapp_opt_in: bool = Form(default=False),
-    person_photo: UploadFile = File(...),
-    aadhaar_photo: UploadFile = File(...),
+    person_photo: UploadFile | None = File(default=None),
+    aadhaar_photo: UploadFile | None = File(default=None),
     staff: dict[str, str] = Depends(require_write),
 ) -> dict[str, str]:
     name, mobile = name.strip(), mobile.strip()
@@ -4031,28 +5061,24 @@ async def create_resident(
     if not name or len(name) > 80:
         raise HTTPException(status_code=422, detail="Enter a valid full name.")
     normalized_mobile = _normalize_phone(mobile)
-    normalized_emergency_contact = _normalize_phone(emergency_contact) if emergency_contact else ""
-    if not normalized_emergency_contact or not emergency_contact_relationship:
+    if bool(emergency_contact) != bool(emergency_contact_relationship):
         raise HTTPException(
             status_code=422,
-            detail="Enter an emergency contact number and relationship.",
+            detail="Enter both the emergency contact number and relationship, or leave both blank.",
         )
+    normalized_emergency_contact = _normalize_phone(emergency_contact) if emergency_contact else ""
     purpose_of_stay = _validated_purpose_of_stay(purpose_of_stay, purpose_other)
-    if not purpose_of_stay:
-        raise HTTPException(status_code=422, detail="Choose a purpose of stay.")
     normalized_aadhaar = re.sub(r"\s", "", aadhaar)
-    if not re.fullmatch(r"[0-9]{12}", normalized_aadhaar):
+    if normalized_aadhaar and not re.fullmatch(r"[0-9]{12}", normalized_aadhaar):
         raise HTTPException(status_code=422, detail="Aadhaar must contain 12 digits.")
-    if not office_address:
-        raise HTTPException(status_code=422, detail="Enter the workplace or college address.")
     joined = parse_date(joining_date, "joining date")
     payment_due = due_date_after_one_month(joined)
-    amount_due_paise = amount_to_paise(amount_due) if payment_status == "unpaid" else 0
+    amount_due_paise = amount_to_paise(amount_due) if payment_status == "unpaid" and amount_due.strip() else 0
     if payment_status == "paid" and amount_due.strip():
         raise HTTPException(status_code=422, detail="A paid resident cannot have an outstanding balance.")
 
-    person_image = await read_required_image(person_photo, "Person photo")
-    aadhaar_image = await read_required_image(aadhaar_photo, "Aadhaar photo")
+    person_image = await read_optional_image(person_photo, "Person photo")
+    aadhaar_image = await read_optional_image(aadhaar_photo, "Aadhaar photo")
     resident_id = str(uuid.uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
     stored_documents: list[tuple[str, str, str]] = []
@@ -4063,7 +5089,8 @@ async def create_resident(
                 stored_documents.append((save_encrypted_document(contents), kind, media_type))
         with database.transaction() as connection:
             room_record = connection.execute(
-                "SELECT room.room_number, room.share_count, floor.floor_number, hostel.name AS hostel_name "
+                "SELECT room.room_number, room.share_count, room.monthly_rent_paise, "
+                "floor.floor_number, hostel.name AS hostel_name "
                 "FROM rooms room JOIN floors floor ON floor.id = room.floor_id "
                 "JOIN hostels hostel ON hostel.id = floor.hostel_id "
                 "WHERE room.id = ? AND room.active = 1 AND hostel.owner_id = ?",
@@ -4084,8 +5111,9 @@ async def create_resident(
                 "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, emergency_contact_ciphertext, "
                 "emergency_contact_relationship_ciphertext, "
                 "aadhaar_ciphertext, purpose_of_stay_ciphertext, office_address_ciphertext, room_id, bed_number, "
-                "joining_date, payment_due_date, payment_status, amount_due_paise, whatsapp_opt_in, created_by, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "joining_date, payment_due_date, next_rent_charge_date, payment_status, amount_due_paise, "
+                "whatsapp_opt_in, created_by, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     resident_id,
                     staff["owner_id"],
@@ -4100,6 +5128,7 @@ async def create_resident(
                     bed_number,
                     joined.isoformat(),
                     payment_due.isoformat(),
+                    next_future_due_date(payment_due, datetime.now(ZoneInfo("Asia/Kolkata")).date()).isoformat(),
                     payment_status,
                     amount_due_paise,
                     int(whatsapp_opt_in),
@@ -4107,6 +5136,29 @@ async def create_resident(
                     created_at,
                 ),
             )
+            initial_charge = amount_due_paise if payment_status == "unpaid" else room_record["monthly_rent_paise"]
+            if initial_charge > 0:
+                _record_resident_account_entry(
+                    connection,
+                    resident_id,
+                    "charge",
+                    initial_charge,
+                    initial_charge,
+                    joined,
+                    staff["id"],
+                    "Initial rent at check-in",
+                )
+                if payment_status == "paid":
+                    _record_resident_account_entry(
+                        connection,
+                        resident_id,
+                        "payment",
+                        initial_charge,
+                        -initial_charge,
+                        joined,
+                        staff["id"],
+                        "Initial rent recorded as paid",
+                    )
             for encrypted_path, kind, media_type in stored_documents:
                 document_id = str(uuid.uuid4())
                 connection.execute(
@@ -4172,12 +5224,6 @@ def import_resident_roster(
         ).fetchone()
         if not hostel:
             raise HTTPException(status_code=404, detail="Choose a hostel belonging to your account.")
-        if connection.execute(
-            "SELECT 1 FROM resident_roster_imports WHERE hostel_id = ?",
-            (payload.hostel_id,),
-        ).fetchone():
-            raise HTTPException(status_code=409, detail="The one-time resident roster import is already complete.")
-
         rooms = connection.execute(
             "SELECT room.id, room.room_number, room.share_count, floor.floor_number "
             "FROM rooms room JOIN floors floor ON floor.id = room.floor_id "
@@ -4233,6 +5279,12 @@ def import_resident_roster(
                 if mobile in existing_mobiles or mobile in seen_mobiles:
                     row_errors.append("mobile number is already assigned to a resident or another row")
                 seen_mobiles.add(mobile)
+            emergency_contact = None
+            if row.emergency_contact and row.emergency_contact.strip():
+                try:
+                    emergency_contact = _normalize_phone(row.emergency_contact.strip())
+                except HTTPException as error:
+                    row_errors.append(f"emergency contact {error.detail}")
 
             matching_rooms = rooms_by_number.get(room_number.casefold(), [])
             room = matching_rooms[0] if len(matching_rooms) == 1 else None
@@ -4255,41 +5307,37 @@ def import_resident_roster(
                     else:
                         bed_number = free_beds[0]
 
-            if row.payment_status == "paid":
-                if row.amount_due is not None and row.amount_due != 0:
-                    row_errors.append("paid residents cannot have an outstanding balance")
-                amount_due_paise = 0
-            elif row.amount_due is None or row.amount_due <= 0:
-                row_errors.append("enter the balance due for an unpaid resident")
-                amount_due_paise = 0
-            else:
-                amount_due_paise = amount_to_paise(str(row.amount_due))
-
             if row_errors:
                 errors.append(f"Row {index}: {', '.join(row_errors)}.")
                 continue
 
-            joined = row.joining_date
-            payment_due = due_date_after_one_month(joined)
+            joined = date.today()
+            payment_due = row.payment_due_date
+            amount_due_paise = 0
             resident_id = str(uuid.uuid4())
             try:
                 connection.execute(
-                    "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, aadhaar_ciphertext, "
-                    "aadhaar_last4_only, room_id, bed_number, joining_date, payment_due_date, payment_status, "
-                    "amount_due_paise, created_by, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, "
+                    "emergency_contact_ciphertext, aadhaar_ciphertext, room_id, bed_number, joining_date, "
+                    "payment_due_date, next_rent_charge_date, payment_status, amount_due_paise, "
+                    "whatsapp_opt_in, created_by, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'unpaid', ?, ?, ?, ?)",
                     (
                         resident_id,
                         staff["owner_id"],
                         encrypt_text(name),
                         encrypt_text(mobile),
-                        encrypt_text(row.aadhaar_last4),
+                        encrypt_text(emergency_contact) if emergency_contact else None,
                         room["id"],
                         bed_number,
                         joined.isoformat(),
                         payment_due.isoformat(),
-                        row.payment_status,
+                        next_future_due_date(
+                            payment_due,
+                            datetime.now(ZoneInfo("Asia/Kolkata")).date(),
+                        ).isoformat(),
                         amount_due_paise,
+                        row.whatsapp_opt_in,
                         staff["id"],
                         planned_at,
                     ),
@@ -4321,12 +5369,22 @@ def import_resident_roster(
                     "hostel_name": hostel["name"],
                     "floor_number": room["floor_number"],
                     "bed_number": bed_number,
-                    "payment_status": row.payment_status,
+                    "payment_status": "unpaid",
                     "amount_due_paise": amount_due_paise,
                     "payment_due_date": payment_due.isoformat(),
+                    "whatsapp_opt_in": row.whatsapp_opt_in,
                     "source": "roster_import",
                 },
             )
+            if row.whatsapp_opt_in:
+                database.write_audit(
+                    connection,
+                    staff["id"],
+                    "resident.whatsapp_consent",
+                    "resident",
+                    resident_id,
+                    {"enabled": True, "previous_enabled": False, "source": "roster_import"},
+                )
 
         if errors:
             raise HTTPException(status_code=422, detail="Import blocked: " + " ".join(errors))
@@ -4340,7 +5398,7 @@ def import_resident_roster(
         except sqlite3.IntegrityError as error:
             raise HTTPException(
                 status_code=409,
-                detail="Another roster import was completed for this hostel. Refresh and verify the resident list.",
+                detail="This roster batch could not be recorded. Refresh and try again.",
             ) from error
         database.write_audit(
             connection,
@@ -4715,6 +5773,18 @@ def mark_payment_paid(resident_id: str, staff: dict[str, str] = Depends(require_
             "UPDATE residents SET payment_status = 'paid', amount_due_paise = 0 WHERE id = ?",
             (resident_id,),
         )
+        amount_paid_paise = int(row["amount_due_paise"])
+        if amount_paid_paise > 0:
+            _record_resident_account_entry(
+                connection,
+                resident_id,
+                "payment",
+                amount_paid_paise,
+                -amount_paid_paise,
+                datetime.now(ZoneInfo("Asia/Kolkata")).date(),
+                staff["id"],
+                "Payment marked as received",
+            )
         database.write_audit(
             connection,
             staff["id"],
@@ -4724,6 +5794,55 @@ def mark_payment_paid(resident_id: str, staff: dict[str, str] = Depends(require_
             {"previous_status": row["payment_status"], "amount_paid_paise": row["amount_due_paise"]},
         )
     return {"status": "paid"}
+
+
+@app.patch("/api/residents/{resident_id}/payment")
+def update_payment_balance(
+    resident_id: str,
+    payload: PaymentBalanceRequest,
+    staff: dict[str, str] = Depends(require_write),
+) -> dict[str, int | str]:
+    amount_due_paise = amount_to_paise(str(payload.amount_due))
+    with database.transaction() as connection:
+        row = connection.execute(
+            "SELECT resident.amount_due_paise, resident.payment_status FROM residents resident "
+            "JOIN rooms room ON room.id = resident.room_id JOIN floors floor ON floor.id = room.floor_id "
+            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE resident.id = ? AND resident.checked_out_at IS NULL AND hostel.owner_id = ?",
+            (resident_id, staff["owner_id"]),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Active resident not found.")
+        if row["payment_status"] != "unpaid":
+            raise HTTPException(status_code=409, detail="Only unpaid residents can have a balance set.")
+        connection.execute(
+            "UPDATE residents SET amount_due_paise = ? WHERE id = ?",
+            (amount_due_paise, resident_id),
+        )
+        balance_delta = amount_due_paise - int(row["amount_due_paise"])
+        if balance_delta:
+            _record_resident_account_entry(
+                connection,
+                resident_id,
+                "adjustment",
+                abs(balance_delta),
+                balance_delta,
+                datetime.now(ZoneInfo("Asia/Kolkata")).date(),
+                staff["id"],
+                "Outstanding balance updated",
+            )
+        database.write_audit(
+            connection,
+            staff["id"],
+            "payment.balance_updated",
+            "resident",
+            resident_id,
+            {
+                "previous_amount_due_paise": row["amount_due_paise"],
+                "amount_due_paise": amount_due_paise,
+            },
+        )
+    return {"status": "unpaid", "amount_due_paise": amount_due_paise}
 
 
 @app.delete("/api/residents/{resident_id}")

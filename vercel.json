@@ -45,6 +45,14 @@
   ],
   "crons": [
     {
+      "path": "/api/cron/monthly-charges",
+      "schedule": "30 2 * * *"
+    },
+    {
+      "path": "/api/cron/monthly-reports",
+      "schedule": "30 3 * * *"
+    },
+    {
       "path": "/api/cron/backup",
       "schedule": "0 2 * * *"
     },

@@ -35,9 +35,12 @@
       credentials; resident and applicant names, phone numbers, emergency-contact
       details, purpose of stay, workplace or college address, Aadhaar details,
       uploaded photographs, room and bed assignments, joining and check-out dates,
-      payment status and balances, and records of administrative actions. Aadhaar
-      details are optional in guest applications. Staff account passwords are
-      stored as one-way hashes rather than readable passwords.
+      payment status and balances, and records of administrative actions. Guest
+      applications require an emergency contact and relationship, Aadhaar number
+      and photo, purpose of stay, workplace or college address, and applicant
+      photo. WhatsApp announcement consent remains voluntary and separate from
+      registration consent. Staff account passwords are stored as one-way hashes
+      rather than readable passwords.
     </p>
     <p>
       For WhatsApp vacancy enquiries, the service receives the sender's phone
@@ -86,7 +89,12 @@
       operational records. Where the scheduled retention process is enabled,
       checked-out resident records and linked records, and unapproved
       applications, are scheduled for deletion after three months. Encrypted
-      backups may retain older copies until those backups expire or are replaced.
+      monthly financial-report snapshots containing a resident's encrypted name,
+      mobile number, room and bed details, and account entries are retained for
+      up to 12 months from creation, including after checkout, and then deleted.
+      Aadhaar numbers, emergency-contact details, and photos are not included in
+      these snapshots. Encrypted backups may retain older copies until those
+      backups expire or are replaced.
     </p>
 
     <h2>Your choices and requests</h2>

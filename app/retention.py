@@ -22,6 +22,12 @@ def _three_months_before(value: datetime) -> datetime:
     return value.replace(year=year, month=month, day=min(value.day, monthrange(year, month)[1]))
 
 
+def _twelve_months_before(value: datetime) -> datetime:
+    month = value.month
+    year = value.year - 1
+    return value.replace(year=year, day=min(value.day, monthrange(year, month)[1]))
+
+
 def _unique_paths(*paths: str | None) -> list[str]:
     return list(dict.fromkeys(path for path in paths if path))
 
@@ -172,6 +178,7 @@ def _purge_application(application_id: str, cutoff: str, now: datetime) -> int:
 def purge_expired_records(now: datetime | None = None) -> dict[str, int | str]:
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff = _three_months_before(current).isoformat()
+    report_cutoff = _twelve_months_before(current).isoformat()
     stale_claim = (current - PURGE_CLAIM_TIMEOUT).isoformat()
     rate_limit_cutoff = (current - timedelta(days=1)).isoformat()
     with database.transaction() as connection:
@@ -184,6 +191,10 @@ def purge_expired_records(now: datetime | None = None) -> dict[str, int | str]:
             "DELETE FROM booking_rate_limits WHERE window_start < ?",
             (rate_limit_cutoff,),
         )
+        report_entries_deleted = connection.execute(
+            "DELETE FROM resident_account_entries WHERE created_at < ?",
+            (report_cutoff,),
+        ).rowcount
     with database.read_connection() as connection:
         residents = [
             row["id"]
@@ -211,6 +222,7 @@ def purge_expired_records(now: datetime | None = None) -> dict[str, int | str]:
     return {
         "deleted_residents": sum(result == 1 for result in resident_results),
         "deleted_pending_applications": sum(result == 1 for result in application_results),
+        "deleted_report_entries": report_entries_deleted,
         "cleanup_failures": sum(result == -1 for result in [*resident_results, *application_results]),
         "cutoff": cutoff,
     }

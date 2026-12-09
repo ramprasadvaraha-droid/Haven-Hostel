@@ -11,9 +11,10 @@
         <button class="nav-button" type="button" data-view="residents"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="9" cy="8" r="3.3"/><path d="M3 20v-1.4a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5V20M16 5.2a3.3 3.3 0 0 1 0 6.4M18 14a4.7 4.7 0 0 1 3 4.4V20" stroke-linecap="round"/></svg><span class="nav-text">Residents</span></button>
         <button class="nav-button" type="button" data-view="rooms"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 20V8l9-5 9 5v12M8 20v-7h8v7M3 10l9 5 9-5" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Rooms</span></button>
         <button class="nav-button" type="button" data-view="bookings" aria-label="Visit requests" title="Visit requests"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="4" y="5" width="16" height="16" rx="2"/><path d="M8 3v4m8-4v4M4 10h16m-11 4h6m-6 3h4" stroke-linecap="round"/></svg><span class="nav-text">Visit requests</span></button>
-        <button class="nav-button" type="button" data-view="whatsapp" data-admin-only aria-label="WhatsApp announcements" title="WhatsApp announcements"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M20 11.5a7.5 7.5 0 0 1-11.1 6.6L4 20l1.9-4.5A7.5 7.5 0 1 1 20 11.5Z" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 9c.4 2 2 3.6 4 4" stroke-linecap="round"/></svg><span class="nav-text">Announcements</span></button>
         <details class="nav-tools" id="nav-tools">
           <summary class="nav-tools-summary" aria-label="More tools">More</summary>
+          <button class="nav-button" type="button" data-view="whatsapp" data-admin-only aria-label="WhatsApp announcements" title="WhatsApp announcements"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M20 11.5a7.5 7.5 0 0 1-11.1 6.6L4 20l1.9-4.5A7.5 7.5 0 1 1 20 11.5Z" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 9c.4 2 2 3.6 4 4" stroke-linecap="round"/></svg><span class="nav-text">Announcements</span></button>
+          <button class="nav-button" type="button" data-view="reports" data-admin-only aria-label="Monthly reports" title="Monthly reports"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 3h10l4 4v14H5zM15 3v5h4M8 12h8M8 16h8" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Reports</span></button>
           <button class="nav-button" id="qr-nav" type="button" data-view="qr"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zm4 0h2v6h-2zm-4 4h2v2h-2z" stroke-linejoin="round"/></svg><span class="nav-text">Vacancy QR</span></button>
           <button class="nav-button open-room-charges" type="button" aria-haspopup="dialog" aria-controls="room-charges-modal" title="Room type charges"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5c-.7-.6-1.6-.9-2.6-.9-1.6 0-2.7.8-2.7 1.9 0 3 5.3 1.2 5.3 4.4 0 1.2-1.2 2.1-2.9 2.1-1.1 0-2.1-.4-2.9-1.1M12.5 6v12" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Room prices</span></button>
         </details>
@@ -30,12 +31,36 @@
       <section class="page-view" id="overview-view">
         <div class="heading-row">
           <div><p class="eyebrow">Overview</p><h1>Your hostel</h1><div class="date" id="today-date"></div></div>
-          <button class="primary-button open-join" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14" stroke-linecap="round"/></svg> Add resident</button>
+          <div class="overview-actions">
+            <button class="secondary-button" type="button" data-goto="rooms">Manage rooms</button>
+            <button class="primary-button open-join" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14" stroke-linecap="round"/></svg> Add resident</button>
+          </div>
         </div>
         <div class="stats owner-stats" aria-label="Hostel occupancy and resident payment summary">
           <button class="stat stat-link" type="button" data-goto="residents"><div class="stat-label">Residents</div><div class="stat-value" id="stat-occupied">0</div><div class="stat-meta">Currently staying</div></button>
           <button class="stat stat-link" type="button" data-goto="rooms"><div class="stat-label">Beds available</div><div class="stat-value stat-accent" id="stat-available">0</div><div class="stat-meta">Ready for check-in</div></button>
           <button class="stat stat-link" type="button" data-goto="residents"><div class="stat-label">Payments due</div><div class="stat-value" id="stat-pending-count">0</div><div class="stat-meta" id="stat-outstanding-text">₹0 outstanding</div></button>
+          <button class="stat stat-link" type="button" data-goto="residents"><div class="stat-label">Payments received</div><div class="stat-value stat-accent" id="stat-paid-count">0</div><div class="stat-meta" id="stat-paid-text">₹0 received this month</div></button>
+        </div>
+        <div class="overview-insights">
+          <section class="section occupancy-panel" aria-labelledby="occupancy-title">
+            <div class="section-head">
+              <div><h2 class="section-title" id="occupancy-title">Bed occupancy</h2><div class="section-subtitle" id="occupancy-count">Loading room capacity…</div></div>
+              <button class="text-button" type="button" data-goto="rooms">View rooms</button>
+            </div>
+            <div class="occupancy-body">
+              <div class="occupancy-track" id="occupancy-meter" role="progressbar" aria-label="Occupied beds" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0 percent occupied">
+                <span class="occupancy-fill" id="occupancy-fill"></span>
+              </div>
+              <div class="occupancy-caption"><strong id="occupancy-percent">0%</strong><span id="occupancy-breakdown">Add rooms to see availability.</span></div>
+            </div>
+          </section>
+          <section class="section attention-panel" aria-labelledby="attention-title">
+            <div class="section-head">
+              <div><h2 class="section-title" id="attention-title">Needs attention</h2><div class="section-subtitle" id="attention-summary">Checking for pending items…</div></div>
+            </div>
+            <div class="attention-list" id="attention-list" aria-live="polite"></div>
+          </section>
         </div>
         <section class="section" aria-labelledby="activity-title">
           <div class="section-head"><div><h2 class="section-title" id="activity-title">Recent activity</h2><div class="section-subtitle">Recent check-ins and check-outs</div></div></div>
@@ -45,7 +70,7 @@
           </div>
         </section>
         <section class="section residents-section" aria-labelledby="residents-title">
-          <div class="section-head"><div><h2 class="section-title" id="residents-title">Current residents</h2><div class="section-subtitle" id="resident-count">No active residents</div></div><div class="table-tools"><div class="search-wrap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5" stroke-linecap="round"/></svg><input class="search" id="resident-search" type="search" placeholder="Search this page" aria-label="Search residents on this page"></div><button class="text-button" type="button" data-goto="residents">View all</button></div></div>
+          <div class="section-head"><div><h2 class="section-title" id="residents-title">Current residents</h2><div class="section-subtitle" id="resident-count">No active residents</div></div><div class="table-tools"><div class="search-wrap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5" stroke-linecap="round"/></svg><input class="search" id="resident-search" type="search" placeholder="Search all residents" aria-label="Search all active residents"></div><button class="text-button" type="button" data-goto="residents">View all</button></div></div>
           <div id="resident-table"></div>
         </section>
       </section>
@@ -53,23 +78,22 @@
       <section class="page-view" id="residents-view" hidden>
         <div class="heading-row"><div><p class="eyebrow">Residents</p><h1>Residents</h1><div class="date">View current stays and manage check-ins and check-outs.</div></div><div class="heading-actions"><button class="secondary-button" id="send-payment-reminders" type="button" data-admin-only>Send reminders</button><button class="secondary-button" id="open-exited-residents" type="button">Exited residents</button><button class="primary-button open-join" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14" stroke-linecap="round"/></svg> Add resident</button></div></div>
         <section class="section" id="roster-import-section" hidden aria-labelledby="roster-import-title">
-          <div class="section-head"><div><h2 class="section-title" id="roster-import-title">Import existing residents</h2><div class="section-subtitle">Import an existing paper roster once for each hostel.</div></div></div>
-          <p class="field-help">OCR runs in this browser on your device. The scan and recognized text are not uploaded. Only the rows you review and confirm are sent to this hostel.</p>
+          <div class="section-head"><div><h2 class="section-title" id="roster-import-title">Import existing residents</h2><div class="section-subtitle">Import paper rosters in reviewed batches.</div></div></div>
+          <p class="field-help">Choose a roster photo to read it on this device. The image and recognized text stay in your browser. Review each row and bed preview before importing. Emergency contact is optional. Leave WhatsApp consent unchecked unless that resident explicitly agreed to receive hostel updates. New imports start as unpaid with no balance; joining date defaults to today.</p>
           <div class="registration-tools">
             <div class="field"><label for="roster-import-hostel">Hostel</label><select id="roster-import-hostel"></select></div>
-            <div class="field"><label for="roster-import-image">Roster photo or scan</label><input id="roster-import-image" type="file" accept="image/jpeg,image/png,image/webp"></div>
-            <button class="secondary-button" id="roster-read-image" type="button">Read roster on this device</button>
+            <div class="field"><label for="roster-import-image">Roster photo or scan</label><input id="roster-import-image" type="file" accept="image/jpeg,image/png,image/webp" capture="environment"></div>
             <button class="secondary-button" id="roster-add-row-manual" type="button">Add rows manually</button>
           </div>
           <p class="field-help" id="roster-import-status" role="status">Choose an image to begin. You can also add rows manually.</p>
           <div class="roster-review" id="roster-import-review" hidden>
-            <div class="section-head"><div><h3 class="section-title">Review every row</h3><div class="section-subtitle">Correct OCR results, add joining/payment details, and confirm the bed preview before saving.</div></div><button class="secondary-button" id="roster-add-row" type="button">Add row</button></div>
-            <div class="table-scroll"><table class="roster-import-table"><thead><tr><th>Name</th><th>Room</th><th>Mobile</th><th>Aadhaar last 4</th><th>Joining date</th><th>Payment</th><th>Balance (INR)</th><th>Bed preview / validation</th><th></th></tr></thead><tbody id="roster-import-rows"></tbody></table></div>
+            <div class="section-head"><div><h3 class="section-title">Review every row</h3><div class="section-subtitle">Correct OCR results and confirm the room and bed preview before saving.</div></div><button class="secondary-button" id="roster-add-row" type="button">Add row</button></div>
+            <div class="table-scroll"><table class="roster-import-table"><thead><tr><th>Name</th><th>Room</th><th>WhatsApp number</th><th>Next payment date</th><th>Emergency contact (optional)</th><th>WhatsApp consent</th><th>Bed preview / validation</th><th></th></tr></thead><tbody id="roster-import-rows"></tbody></table></div>
             <div class="form-actions"><div class="form-error" id="roster-import-error" role="alert" hidden></div><button class="primary-button" id="confirm-roster-import" type="button" disabled>Confirm and import residents</button></div>
           </div>
         </section>
         <section class="section">
-          <div class="section-head"><div><h2 class="section-title">Current residents</h2><div class="section-subtitle" id="resident-count-all">No active residents</div></div><div class="table-tools"><div class="search-wrap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5" stroke-linecap="round"/></svg><input class="search" id="resident-search-all" type="search" placeholder="Search this page" aria-label="Search residents on this page"></div></div></div><div id="resident-table-all"></div><div class="resident-pagination" id="resident-pagination" aria-live="polite"></div>
+          <div class="section-head"><div><h2 class="section-title">Current residents</h2><div class="section-subtitle" id="resident-count-all">No active residents</div></div><div class="table-tools"><div class="search-wrap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5" stroke-linecap="round"/></svg><input class="search" id="resident-search-all" type="search" placeholder="Search all residents" aria-label="Search all active residents"></div></div></div><div id="resident-table-all"></div><div class="resident-pagination" id="resident-pagination" aria-live="polite"></div>
         </section>
         <section class="section" id="exited-residents-section" hidden>
           <div class="section-head"><div><h2 class="section-title">Exited residents</h2><div class="section-subtitle" id="exited-resident-count">Search checked-out records</div></div><div class="table-tools"><div class="search-wrap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5" stroke-linecap="round"/></svg><input class="search" id="exited-resident-search" type="search" placeholder="Search name or mobile" aria-label="Search exited residents"></div></div></div><div id="exited-resident-table"></div><div class="resident-pagination" id="exited-resident-pagination" aria-live="polite"></div>
@@ -106,12 +130,31 @@
 
       <section class="page-view" id="rooms-view" hidden>
         <div class="heading-row"><div><p class="eyebrow">Rooms</p><h1>Your rooms</h1><div class="date">View floors, rooms, and available beds.</div></div><button class="primary-button open-join" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14" stroke-linecap="round"/></svg> Add resident</button></div>
-        <section class="section"><div class="section-head"><div><h2 class="section-title">Room layout</h2><div class="section-subtitle" id="room-layout-description">The structure is read-only here. Add or move residents with check-in and check-out actions.</div></div></div><div class="structure-create" id="hostel-create-wrap"><form class="structure-form" id="hostel-form"><div class="field"><label for="hostel-name">New hostel name</label><input id="hostel-name" name="name" required maxlength="100" placeholder="e.g. North Campus"></div><button class="primary-button" type="submit">Add hostel</button></form></div><div class="hostel-structure" id="hostel-structure"></div></section>
+        <section class="section"><div class="section-head"><div><h2 class="section-title">Room layout</h2><div class="section-subtitle" id="room-layout-description">Select a floor, add a room number, and choose how many residents can share it.</div></div></div><div class="structure-create" id="hostel-create-wrap"><form class="structure-form" id="hostel-form"><div class="field"><label for="hostel-name">New hostel name</label><input id="hostel-name" name="name" required maxlength="100" placeholder="e.g. North Campus"></div><button class="primary-button" type="submit">Add hostel</button></form></div><div class="hostel-structure" id="hostel-structure"></div></section>
       </section>
 
       <section class="page-view" id="bookings-view" hidden>
         <div class="heading-row"><div><p class="eyebrow">WhatsApp enquiries</p><h1>Visit requests</h1><div class="date">Review and confirm requested hostel visits.</div></div></div>
         <section class="section"><div class="section-head"><div><h2 class="section-title">Pending visits</h2><div class="section-subtitle" id="booking-count">No pending visits</div></div></div><div class="booking-list" id="booking-list"><div class="table-empty">No pending visits.</div></div></section>
+      </section>
+
+      <section class="page-view" id="reports-view" hidden>
+        <div class="heading-row"><div><p class="eyebrow">Hostel finances</p><h1>Monthly reports</h1><div class="date">Receive a filterable annual Excel workbook with a separate worksheet for each month.</div></div></div>
+        <section class="section">
+          <div class="section-head"><div><h2 class="section-title">Automatic delivery</h2><div class="section-subtitle">A workbook for the previous month is emailed and sent on WhatsApp on the 1st, at 9:00 AM India time.</div></div></div>
+          <p class="field-help">Report contact details are encrypted. The workbook includes resident mobile numbers, room and bed, rent charged, opening balance, payments received, adjustments, closing balance, due date, and payment status. Aadhaar and emergency-contact details are excluded. Checked-out residents’ report snapshots are retained for 12 months, then deleted.</p>
+          <p class="field-help" id="monthly-report-delivery-status" role="status"></p>
+          <form id="monthly-report-settings-form" class="registration-tools">
+            <div class="field"><label for="monthly-report-hostel">Hostel</label><select id="monthly-report-hostel" required></select></div>
+            <div class="field"><label for="monthly-report-emails">Report email address(es)</label><input id="monthly-report-emails" type="text" inputmode="email" autocomplete="email" required maxlength="1000" placeholder="owner@example.com"></div>
+            <div class="field"><label for="monthly-report-whatsapp">Report WhatsApp number</label><input id="monthly-report-whatsapp" type="tel" inputmode="tel" required minlength="10" maxlength="20" placeholder="10-digit number"></div>
+            <button class="primary-button" id="save-monthly-report-settings" type="submit">Save recipients</button>
+          </form>
+        </section>
+        <section class="section">
+          <div class="section-head"><div><h2 class="section-title">Download annual workbook</h2><div class="section-subtitle">The workbook has an annual summary and Jan–Dec tabs. Month tables include Excel filters and frozen headings.</div></div></div>
+          <div class="qr-controls"><div class="field"><label for="monthly-report-year">Report year</label><input id="monthly-report-year" type="number" min="2000" max="2100"></div><button class="secondary-button" id="download-annual-report" type="button">Download Excel report</button></div>
+        </section>
       </section>
 
       <section class="page-view" id="qr-view" hidden>

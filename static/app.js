@@ -7,18 +7,21 @@
   const joinModal = $('#join-modal');
   const residentDetailsModal = $('#resident-details-modal');
   const residentDetailsContent = $('#resident-details-content');
+  const residentProfileFormContainer = $('#resident-profile-form-container');
   const residentDocumentUploads = $('#resident-document-uploads');
   const roomChargesModal = $('#room-charges-modal');
   const roomSelect = $('#room-select');
   const bedSelect = $('#bed-select');
   const joiningDate = $('#checkin-input');
   const paymentDate = $('#payment-date');
+  const emergencyContactInput = $('#emergency-contact-input');
   const emergencyRelationshipInput = $('#emergency-relationship-input');
   const emergencyRelationshipField = $('#emergency-relationship-field');
   const purposeInput = $('#purpose-of-stay-input');
   const purposeOtherInput = $('#purpose-other-input');
   const purposeOtherField = $('#purpose-other-field');
-  const state = { user: null, summary: null, rooms: [], residents: [], residentPagination: { limit: 50, offset: 0, total: 0 }, exitedResidents: [], exitedResidentPagination: { limit: 50, offset: 0, total: 0 }, activity: [], bookings: null, newBookingIds: new Set(), platform: null, roomTypeCharges: [], roomChargeExtraShareCounts: {}, registrations: null, whatsappBroadcastStatus: null };
+  const optionalResidentDetails = $('#join-optional-details');
+  const state = { user: null, summary: null, rooms: [], residents: [], residentPagination: { limit: 50, offset: 0, total: 0 }, exitedResidents: [], exitedResidentPagination: { limit: 50, offset: 0, total: 0 }, activity: [], bookings: null, newBookingIds: new Set(), platform: null, roomTypeCharges: [], roomChargeExtraShareCounts: {}, registrations: null, whatsappBroadcastStatus: null, monthlyReportSettings: null };
   let rosterImportRows = [];
   let tesseractScriptPromise;
   let csrfToken = '';
@@ -26,15 +29,19 @@
   let selectedPlatformHostelId = '';
   let layoutEditHostelId = '';
   let platformSetupDraft = { hostelId: '', step: 1, rooms: [] };
+  const selectedStructureFloorIds = new Map();
   let toastTimer;
   let deferredInstallPrompt = null;
+  let residentSearchTimer;
+  let residentPageRequestId = 0;
 
   function updateJoinConditionalFields() {
     emergencyRelationshipField.hidden = false;
-    emergencyRelationshipInput.required = true;
+    emergencyRelationshipInput.required = Boolean(emergencyContactInput.value.trim());
     const hasOtherPurpose = purposeInput.value === 'Other';
     purposeOtherField.hidden = !hasOtherPurpose;
     purposeOtherInput.required = hasOtherPurpose;
+    if (hasOtherPurpose) optionalResidentDetails.open = true;
     if (!hasOtherPurpose) purposeOtherInput.value = '';
   }
 
@@ -103,8 +110,8 @@
       if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
     });
     const toolsMenu = $('#nav-tools');
-    toolsMenu.open = ['qr', 'room-charges'].includes(destination);
-    const viewLabels = { whatsapp: 'Announcements', registrations: 'Registration', bookings: 'Visit requests', qr: 'Vacancy QR' };
+    toolsMenu.open = ['qr', 'room-charges', 'whatsapp', 'reports'].includes(destination);
+    const viewLabels = { whatsapp: 'Announcements', reports: 'Monthly reports', registrations: 'Registration', bookings: 'Visit requests', qr: 'Vacancy QR' };
     $('#crumb-view').textContent = viewLabels[destination] || destination.charAt(0).toUpperCase() + destination.slice(1);
   }
 
@@ -234,39 +241,131 @@
     $('#stat-available').textContent = String(state.summary.available);
     $('#stat-pending-count').textContent = String(state.summary.unpaid_count);
     $('#stat-outstanding-text').textContent = `${formatCurrency(state.summary.outstanding_paise)} outstanding`;
+    $('#stat-paid-count').textContent = String(state.summary.paid_count);
+    $('#stat-paid-text').textContent = `${formatCurrency(state.summary.received_this_month_paise)} received this month`;
   }
 
-  function roomTypeControl(hostel, id = 'room-ac-type') {
+  function roomTypeControl(hostel, id = 'room-ac-type', selectedAcType = '') {
     if (hostel.ac_type === 'ac') {
       return `<div class="field room-ac-type-field"><label>Room type</label><div class="room-type-static">AC</div><input type="hidden" name="ac_type" value="ac"></div>`;
     }
-    return `<div class="field room-ac-type-field"><label for="${escapeHTML(id)}">Room type</label><select id="${escapeHTML(id)}" name="ac_type" required><option value="" selected disabled>Select AC type</option><option value="ac">AC</option><option value="non_ac">Non-AC</option></select></div>`;
+    return `<div class="field room-ac-type-field"><label for="${escapeHTML(id)}">Room type</label><select id="${escapeHTML(id)}" name="ac_type" required><option value="" ${selectedAcType ? '' : 'selected'} disabled>Select AC type</option><option value="ac" ${selectedAcType === 'ac' ? 'selected' : ''}>AC</option><option value="non_ac" ${selectedAcType === 'non_ac' ? 'selected' : ''}>Non-AC</option></select></div>`;
   }
 
   function renderRoomTile(room, canManage) {
     const deleteButton = canManage
       ? `<div class="room-structure-actions"><button class="delete-room-button" type="button" data-delete-room="${escapeHTML(room.id)}" ${room.occupied || room.reserved ? 'disabled title="Check residents out or cancel the visit before deleting this room."' : ''}>Delete room</button></div>`
       : '';
+    const editNumberButton = canManage
+      ? `<button class="room-number-edit-trigger" type="button" data-edit-room-number="${escapeHTML(room.id)}" aria-expanded="false">Edit number</button>`
+      : '';
+    const editNumberForm = canManage
+      ? `<form class="room-number-edit-form" data-room-number-edit-form data-room-id="${escapeHTML(room.id)}" hidden><label for="room-number-edit-${escapeHTML(room.id)}">Room number</label><div class="room-number-edit-controls"><input id="room-number-edit-${escapeHTML(room.id)}" name="room_number" value="${escapeHTML(room.room_number)}" maxlength="20" pattern="[A-Za-z0-9][A-Za-z0-9._-]*" required><button class="primary-button" type="submit">Save</button><button class="secondary-button" type="button" data-cancel-room-number-edit>Cancel</button></div><div class="field-help">Bed assignments and resident history stay linked to this room.</div></form>`
+      : '';
     const badge = room.reserved
       ? `<span class="room-pill reserved">Reserved by ${escapeHTML(room.reservation_name)} · ${escapeHTML(room.reservation_visit_time)}</span>`
       : `<span class="room-pill">${room.available_beds} open</span>`;
     const monthlyCharge = room.monthly_rent_paise > 0 ? ` · ${formatCurrency(room.monthly_rent_paise)}/month` : '';
     const roomType = room.ac_type === 'ac' ? 'AC' : 'Non-AC';
-    return `<article class="room-structure-tile ${room.reserved ? 'reserved' : ''}"><div class="room-tile-top"><div><div class="room-id">Room ${escapeHTML(room.room_number)}</div><div class="room-type">${room.share_count}-share · ${roomType} · ${room.occupied}/${room.share_count} occupied${monthlyCharge}</div></div>${badge}</div><div class="beds" aria-label="${room.occupied} occupied, ${room.available_beds} available">${renderBeds(room)}</div>${deleteButton}</article>`;
+    return `<article class="room-structure-tile ${room.reserved ? 'reserved' : ''}"><div class="room-tile-top"><div><div class="room-id"><span>Room ${escapeHTML(room.room_number)}</span>${editNumberButton}</div><div class="room-type">${room.share_count}-share · ${roomType} · ${room.occupied}/${room.share_count} occupied${monthlyCharge}</div></div>${badge}</div>${editNumberForm}<div class="beds" aria-label="${room.occupied} occupied, ${room.available_beds} available">${renderBeds(room)}</div>${deleteButton}</article>`;
   }
 
-  function roomTypeChargeRowMarkup(hostel, hostelRooms, rateTypes, shareCount) {
+  function roomLayoutCopyPlan(sourceFloor, targetFloor) {
+    const rooms = [];
+    for (const room of sourceFloor.rooms) {
+      const sourceNumber = String(room.room_number);
+      if (!/^[0-9]+$/.test(sourceNumber)) {
+        return { error: `Room ${sourceNumber} is not numeric and cannot be renumbered automatically.` };
+      }
+      const suffix = sourceNumber.slice(-2).padStart(2, '0');
+      if (Number(suffix) < 1) {
+        return { error: `Room ${sourceNumber} must end in a suffix from 01 to 99.` };
+      }
+      rooms.push({
+        roomNumber: `${targetFloor.floor_number}${suffix}`,
+        shareCount: Number(room.share_count),
+        acType: room.ac_type || 'non_ac',
+      });
+    }
+    return { rooms };
+  }
+
+  function updateRoomCopyPreview(form) {
+    const hostel = state.hostels.find(item => item.id === form.dataset.hostelId);
+    const targetFloor = hostel?.floors.find(floor => floor.id === form.dataset.floorId);
+    const sourceFloorId = form.querySelector('[data-copy-layout-source]')?.value;
+    const sourceFloor = hostel?.floors.find(floor => floor.id === sourceFloorId);
+    const preview = form.querySelector('[data-copy-layout-preview]');
+    const submit = form.querySelector('[data-copy-layout-submit]');
+    if (!hostel || !targetFloor || !sourceFloor || !preview || !submit) return;
+    const plan = roomLayoutCopyPlan(sourceFloor, targetFloor);
+    if (plan.error || !plan.rooms.length) {
+      preview.innerHTML = `<p class="room-layout-error">${escapeHTML(plan.error || 'The selected floor has no rooms to copy.')}</p>`;
+      submit.disabled = true;
+      return;
+    }
+    const plannedNumbers = plan.rooms.map(room => room.roomNumber.toLocaleLowerCase());
+    if (plannedNumbers.some((roomNumber, index) => plannedNumbers.indexOf(roomNumber) !== index)) {
+      preview.innerHTML = '<p class="room-layout-error">The source layout has repeated room-number suffixes. Correct the source floor before copying.</p>';
+      submit.disabled = true;
+      return;
+    }
+    const conflicts = targetFloor.rooms.length > 0 || plan.rooms.some(targetRoom =>
+      targetFloor.rooms.some(room => String(room.room_number).toLocaleLowerCase() === targetRoom.roomNumber.toLocaleLowerCase()));
+    if (conflicts) {
+      preview.innerHTML = '<p class="room-layout-error">Choose an empty floor to copy this layout to.</p>';
+      submit.disabled = true;
+      return;
+    }
+    const bedCount = plan.rooms.reduce((total, room) => total + room.shareCount, 0);
+    preview.innerHTML = `<p><strong>${plan.rooms.length} rooms · ${bedCount} beds</strong> will be added to ${escapeHTML(platformFloorLabel(targetFloor, hostel.floors))}.</p><ul>${plan.rooms.map(room => `<li>Room ${escapeHTML(room.roomNumber)} · ${room.shareCount}-share · ${room.acType === 'ac' ? 'AC' : 'Non-AC'}</li>`).join('')}</ul><p class="field-help">Room rates will use this floor's saved room type charges.</p>`;
+    submit.disabled = false;
+  }
+
+  function updateRoomLayoutMode(form) {
+    const copyLayout = form.querySelector('[data-copy-layout-toggle]')?.checked || false;
+    const singleFields = form.querySelector('[data-single-room-fields]');
+    const copyFields = form.querySelector('[data-copy-layout-fields]');
+    if (!singleFields || !copyFields) return;
+    singleFields.hidden = copyLayout;
+    copyFields.hidden = !copyLayout;
+    singleFields.querySelectorAll('input, select, button').forEach(control => { control.disabled = copyLayout; });
+    copyFields.querySelectorAll('input, select, button').forEach(control => { control.disabled = !copyLayout; });
+    if (copyLayout) updateRoomCopyPreview(form);
+  }
+
+  function renderFloorRoomForm(hostel, targetFloor) {
+    const sharingOptions = Array.from({ length: 20 }, (_, index) =>
+      `<option value="${index + 1}" ${index + 1 === 4 ? 'selected' : ''}>${index + 1} sharing</option>`
+    ).join('');
+    const sourceFloors = targetFloor.rooms.length
+      ? []
+      : hostel.floors.filter(floor => floor.id !== targetFloor.id && floor.rooms.length);
+    const previousSources = sourceFloors
+      .filter(floor => Number(floor.floor_number) < Number(targetFloor.floor_number))
+      .sort((left, right) => Number(left.floor_number) - Number(right.floor_number));
+    const defaultSource = previousSources[previousSources.length - 1] || sourceFloors[0];
+    const copyToggle = sourceFloors.length
+      ? `<label class="room-layout-toggle"><input type="checkbox" data-copy-layout-toggle> <span>Copy same layout from another floor</span></label>`
+      : '';
+    const copyFields = sourceFloors.length
+      ? `<div class="room-layout-copy" data-copy-layout-fields hidden><div class="field"><label for="copy-layout-source-${escapeHTML(hostel.id)}-${escapeHTML(targetFloor.id)}">Copy layout from</label><select id="copy-layout-source-${escapeHTML(hostel.id)}-${escapeHTML(targetFloor.id)}" name="source_floor_id" data-copy-layout-source required>${sourceFloors.map(floor => `<option value="${escapeHTML(floor.id)}" ${floor.id === defaultSource.id ? 'selected' : ''}>${escapeHTML(platformFloorLabel(floor, hostel.floors))} · ${floor.rooms.length} rooms</option>`).join('')}</select></div><div class="room-layout-preview" data-copy-layout-preview aria-live="polite"></div><button class="primary-button" type="submit" data-copy-layout-submit>Copy layout to this floor</button></div>`
+      : '';
+    return `<form class="structure-form room-layout-form" data-room-layout-form data-hostel-id="${escapeHTML(hostel.id)}" data-floor-id="${escapeHTML(targetFloor.id)}"><div class="room-form-title">Add rooms to ${escapeHTML(platformFloorLabel(targetFloor, hostel.floors))}</div>${copyToggle}<div class="structure-form-fields" data-single-room-fields><div class="field room-number-field"><label for="owner-room-number-${escapeHTML(targetFloor.id)}">Room number</label><input id="owner-room-number-${escapeHTML(targetFloor.id)}" name="room_number" required maxlength="20" placeholder="e.g. ${targetFloor.floor_number}05"></div><div class="field share-field"><label for="owner-room-share-${escapeHTML(targetFloor.id)}">Room sharing</label><select id="owner-room-share-${escapeHTML(targetFloor.id)}" name="share_count" required>${sharingOptions}</select></div>${roomTypeControl(hostel, `owner-room-type-${targetFloor.id}`)}<button class="primary-button" type="submit" data-single-room-submit>Add room</button></div>${copyFields}</form>`;
+  }
+
+  function roomTypeChargeRowMarkup(hostel, hostelRooms, rateTypes, floorType, shareCount) {
     const placeholders = { 2: '10000', 3: '8500', 4: '7500' };
     const rates = rateTypes.map(([acType, label]) => {
-      const savedCharge = state.roomTypeCharges.find(charge => charge.hostel_id === hostel.id && charge.share_count === shareCount && (charge.ac_type || 'non_ac') === acType);
-      const roomRates = hostelRooms.filter(room => room.share_count === shareCount && (room.ac_type || 'non_ac') === acType).map(room => room.monthly_rent_paise);
+      const savedCharge = state.roomTypeCharges.find(charge => charge.hostel_id === hostel.id && charge.floor_type === floorType && charge.share_count === shareCount && (charge.ac_type || 'non_ac') === acType);
+      const roomRates = hostelRooms.filter(room => room.floor_type === floorType && room.share_count === shareCount && (room.ac_type || 'non_ac') === acType).map(room => room.monthly_rent_paise);
       const uniqueRates = [...new Set(roomRates)];
       const inheritedRate = uniqueRates.length === 1 && uniqueRates[0] > 0 ? uniqueRates[0] : null;
       const value = savedCharge
         ? (savedCharge.monthly_rent_paise / 100).toFixed(2)
         : inheritedRate === null ? '' : (inheritedRate / 100).toFixed(2);
-      const name = `monthly_rent_${shareCount}_${acType}`;
-      return `<div class="room-charge-field"><label for="room-charge-${escapeHTML(hostel.id)}-${shareCount}-${acType}">${label} · INR/month</label><input id="room-charge-${escapeHTML(hostel.id)}-${shareCount}-${acType}" name="${name}" data-share-count="${shareCount}" data-ac-type="${acType}" type="number" min="0" max="1000000" step="0.01" value="${value}" placeholder="${placeholders[shareCount] || 'Enter amount'}"></div>`;
+      const name = `monthly_rent_${floorType}_${shareCount}_${acType}`;
+      return `<div class="room-charge-field"><label for="room-charge-${escapeHTML(hostel.id)}-${floorType}-${shareCount}-${acType}">${label} · INR/month</label><input id="room-charge-${escapeHTML(hostel.id)}-${floorType}-${shareCount}-${acType}" name="${name}" data-floor-type="${floorType}" data-share-count="${shareCount}" data-ac-type="${acType}" type="number" min="0" max="1000000" step="0.01" value="${value}" placeholder="${placeholders[shareCount] || 'Enter amount'}"></div>`;
     }).join('');
     return `<div class="room-charge-row" data-share-count="${shareCount}"><strong>${shareCount} sharing</strong><div class="room-charge-variants">${rates}</div></div>`;
   }
@@ -278,19 +377,28 @@
       ? state.hostels.map(hostel => {
         const hostelRooms = hostel.floors.flatMap(floor => floor.rooms);
         const rateTypes = hostel.ac_type === 'ac' ? [['ac', 'AC']] : [['ac', 'AC'], ['non_ac', 'Non-AC']];
+        const floorTypes = [
+          ['basement', 'Basement'],
+          ['ground', 'Ground floor'],
+          ['standard', 'Standard floor'],
+          ['penthouse', 'Pent house'],
+        ];
         const visibleShareCounts = [...new Set([
           ...Array.from({ length: 6 }, (_, index) => index + 1),
           ...(state.roomChargeExtraShareCounts[hostel.id] || []),
         ])].filter(shareCount => Number.isInteger(shareCount) && shareCount >= 1 && shareCount <= 20).sort((a, b) => a - b);
         const availableShareCounts = Array.from({ length: 14 }, (_, index) => index + 7)
           .filter(shareCount => !visibleShareCounts.includes(shareCount));
-        const fields = visibleShareCounts
-          .map(shareCount => roomTypeChargeRowMarkup(hostel, hostelRooms, rateTypes, shareCount))
-          .join('');
+        const fields = floorTypes.map(([floorType, label]) => {
+          const rows = visibleShareCounts
+            .map(shareCount => roomTypeChargeRowMarkup(hostel, hostelRooms, rateTypes, floorType, shareCount))
+            .join('');
+          return `<details class="room-charge-floor" data-room-charge-floor="${floorType}"${floorType === 'standard' ? ' open' : ''}><summary>${label}</summary><div class="room-charge-fields">${rows}</div></details>`;
+        }).join('');
         const addControl = availableShareCounts.length
           ? `<div class="room-charge-add-controls"><label for="room-charge-add-${escapeHTML(hostel.id)}">Add sharing type</label><select id="room-charge-add-${escapeHTML(hostel.id)}" data-room-charge-share-selection><option value="">Choose capacity</option>${availableShareCounts.map(shareCount => `<option value="${shareCount}">${shareCount} sharing</option>`).join('')}</select><button class="room-charge-add" type="button" data-add-room-charge-sharing data-hostel-id="${escapeHTML(hostel.id)}" disabled>Add</button></div>`
           : '';
-        return `<form class="room-charge-form" data-room-charges-form data-hostel-id="${escapeHTML(hostel.id)}"><div class="room-charge-form-head"><div><h3 class="room-charge-form-title">${escapeHTML(hostel.name)}</h3><div class="section-subtitle">Updates matching rooms and prices for future bookings.</div></div><button class="primary-button" type="submit">Save prices</button></div><div class="room-charge-fields">${fields}</div>${addControl}</form>`;
+        return `<form class="room-charge-form" data-room-charges-form data-hostel-id="${escapeHTML(hostel.id)}"><div class="room-charge-form-head"><div><h3 class="room-charge-form-title">${escapeHTML(hostel.name)}</h3><div class="section-subtitle">Rates are set by floor, sharing capacity, and AC type; matching rooms update when saved.</div></div><button class="primary-button" type="submit">Save prices</button></div>${fields}${addControl}</form>`;
       }).join('')
       : '<div class="table-empty">Register a hostel client before setting room charges.</div>';
   }
@@ -298,54 +406,46 @@
   function renderHostelStructure() {
     const canManage = state.user?.role === 'admin';
     $('#room-layout-description').textContent = canManage
-      ? layoutEditHostelId
-        ? 'Edit mode is on. Add or remove floors and rooms, then choose Done editing.'
-        : 'Choose Edit layout to add or remove floors and rooms.'
-      : 'The structure is read-only here. Add or move residents with check-in and check-out actions.';
+      ? 'Add floors in a batch, then select a floor to view its rooms. On an empty floor, copy the room layout from a floor that is already set up.'
+      : 'The structure is read-only. Ask an admin to add or remove floors and rooms; you can manage residents here.';
     $('#hostel-create-wrap').hidden = true;
-    const ownerDraftHostel = canManage
-      ? state.hostels.find(hostel => hostel.id === platformSetupDraft.hostelId && platformSetupDraft.ownerMode)
-      : null;
-    if (ownerDraftHostel && platformSetupDraft.step >= 1 && platformSetupDraft.step <= 4) {
-      renderPlatformSetupWizard(ownerDraftHostel, true);
-      return;
-    }
-    const setupHostel = canManage
-      ? state.hostels.find(hostel => !hostel.floors?.some(floor => floor.rooms?.length))
-      : null;
-    if (setupHostel && (platformSetupDraft.hostelId !== setupHostel.id || !platformSetupDraft.ownerMode || platformSetupDraft.step < 1 || platformSetupDraft.step > 4)) {
-      platformSetupDraft = { hostelId: setupHostel.id, step: 1, rooms: [], ownerMode: true };
-      renderPlatformSetupWizard(setupHostel, true);
-      return;
-    }
     $('#hostel-structure').innerHTML = state.hostels.length
       ? state.hostels.map(hostel => {
         const hostelRooms = hostel.floors.reduce((total, floor) => total + floor.rooms.length, 0);
         const editingLayout = canManage && layoutEditHostelId === hostel.id;
         const editLayoutButton = canManage
-          ? `<button class="secondary-button" type="button" data-toggle-layout-edit="${escapeHTML(hostel.id)}">${editingLayout ? 'Done editing' : 'Edit layout'}</button>`
+          ? `<button class="secondary-button" type="button" data-toggle-layout-edit="${escapeHTML(hostel.id)}">${editingLayout ? 'Done' : 'Manage removals'}</button>`
           : '';
+        const selectedFloorId = hostel.floors.some(floor => floor.id === selectedStructureFloorIds.get(hostel.id))
+          ? selectedStructureFloorIds.get(hostel.id)
+          : hostel.floors[0]?.id;
+        if (selectedFloorId) selectedStructureFloorIds.set(hostel.id, selectedFloorId);
         const floorMarkup = hostel.floors.length
-          ? hostel.floors.map(floor => {
+          ? `<nav class="floor-selector" aria-label="Select floor">${hostel.floors.map(floor => `<button class="floor-selector-button" type="button" data-structure-floor-tab data-hostel-id="${escapeHTML(hostel.id)}" data-floor-id="${escapeHTML(floor.id)}" aria-controls="structure-floor-${escapeHTML(floor.id)}" aria-pressed="${floor.id === selectedFloorId}"><span>${escapeHTML(platformFloorLabel(floor, hostel.floors))}</span><small>${floor.rooms.length} room${floor.rooms.length === 1 ? '' : 's'}</small></button>`).join('')}</nav>${hostel.floors.map(floor => {
             const roomsMarkup = floor.rooms.length
               ? `<div class="room-structure-grid">${floor.rooms.map(room => renderRoomTile(room, editingLayout)).join('')}</div>`
               : '<div class="floor-empty">No rooms on this floor yet.</div>';
-            const addRoomForm = editingLayout
-              ? `<form class="structure-form" data-room-form data-floor-id="${escapeHTML(floor.id)}"><div class="field room-number-field"><label>Room number</label><input name="room_number" required maxlength="20" placeholder="e.g. 105"></div><div class="field share-field"><label>Sharing capacity</label><input name="share_count" type="number" min="1" max="20" value="4" required></div>${roomTypeControl(hostel, `owner-room-type-${floor.id}`)}<button class="primary-button" type="submit">Add room</button></form>`
-              : '';
             const deleteFloor = editingLayout
               ? `<button class="delete-room-button" type="button" data-owner-delete-floor="${escapeHTML(floor.id)}">Delete floor</button>`
               : '';
-            return `<section class="floor-group"><div class="floor-head"><div><h3 class="floor-title">${escapeHTML(platformFloorLabel(floor, hostel.floors))}</h3><div class="section-subtitle">${floor.rooms.length} room${floor.rooms.length === 1 ? '' : 's'}</div></div>${deleteFloor}</div>${roomsMarkup}${addRoomForm}</section>`;
-          }).join('')
-          : `<div class="layout-empty-state">${canManage ? '<button class="primary-button" type="button" data-owner-start-layout>Set up floors and rooms</button>' : '<div>No floors configured yet.</div>'}</div>`;
-        const addFloorForm = editingLayout && hostel.floors.length < 99
-          ? `<form class="structure-form" data-floor-form data-hostel-id="${escapeHTML(hostel.id)}"><div class="field"><label>Floor number</label><input name="floor_number" type="number" min="1" max="99" required placeholder="e.g. 1"></div><div class="field"><label>Floor type</label><select name="floor_type"><option value="standard">Standard floor</option><option value="basement">Basement</option><option value="ground">Ground floor</option><option value="penthouse">Pent house</option></select></div><button class="primary-button" type="submit">Add floor</button></form>`
+            const totalBeds = floor.rooms.reduce((total, room) => total + Number(room.share_count || 0), 0);
+            const availableBeds = floor.rooms.reduce((total, room) => total + Number(room.available_beds || 0), 0);
+            return `<section class="floor-group" id="structure-floor-${escapeHTML(floor.id)}" data-structure-floor-panel data-floor-id="${escapeHTML(floor.id)}" ${floor.id !== selectedFloorId ? 'hidden' : ''}><div class="floor-head"><div><h3 class="floor-title">${escapeHTML(platformFloorLabel(floor, hostel.floors))}</h3><div class="section-subtitle">${floor.rooms.length} rooms · ${totalBeds} beds · ${availableBeds} available</div></div>${deleteFloor}</div>${roomsMarkup}${canManage ? renderFloorRoomForm(hostel, floor) : ''}</section>`;
+          }).join('')}`
+          : `<div class="layout-empty-state">${canManage ? 'Add your first floor using the form above.' : '<div>No floors configured yet.</div>'}</div>`;
+        const highestFloorNumber = hostel.floors.reduce(
+          (highest, floor) => Math.max(highest, Number(floor.floor_number)),
+          0,
+        );
+        const remainingFloorNumbers = 99 - highestFloorNumber;
+        const addFloorForm = canManage && remainingFloorNumbers > 0
+          ? `<form class="structure-form" data-floor-batch-form data-hostel-id="${escapeHTML(hostel.id)}"><div class="field"><label for="owner-floor-count-${escapeHTML(hostel.id)}">Number of floors</label><input id="owner-floor-count-${escapeHTML(hostel.id)}" name="floor_count" type="number" min="1" max="${remainingFloorNumbers}" required placeholder="e.g. 5"><div class="field-help">Adds consecutive floors after the current highest floor.</div></div><div class="field"><label for="owner-floor-type-${escapeHTML(hostel.id)}">Floor type for all</label><select id="owner-floor-type-${escapeHTML(hostel.id)}" name="floor_type"><option value="standard">Standard floor</option><option value="basement">Basement</option><option value="ground">Ground floor</option><option value="penthouse">Pent house</option></select></div><button class="primary-button" type="submit">Add floors</button></form>`
           : '';
         const deleteHostelButton = '';
         return `<article class="hostel-card"><header class="hostel-card-head"><div><h2 class="hostel-card-title">${escapeHTML(hostel.name)}</h2><div class="hostel-card-meta">${hostel.floors.length} floor${hostel.floors.length === 1 ? '' : 's'} · ${hostelRooms} room${hostelRooms === 1 ? '' : 's'} · ${hostel.ac_type === 'ac' ? 'AC' : 'AC + Non AC'}</div>${hostelDetailsMarkup(hostel)}</div><div class="hostel-head-actions">${editLayoutButton}${deleteHostelButton}${addFloorForm}</div></header>${floorMarkup}</article>`;
       }).join('')
       : '<div class="table-empty">No hostels configured yet. Add your first hostel to set up floors and rooms.</div>';
+    document.querySelectorAll('[data-room-layout-form]').forEach(updateRoomLayoutMode);
   }
 
   function residentDocuments(resident) {
@@ -358,10 +458,10 @@
 
   function renderResidentDetails(resident) {
     const emergencyContact = resident.emergency_contact
-      ? `${resident.emergency_contact} · ${resident.emergency_contact_relationship}`
+      ? `${resident.emergency_contact}${resident.emergency_contact_relationship ? ` · ${resident.emergency_contact_relationship}` : ''}`
       : 'Not recorded';
     const balance = resident.payment_status === 'unpaid'
-      ? formatCurrency(resident.amount_due_paise)
+      ? resident.amount_due_paise > 0 ? formatCurrency(resident.amount_due_paise) : 'Not entered'
       : 'None';
     const documents = (resident.documents || []).map(document => {
       const label = document.kind === 'person_photo' ? 'Person photo' : 'Aadhaar photo';
@@ -391,6 +491,44 @@
     residentDetailsContent.innerHTML = details.map(([label, value, wide]) =>
       `<div class="resident-detail${wide ? ' resident-detail-wide' : ''}"><dt>${escapeHTML(label)}</dt><dd>${escapeHTML(value)}</dd></div>`
     ).join('') + `<div class="resident-detail resident-detail-wide"><dt>Documents</dt><dd>${documents}</dd></div>`;
+    const otherPurpose = resident.purpose_of_stay?.match(/^Other:\s*(.*)$/);
+    const purposeCategory = otherPurpose ? 'Other' : resident.purpose_of_stay || '';
+    const aadhaarField = resident.aadhaar_is_partial
+      ? `<div class="field"><label for="profile-aadhaar">Aadhaar number</label><input id="profile-aadhaar" name="aadhaar" type="text" inputmode="numeric" pattern="[0-9 ]{12,14}" maxlength="14" autocomplete="off" data-preserve-empty="true" placeholder="12 digits to replace partial record"><div class="field-help">Only the last four digits are stored now. Leave blank to keep them.</div></div>`
+      : `<div class="field"><label for="profile-aadhaar">Aadhaar number</label><input id="profile-aadhaar" name="aadhaar" type="text" inputmode="numeric" pattern="[0-9 ]{12,14}" maxlength="14" autocomplete="off" value="${escapeHTML(resident.aadhaar || '')}" placeholder="12 digits"><div class="field-help">Optional. Full Aadhaar is visible only to authorized staff.</div></div>`;
+    residentProfileFormContainer.innerHTML = resident.checked_out_at
+      ? '<p class="field-help">Profile details are read-only after checkout.</p>'
+      : `<form class="resident-profile-form" data-resident-profile data-resident-id="${escapeHTML(resident.id)}">
+          <div class="resident-profile-heading"><h3>Complete optional details</h3><span>Save now or come back later.</span></div>
+          <div class="form-grid">
+            <div class="field"><label for="profile-emergency-contact">Emergency contact number</label><input id="profile-emergency-contact" name="emergency_contact" type="tel" inputmode="tel" minlength="10" maxlength="20" value="${escapeHTML(resident.emergency_contact || '')}" placeholder="Optional"></div>
+            <div class="field"><label for="profile-emergency-relationship">Relationship to emergency contact</label><input id="profile-emergency-relationship" name="emergency_contact_relationship" maxlength="80" value="${escapeHTML(resident.emergency_contact_relationship || '')}" placeholder="e.g. Parent, spouse, friend"></div>
+            ${aadhaarField}
+            <div class="field"><label for="profile-purpose">Purpose of stay</label><select id="profile-purpose" name="purpose_of_stay"><option value=""${purposeCategory ? '' : ' selected'}>Not provided</option><option value="Work"${purposeCategory === 'Work' ? ' selected' : ''}>Work</option><option value="Studies"${purposeCategory === 'Studies' ? ' selected' : ''}>Studies</option><option value="Other"${purposeCategory === 'Other' ? ' selected' : ''}>Other</option></select></div>
+            <div class="field" data-profile-other-field${purposeCategory === 'Other' ? '' : ' hidden'}><label for="profile-purpose-other">Please describe</label><input id="profile-purpose-other" name="purpose_other" maxlength="120" value="${escapeHTML(otherPurpose?.[1] || '')}" placeholder="Briefly describe your purpose"></div>
+            <div class="field full"><label for="profile-office-address">Workplace/college address</label><input id="profile-office-address" name="office_address" maxlength="300" value="${escapeHTML(resident.office_address || '')}" placeholder="Optional"></div>
+          </div>
+          <div class="resident-profile-actions"><span class="field-help" data-profile-status role="status"></span><button class="secondary-button" type="submit">Save details</button></div>
+        </form>`;
+    const profileForm = residentProfileFormContainer.querySelector('[data-resident-profile]');
+    if (profileForm) {
+      const profileEmergency = profileForm.elements.namedItem('emergency_contact');
+      const profileRelationship = profileForm.elements.namedItem('emergency_contact_relationship');
+      const profilePurpose = profileForm.elements.namedItem('purpose_of_stay');
+      const profilePurposeOther = profileForm.elements.namedItem('purpose_other');
+      const profilePurposeOtherField = profileForm.querySelector('[data-profile-other-field]');
+      profileRelationship.required = Boolean(profileEmergency.value.trim());
+      profileEmergency.addEventListener('input', () => {
+        profileRelationship.required = Boolean(profileEmergency.value.trim());
+      });
+      profilePurpose.addEventListener('change', () => {
+        const hasOtherPurpose = profilePurpose.value === 'Other';
+        profilePurposeOtherField.hidden = !hasOtherPurpose;
+        profilePurposeOther.required = hasOtherPurpose;
+        if (!hasOtherPurpose) profilePurposeOther.value = '';
+      });
+      profilePurposeOther.required = profilePurpose.value === 'Other';
+    }
     const storedKinds = new Set((resident.documents || []).map(document => document.kind));
     const missingDocuments = [
       ['person_photo', 'Person photo'],
@@ -414,17 +552,15 @@
   function closeResidentDetailsModal() {
     residentDetailsModal.hidden = true;
     residentDetailsContent.innerHTML = '';
+    residentProfileFormContainer.innerHTML = '';
   }
 
   function residentRows(searchValue = '') {
-    const query = searchValue.trim().toLowerCase();
-    const filtered = state.residents.filter(resident =>
-      resident.name.toLowerCase().includes(query) || resident.mobile.includes(query) || resident.room.includes(query)
-    );
+    const filtered = state.residents;
     if (!filtered.length) {
-      return `<div class="table-empty">${state.residents.length ? 'No residents match your search.' : 'No active residents yet. Register a joiner to get started.'}</div>`;
+      return `<div class="table-empty">${searchValue.trim() ? 'No residents match your search.' : 'No active residents yet. Register a joiner to get started.'}</div>`;
     }
-    return `<div class="table-scroll"><table><thead><tr><th>Resident</th><th>Hostel / Floor / Room</th><th>Joining date</th><th>Next payment date</th><th>Payment</th><th>Documents</th><th>WhatsApp</th><th>Actions</th></tr></thead><tbody>${filtered.map(resident => `<tr><td><button class="resident-name-button" type="button" title="View full resident details" data-resident-details="${escapeHTML(resident.id)}">${escapeHTML(resident.name)}</button><div class="resident-contact">${escapeHTML(resident.mobile)}${resident.aadhaar_last4 ? ` · Aadhaar ending ${escapeHTML(resident.aadhaar_last4)}` : ''}</div>${resident.emergency_contact ? `<div class="resident-contact">Emergency: ${escapeHTML(resident.emergency_contact)}${resident.emergency_contact_relationship ? ` · ${escapeHTML(resident.emergency_contact_relationship)}` : ''}</div>` : ''}${resident.purpose_of_stay ? `<div class="resident-contact">Purpose: ${escapeHTML(resident.purpose_of_stay)}</div>` : ''}${resident.office_address ? `<div class="resident-contact">Workplace/college: ${escapeHTML(resident.office_address)}</div>` : ''}<div class="resident-contact">Rules accepted: ${resident.terms_accepted_at ? escapeHTML(formatDate(resident.terms_accepted_at.slice(0, 10))) : 'Not recorded'}</div></td><td><span class="room-pill">${escapeHTML(resident.room)} · Bed ${resident.bed_number}</span><div class="resident-contact">${escapeHTML(resident.hostel_name)} · ${floorLabel(resident.floor_number)}</div></td><td>${escapeHTML(formatDate(resident.joining_date))}</td><td>${escapeHTML(formatDate(resident.payment_due_date))}</td><td>${resident.payment_status === 'unpaid' ? `<span class="payment-unpaid">${escapeHTML(formatCurrency(resident.amount_due_paise))} due</span>` : '<span class="payment-paid">Paid</span>'}</td><td>${residentDocuments(resident)}</td><td><span class="resident-contact">${resident.whatsapp_opt_in ? 'Opted in' : 'Not opted in'}</span><button class="consent-toggle" type="button" data-whatsapp-consent="${escapeHTML(resident.id)}">${resident.whatsapp_opt_in ? 'Opt out' : 'Record opt-in'}</button></td><td><div class="payment-actions">${resident.payment_status === 'unpaid' ? `<button class="whatsapp-button" type="button" data-whatsapp="${escapeHTML(resident.id)}">Send reminder</button><button class="mark-paid-button" type="button" data-mark-paid="${escapeHTML(resident.id)}">Mark paid</button>` : ''}<button class="exit-button" type="button" data-checkout="${escapeHTML(resident.id)}">Check out</button></div></td></tr>`).join('')}</tbody></table></div>`;
+    return `<div class="table-scroll"><table><thead><tr><th>Resident</th><th>Hostel / Floor / Room</th><th>Joining date</th><th>Next payment date</th><th>Payment</th><th>Documents</th><th>WhatsApp</th><th>Actions</th></tr></thead><tbody>${filtered.map(resident => `<tr><td><button class="resident-name-button" type="button" title="View full resident details" data-resident-details="${escapeHTML(resident.id)}">${escapeHTML(resident.name)}</button><div class="resident-contact">${escapeHTML(resident.mobile)}${resident.aadhaar_last4 ? ` · Aadhaar ending ${escapeHTML(resident.aadhaar_last4)}` : ''}</div>${resident.emergency_contact ? `<div class="resident-contact">Emergency: ${escapeHTML(resident.emergency_contact)}${resident.emergency_contact_relationship ? ` · ${escapeHTML(resident.emergency_contact_relationship)}` : ''}</div>` : ''}${resident.purpose_of_stay ? `<div class="resident-contact">Purpose: ${escapeHTML(resident.purpose_of_stay)}</div>` : ''}${resident.office_address ? `<div class="resident-contact">Workplace/college: ${escapeHTML(resident.office_address)}</div>` : ''}<div class="resident-contact">Rules accepted: ${resident.terms_accepted_at ? escapeHTML(formatDate(resident.terms_accepted_at.slice(0, 10))) : 'Not recorded'}</div></td><td><span class="room-pill">${escapeHTML(resident.room)} · Bed ${resident.bed_number}</span><div class="resident-contact">${escapeHTML(resident.hostel_name)} · ${floorLabel(resident.floor_number)}</div></td><td>${escapeHTML(formatDate(resident.joining_date))}</td><td>${escapeHTML(formatDate(resident.payment_due_date))}</td><td>${resident.payment_status === 'unpaid' ? `<span class="payment-unpaid">${resident.amount_due_paise > 0 ? `${escapeHTML(formatCurrency(resident.amount_due_paise))} due` : 'Balance not entered'}</span>` : '<span class="payment-paid">Paid</span>'}</td><td>${residentDocuments(resident)}</td><td><span class="resident-contact">${resident.whatsapp_opt_in ? 'Opted in' : 'Not opted in'}</span><button class="consent-toggle" type="button" data-whatsapp-consent="${escapeHTML(resident.id)}">${resident.whatsapp_opt_in ? 'Opt out' : 'Record opt-in'}</button></td><td><div class="payment-actions">${resident.payment_status === 'unpaid' ? `${resident.amount_due_paise === 0 ? `<button class="mark-paid-button" type="button" data-set-balance="${escapeHTML(resident.id)}">Set balance</button>` : `<button class="mark-paid-button" type="button" data-set-balance="${escapeHTML(resident.id)}">Edit balance</button><button class="whatsapp-button" type="button" data-whatsapp="${escapeHTML(resident.id)}">Send reminder</button>`}<button class="mark-paid-button" type="button" data-mark-paid="${escapeHTML(resident.id)}">Mark paid</button>` : ''}<button class="exit-button" type="button" data-checkout="${escapeHTML(resident.id)}">Check out</button></div></td></tr>`).join('')}</tbody></table></div>`;
   }
 
   function exitedResidentRows() {
@@ -463,7 +599,15 @@
 
   function renderResidents() {
     const total = state.residentPagination.total;
-    const countText = `${total} active resident${total === 1 ? '' : 's'}`;
+    const searchValue = $('#resident-search-all').value.trim();
+    let countText;
+    if (searchValue) {
+      countText = total
+        ? `${total} matching active resident${total === 1 ? '' : 's'}`
+        : 'No active residents match your search';
+    } else {
+      countText = `${total} active resident${total === 1 ? '' : 's'}`;
+    }
     $('#resident-count').textContent = total ? countText : 'No active residents';
     $('#resident-count-all').textContent = total ? countText : 'No active residents';
     const reminderCount = state.summary.reminder_eligible_count;
@@ -471,8 +615,10 @@
     reminderButton.disabled = !state.whatsappBroadcastStatus?.payment_reminders_ready || reminderCount === 0;
     reminderButton.textContent = `Send reminders (${reminderCount})`;
     reminderButton.title = state.whatsappBroadcastStatus?.payment_reminders_reason || 'Only unpaid residents who opted in to WhatsApp are included.';
-    $('#resident-table').innerHTML = residentRows($('#resident-search').value);
-    $('#resident-table-all').innerHTML = residentRows($('#resident-search-all').value);
+    $('#resident-table').innerHTML = total === 0 && !searchValue
+      ? '<div class="dashboard-empty"><div><strong>Your hostel is ready for its first resident.</strong><span>Register a resident and choose an available bed to start tracking occupancy and payments.</span></div><button class="primary-button open-join" type="button">Register first resident</button></div>'
+      : residentRows(searchValue);
+    $('#resident-table-all').innerHTML = residentRows(searchValue);
     const { limit, offset } = state.residentPagination;
     const first = total ? offset + 1 : 0;
     const last = Math.min(offset + state.residents.length, total);
@@ -484,10 +630,9 @@
       name: fields.name || '',
       room_number: fields.room_number || '',
       mobile: fields.mobile || '',
-      aadhaar_last4: fields.aadhaar_last4 || '',
-      joining_date: '',
-      payment_status: '',
-      amount_due: '',
+      payment_due_date: fields.payment_due_date || '',
+      emergency_contact: fields.emergency_contact || '',
+      whatsapp_opt_in: fields.whatsapp_opt_in === true,
     };
   }
 
@@ -497,28 +642,30 @@
     section.hidden = state.user?.role !== 'admin' || layoutLocked || !state.hostels.length;
     if (section.hidden) return;
 
-    const eligibleHostels = state.hostels.filter(hostel => !hostel.roster_imported_at);
     const tools = section.querySelector('.registration-tools');
-    tools.hidden = !eligibleHostels.length;
-    if (!eligibleHostels.length) {
-      rosterImportRows = [];
-      $('#roster-import-status').textContent = 'The one-time roster import is complete for every hostel.';
-      $('#roster-import-review').hidden = true;
-      return;
-    }
-
+    tools.hidden = false;
     const select = $('#roster-import-hostel');
     const previousHostel = select.value;
-    if (previousHostel && !eligibleHostels.some(hostel => hostel.id === previousHostel)) {
+    if (previousHostel && !state.hostels.some(hostel => hostel.id === previousHostel)) {
       rosterImportRows = [];
       $('#roster-import-review').hidden = true;
     }
-    select.innerHTML = eligibleHostels
+    select.innerHTML = state.hostels
       .map(hostel => `<option value="${escapeHTML(hostel.id)}">${escapeHTML(hostel.name)}</option>`)
       .join('');
-    if (eligibleHostels.some(hostel => hostel.id === previousHostel)) select.value = previousHostel;
-    $('#roster-import-status').textContent = 'Choose a scan to read it on this device, or add rows manually. Import is final after confirmation.';
+    if (state.hostels.some(hostel => hostel.id === previousHostel)) select.value = previousHostel;
+    updateRosterImportStatus();
     updateRosterAssignments();
+  }
+
+  function updateRosterImportStatus() {
+    const hostel = state.hostels.find(item => item.id === $('#roster-import-hostel').value);
+    if (!hostel) return;
+    const previousBatches = Number(hostel.roster_import_count || 0);
+    const batchStatus = previousBatches
+      ? `${previousBatches} roster batch${previousBatches === 1 ? '' : 'es'} already imported. `
+      : 'No previous roster batches. ';
+    $('#roster-import-status').textContent = `${batchStatus}Choose a photo to read it on this device, or add rows manually. Duplicate mobile numbers and unavailable beds are blocked.`;
   }
 
   function renderRosterRows() {
@@ -528,10 +675,9 @@
         <td><input data-roster-field="name" aria-label="Row ${index + 1} resident name" maxlength="80" value="${escapeHTML(row.name)}"></td>
         <td><input data-roster-field="room_number" aria-label="Row ${index + 1} room number" maxlength="20" value="${escapeHTML(row.room_number)}"></td>
         <td><input data-roster-field="mobile" aria-label="Row ${index + 1} mobile number" type="tel" inputmode="tel" maxlength="20" value="${escapeHTML(row.mobile)}"></td>
-        <td><input data-roster-field="aadhaar_last4" aria-label="Row ${index + 1} Aadhaar last four digits" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" value="${escapeHTML(row.aadhaar_last4)}"></td>
-        <td><input data-roster-field="joining_date" aria-label="Row ${index + 1} joining date" type="date" value="${escapeHTML(row.joining_date)}"></td>
-        <td><select data-roster-field="payment_status" aria-label="Row ${index + 1} payment status"><option value="">Select</option><option value="paid"${row.payment_status === 'paid' ? ' selected' : ''}>Paid</option><option value="unpaid"${row.payment_status === 'unpaid' ? ' selected' : ''}>Unpaid</option></select></td>
-        <td><input data-roster-field="amount_due" aria-label="Row ${index + 1} outstanding balance in rupees" type="number" min="0.01" max="1000000" step="0.01" ${row.payment_status !== 'unpaid' ? 'disabled' : ''} value="${escapeHTML(row.amount_due)}"></td>
+        <td><input data-roster-field="payment_due_date" aria-label="Row ${index + 1} next payment date" type="date" value="${escapeHTML(row.payment_due_date)}"></td>
+        <td><input data-roster-field="emergency_contact" aria-label="Row ${index + 1} emergency contact number (optional)" type="tel" inputmode="tel" maxlength="20" value="${escapeHTML(row.emergency_contact)}"></td>
+        <td><label class="roster-consent"><input data-roster-field="whatsapp_opt_in" aria-label="Row ${index + 1} has explicitly consented to WhatsApp updates" type="checkbox" ${row.whatsapp_opt_in ? 'checked' : ''}><span>Consent confirmed</span></label></td>
         <td class="roster-row-preview" data-roster-preview="${index}"></td>
         <td><button class="roster-remove-row" type="button" data-roster-remove="${index}" aria-label="Remove row ${index + 1}">Remove</button></td>
       </tr>
@@ -565,16 +711,10 @@
       if (!mobile) errors.push('Valid mobile required');
       else if (existingMobiles.has(mobile) || seenMobiles.has(mobile)) errors.push('Duplicate mobile');
       if (mobile) seenMobiles.add(mobile);
-      if (!/^\d{4}$/.test(row.aadhaar_last4)) errors.push('Enter exactly four Aadhaar digits');
-      if (!row.joining_date) errors.push('Joining date required');
-      if (!row.payment_status) errors.push('Payment status required');
-      const balance = Number(row.amount_due);
-      if (row.payment_status === 'unpaid' && (!Number.isFinite(balance) || balance <= 0 || balance > 1000000)) {
-        errors.push('Balance required for unpaid');
+      if (row.emergency_contact.trim() && !normalizedRosterMobile(row.emergency_contact)) {
+        errors.push('Enter a valid emergency contact or leave it blank');
       }
-      if (row.payment_status === 'paid' && row.amount_due && Number(row.amount_due) !== 0) {
-        errors.push('Paid resident cannot have a balance');
-      }
+      if (!row.payment_due_date) errors.push('Next payment date required');
 
       const matchingRooms = state.rooms.filter(room =>
         room.hostel_id === hostelId && room.room_number.toLowerCase() === row.room_number.trim().toLowerCase());
@@ -617,34 +757,63 @@
     for (const sourceLine of text.split(/\r?\n/)) {
       const line = sourceLine.trim();
       if (!line) continue;
-      const fullAadhaarMatch = line.match(/\b\d{12}\b/);
-      const phoneSource = fullAadhaarMatch ? line.replace(fullAadhaarMatch[0], ' ') : line;
-      const phoneMatch = phoneSource.match(/(?:\+?91[\s.-]*)?[6-9]\d(?:[\s().-]?\d){8}/);
-      const phoneDigits = phoneMatch ? phoneMatch[0].replace(/\D/g, '') : '';
-      const mobile = phoneDigits.length === 12 && phoneDigits.startsWith('91')
-        ? `+${phoneDigits}`
-        : phoneDigits;
-      const labeledAadhaarMatch = line.match(/\b(?:aadhaar|aadhar|uid)\D{0,8}(\d{4})\b/i);
-      const aadhaarLast4 = fullAadhaarMatch
-        ? fullAadhaarMatch[0].slice(-4)
-        : (labeledAadhaarMatch ? labeledAadhaarMatch[1] : '');
-      let roomSource = fullAadhaarMatch
-        ? line.replace(fullAadhaarMatch[0], ' ')
-        : line;
-      if (labeledAadhaarMatch) roomSource = roomSource.replace(labeledAadhaarMatch[0], ' ');
-      if (phoneMatch) roomSource = roomSource.replace(phoneMatch[0], ' ');
+      const phoneMatches = [...line.matchAll(/(?:\+?91[\s.-]*)?(?:0[6-9]\d{9}|[6-9]\d(?:[\s().-]?\d){8})/g)];
+      const emergencyLabelIndex = line.search(/\b(?:emergency|guardian)\b/i);
+      const mobileLabelIndex = line.search(/\b(?:whatsapp|mobile|phone)\b/i);
+      const closestPhoneIndex = labelIndex => phoneMatches.reduce((closest, match, index) =>
+        Math.abs(match.index - labelIndex) < Math.abs(phoneMatches[closest].index - labelIndex) ? index : closest, 0);
+      let emergencyPhoneIndex = phoneMatches.length > 1 ? 1 : -1;
+      if (emergencyLabelIndex >= 0 && phoneMatches.length) emergencyPhoneIndex = closestPhoneIndex(emergencyLabelIndex);
+      const mobileCandidates = phoneMatches.map((_, index) => index).filter(index => index !== emergencyPhoneIndex);
+      const mobilePhoneIndex = mobileLabelIndex >= 0 && mobileCandidates.length
+        ? mobileCandidates.reduce((closest, index) =>
+          Math.abs(phoneMatches[index].index - mobileLabelIndex) < Math.abs(phoneMatches[closest].index - mobileLabelIndex)
+            ? index
+            : closest, mobileCandidates[0])
+        : (mobileCandidates[0] ?? -1);
+      const mobile = mobilePhoneIndex >= 0 ? phoneMatches[mobilePhoneIndex][0].replace(/\D/g, '') : '';
+      const emergencyContact = emergencyPhoneIndex >= 0 ? phoneMatches[emergencyPhoneIndex][0].replace(/\D/g, '') : '';
+
+      const dateMatch = line.match(/\b(?:([0-3]?\d)[/.-]([01]?\d)[/.-](\d{2,4})|(\d{4})[/.-]([01]?\d)[/.-]([0-3]?\d))\b/);
+      let paymentDueDate = '';
+      if (dateMatch) {
+        const year = Number(dateMatch[4] || dateMatch[3]);
+        const month = Number(dateMatch[5] || dateMatch[2]);
+        const day = Number(dateMatch[6] || dateMatch[1]);
+        const fullYear = year < 100 ? 2000 + year : year;
+        const checkedDate = new Date(Date.UTC(fullYear, month - 1, day));
+        if (checkedDate.getUTCFullYear() === fullYear
+          && checkedDate.getUTCMonth() === month - 1
+          && checkedDate.getUTCDate() === day) {
+          paymentDueDate = `${fullYear}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+        }
+      }
+
+      let roomSource = line;
+      for (const phoneMatch of phoneMatches) roomSource = roomSource.replace(phoneMatch[0], ' ');
+      if (dateMatch) roomSource = roomSource.replace(dateMatch[0], ' ');
       const labeledRoomMatch = roomSource.match(/\b(?:room|rm)\s*[:#-]?\s*([A-Za-z0-9][A-Za-z0-9._-]*)/i);
       const roomMatch = labeledRoomMatch || roomSource.match(/\b\d{2,4}[A-Za-z]?\b/);
       const roomNumber = labeledRoomMatch ? labeledRoomMatch[1] : (roomMatch ? roomMatch[0] : '');
-      if (!mobile && !fullAadhaarMatch && !labeledAadhaarMatch && !roomMatch) continue;
+      if (!mobile && !emergencyContact && !paymentDueDate && !/\d/.test(line)) continue;
       let name = line;
-      if (phoneMatch) name = name.replace(phoneMatch[0], ' ');
-      if (fullAadhaarMatch) name = name.replace(fullAadhaarMatch[0], ' ');
-      if (labeledAadhaarMatch) name = name.replace(labeledAadhaarMatch[0], ' ');
+      for (const phoneMatch of phoneMatches) name = name.replace(phoneMatch[0], ' ');
+      if (dateMatch) name = name.replace(dateMatch[0], ' ');
       if (labeledRoomMatch) name = name.replace(labeledRoomMatch[0], ' ');
       else if (roomMatch) name = name.replace(roomMatch[0], ' ');
-      name = name.replace(/^\s*\d{1,2}\s+/, '').replace(/[|,;]+/g, ' ').replace(/\s+/g, ' ').trim();
-      parsedRows.push(newRosterRow({ name, room_number: roomNumber, mobile, aadhaar_last4: aadhaarLast4 }));
+      name = name
+        .replace(/\b(?:whatsapp|mobile|phone|emergency|guardian|payment|due|date|room|rm|contact)\b/gi, ' ')
+        .replace(/^\s*\d{1,2}\s+/, '')
+        .replace(/[|,;]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      parsedRows.push(newRosterRow({
+        name,
+        room_number: roomNumber,
+        mobile,
+        payment_due_date: paymentDueDate,
+        emergency_contact: emergencyContact,
+      }));
     }
     return parsedRows;
   }
@@ -684,8 +853,8 @@
       $('#roster-import-status').textContent = 'Choose an image no larger than 5 MB, or add rows manually.';
       return;
     }
-    const button = $('#roster-read-image');
-    button.disabled = true;
+    const upload = $('#roster-import-image');
+    upload.disabled = true;
     $('#roster-import-status').textContent = 'Loading on-device OCR. The selected image stays in this browser.';
     let worker;
     try {
@@ -710,9 +879,10 @@
       $('#roster-import-image').value = '';
     } catch (error) {
       $('#roster-import-status').textContent = `${error.message} You can add the rows manually; the image was not uploaded.`;
+      upload.value = '';
     } finally {
       if (worker) await worker.terminate();
-      button.disabled = false;
+      upload.disabled = false;
     }
   }
 
@@ -734,6 +904,38 @@
       || !$('#whatsapp-broadcast-message').value.trim();
   }
 
+  function renderMonthlyReportSettings() {
+    const select = $('#monthly-report-hostel');
+    const reportSettings = state.monthlyReportSettings;
+    if (!select || !reportSettings) return;
+    const previousHostel = select.value;
+    const hostels = reportSettings.hostels || [];
+    select.innerHTML = hostels
+      .map(hostel => `<option value="${escapeHTML(hostel.id)}">${escapeHTML(hostel.name)}</option>`)
+      .join('');
+    if (hostels.some(hostel => hostel.id === previousHostel)) select.value = previousHostel;
+    const selected = hostels.find(hostel => hostel.id === select.value);
+    $('#monthly-report-emails').value = selected?.email_recipients || '';
+    $('#monthly-report-whatsapp').value = selected?.whatsapp_number || '';
+    const blockers = [];
+    if (!reportSettings.email_ready) blockers.push('Configure SMTP email delivery.');
+    if (!reportSettings.whatsapp_template_ready) {
+      blockers.push('WhatsApp Excel delivery needs Meta credentials and an approved document-header template configured with WHATSAPP_MONTHLY_REPORT_TEMPLATE and WHATSAPP_MONTHLY_REPORT_LANGUAGE.');
+    }
+    const latestDeliveries = (reportSettings.latest_deliveries || [])
+      .filter(delivery => delivery.hostel_id === select.value);
+    const deliverySummary = latestDeliveries.map(delivery => {
+      const stateLabel = delivery.status === 'sent' ? 'sent' : `${delivery.status}: ${delivery.error_message || 'see delivery log'}`;
+      return `${delivery.channel} ${delivery.report_month}/${delivery.report_year} ${stateLabel}`;
+    });
+    $('#monthly-report-delivery-status').textContent = [
+      blockers.length ? blockers.join(' ') : 'Email and WhatsApp attachment delivery are configured.',
+      ...deliverySummary,
+    ].join(' ');
+    $('#save-monthly-report-settings').disabled = !hostels.length;
+    $('#download-annual-report').disabled = !hostels.length;
+  }
+
   function renderActivity() {
     const icon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 5v14M5 12h14" stroke-linecap="round"/></svg>';
     const activityMarkup = (items, type) => items.length
@@ -741,6 +943,82 @@
       : `<div class="empty-activity">No ${type === 'exit' ? 'check-outs' : 'check-ins'} yet.</div>`;
     $('#checkin-activity-list').innerHTML = activityMarkup(state.activity.filter(item => item.type === 'join').slice(0, 5), 'join');
     $('#checkout-activity-list').innerHTML = activityMarkup(state.activity.filter(item => item.type === 'exit').slice(0, 5), 'exit');
+  }
+
+  function renderOverviewInsights() {
+    const summary = state.summary || {};
+    const capacity = Math.max(0, Number(summary.capacity) || 0);
+    const occupied = Math.max(0, Number(summary.occupied) || 0);
+    const available = Math.max(0, Number(summary.available) || 0);
+    const reserved = Math.max(0, capacity - occupied - available);
+    const occupancyPercent = capacity ? Math.min(100, Math.round(occupied / capacity * 100)) : 0;
+    const meter = $('#occupancy-meter');
+    $('#occupancy-count').textContent = capacity
+      ? `${occupied} of ${capacity} beds occupied`
+      : 'Room setup needed before occupancy can be tracked.';
+    $('#occupancy-percent').textContent = `${occupancyPercent}%`;
+    $('#occupancy-breakdown').textContent = capacity
+      ? `${available} available · ${reserved} reserved`
+      : 'Add floors, rooms, and beds to get started.';
+    meter.setAttribute('aria-valuenow', String(occupancyPercent));
+    meter.setAttribute('aria-valuetext', capacity
+      ? `${occupied} of ${capacity} beds occupied`
+      : 'Room setup needed');
+    $('#occupancy-fill').style.width = `${occupancyPercent}%`;
+
+    const items = [];
+    if (!capacity) {
+      items.push({
+        count: 'Setup',
+        title: 'Finish your room layout',
+        detail: 'Add floors, rooms, and beds before check-in.',
+        action: 'Set up rooms',
+        view: 'rooms',
+      });
+    }
+
+    const pendingApplications = state.registrations?.applications?.length || 0;
+    if (pendingApplications) {
+      items.push({
+        count: pendingApplications,
+        title: `${pendingApplications} resident application${pendingApplications === 1 ? '' : 's'} to review`,
+        detail: 'Check the details and assign an available bed.',
+        action: 'Review applications',
+        view: 'registrations',
+      });
+    }
+
+    const pendingVisits = state.bookings?.length || 0;
+    if (pendingVisits) {
+      items.push({
+        count: pendingVisits,
+        title: `${pendingVisits} visit request${pendingVisits === 1 ? '' : 's'} pending`,
+        detail: 'Review upcoming hostel visits.',
+        action: 'Review visits',
+        view: 'bookings',
+      });
+    }
+
+    const unpaidCount = Math.max(0, Number(summary.unpaid_count) || 0);
+    if (unpaidCount) {
+      const outstanding = Number(summary.outstanding_paise) || 0;
+      items.push({
+        count: unpaidCount,
+        title: `${unpaidCount} resident payment record${unpaidCount === 1 ? '' : 's'} to review`,
+        detail: outstanding > 0
+          ? `${formatCurrency(outstanding)} outstanding.`
+          : 'Check balances for residents marked unpaid.',
+        action: 'Review residents',
+        view: 'residents',
+      });
+    }
+
+    $('#attention-summary').textContent = items.length
+      ? `${items.length} item${items.length === 1 ? '' : 's'} need${items.length === 1 ? 's' : ''} review`
+      : 'No pending items right now.';
+    $('#attention-list').innerHTML = items.length
+      ? items.map(item => `<button class="attention-item" type="button" data-goto="${item.view}"><span class="attention-count">${escapeHTML(item.count)}</span><span class="attention-copy"><strong>${escapeHTML(item.title)}</strong><span>${escapeHTML(item.detail)}</span><span class="attention-action">${escapeHTML(item.action)} <span aria-hidden="true">→</span></span></span></button>`).join('')
+      : '<div class="attention-empty"><span class="attention-check" aria-hidden="true">✓</span><div><strong>You’re all caught up</strong><span>New items needing action will appear here.</span></div></div>';
   }
 
   function renderBookings() {
@@ -873,7 +1151,7 @@
     } else {
       const rentFields = platformSetupDraft.rooms.map(room => {
         const floor = hostel.floors.find(item => item.id === room.floorId);
-        const charge = state.roomTypeCharges.find(item => item.hostel_id === hostel.id && item.share_count === room.shareCount && (item.ac_type || 'non_ac') === room.acType);
+        const charge = state.roomTypeCharges.find(item => item.hostel_id === hostel.id && item.floor_type === (floor?.floor_type || 'standard') && item.share_count === room.shareCount && (item.ac_type || 'non_ac') === room.acType);
         const rate = charge ? formatCurrency(charge.monthly_rent_paise) : 'Not configured';
         return `<div class="room-rate-review"><strong>Room ${escapeHTML(room.roomNumber)}</strong><span>${room.shareCount}-sharing · ${room.acType === 'ac' ? 'AC' : 'Non-AC'} · ${escapeHTML(floor ? platformFloorLabel(floor, hostel.floors) : '')}</span><b>${rate}${charge ? '/month' : ''}</b></div>`;
       }).join('');
@@ -915,25 +1193,29 @@
   async function refreshPlatformDashboard() {
     const payload = await apiRequest('/api/platform/dashboard');
     state.platform = payload;
+    state.roomTypeCharges = payload.room_type_charges || [];
     showPlatformDashboard(payload.user);
     renderPlatformDashboard();
   }
 
   async function refreshDashboard() {
+    const residentSearch = $('#resident-search-all').value.trim() || $('#resident-search').value.trim();
     const params = new URLSearchParams({
       resident_limit: String(state.residentPagination.limit),
       resident_offset: String(state.residentPagination.offset),
+      resident_search: residentSearch,
     });
     const [dashboard, bookings] = await Promise.all([
       apiRequest(`/api/dashboard?${params}`),
       apiRequest('/api/bookings'),
     ]);
-    const [registrations, whatsappBroadcastStatus] = dashboard.user.role === 'admin'
+    const [registrations, whatsappBroadcastStatus, monthlyReportSettings] = dashboard.user.role === 'admin'
       ? await Promise.all([
         apiRequest('/api/registration-workspace'),
         apiRequest('/api/whatsapp/broadcast-status'),
+        apiRequest('/api/monthly-reports/settings'),
       ])
-      : [null, null];
+      : [null, null, null];
     state.summary = dashboard.summary;
     state.hostels = dashboard.hostels;
     state.roomTypeCharges = dashboard.room_type_charges || [];
@@ -946,6 +1228,7 @@
     state.bookings = bookings;
     state.registrations = registrations;
     state.whatsappBroadcastStatus = whatsappBroadcastStatus;
+    state.monthlyReportSettings = monthlyReportSettings;
     showDashboard(dashboard.user);
     renderRooms();
     renderResidents();
@@ -955,20 +1238,38 @@
     renderBookings();
     renderRegistrationWorkspace();
     renderQrHostels();
+    renderMonthlyReportSettings();
+    renderOverviewInsights();
   }
 
-  async function loadResidentPage(offset) {
+  function activeResidentSearchValue() {
+    return ($('#resident-search-all')?.value || $('#resident-search')?.value || '').trim();
+  }
+
+  function handleActiveResidentSearch(event) {
+    const searchValue = event.currentTarget.value;
+    $('#resident-search').value = searchValue;
+    $('#resident-search-all').value = searchValue;
+    clearTimeout(residentSearchTimer);
+    residentSearchTimer = setTimeout(() => loadResidentPage(0, searchValue), 250);
+  }
+
+  async function loadResidentPage(offset, searchValue = activeResidentSearchValue()) {
+    const requestId = ++residentPageRequestId;
     const params = new URLSearchParams({
       limit: String(state.residentPagination.limit),
       offset: String(offset),
+      search: searchValue,
     });
     try {
       const page = await apiRequest(`/api/residents?${params}`);
+      if (requestId !== residentPageRequestId) return;
       state.residents = page.residents;
       state.residentPagination = page.pagination;
       renderResidents();
       renderRosterImport();
     } catch (error) {
+      if (requestId !== residentPageRequestId) return;
       showToast(error.message);
     }
   }
@@ -1001,6 +1302,7 @@
       return;
     }
     $('#form-error').hidden = true;
+    $('#resident-registration-shortcut').hidden = state.user?.role !== 'admin';
     const now = new Date();
     joiningDate.value = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
     updatePaymentDate();
@@ -1011,12 +1313,14 @@
   function closeJoinModal() {
     joinModal.hidden = true;
     joinForm.reset();
+    optionalResidentDetails.open = false;
     updateJoinConditionalFields();
     $('#amount-due-field').hidden = true;
     $('#amount-due').required = false;
     $('#amount-due').dataset.rateDefault = 'false';
   }
 
+  emergencyContactInput.addEventListener('input', updateJoinConditionalFields);
   purposeInput.addEventListener('change', updateJoinConditionalFields);
 
   function openRoomChargesModal() {
@@ -1045,6 +1349,9 @@
     $('#form-error').hidden = true;
     const payload = new FormData(joinForm);
     payload.delete('payment_due_date');
+    ['person_photo', 'aadhaar_photo'].forEach(name => {
+      if (!joinForm.elements.namedItem(name).files.length) payload.delete(name);
+    });
     try {
       await apiRequest('/api/residents', { method: 'POST', body: payload });
       closeJoinModal();
@@ -1060,6 +1367,26 @@
 
   document.addEventListener('submit', async event => {
     const form = event.target;
+    if (form.matches('[data-room-number-edit-form]')) {
+      event.preventDefault();
+      const submit = form.querySelector('button[type="submit"]');
+      submit.disabled = true;
+      try {
+        const payload = new FormData(form);
+        const updated = await apiRequest(`/api/rooms/${encodeURIComponent(form.dataset.roomId)}/number`, {
+          method: 'PATCH',
+          body: JSON.stringify({ room_number: String(payload.get('room_number')).trim() }),
+        });
+        await refreshDashboard();
+        showToast(`Room number updated from ${updated.previous_room_number} to ${updated.room_number}.`);
+      } catch (error) {
+        showToast(error.message);
+      } finally {
+        if (submit.isConnected) submit.disabled = false;
+      }
+      return;
+    }
+
     if (form.matches('[data-resident-document-upload]')) {
       event.preventDefault();
       const submit = form.querySelector('button[type="submit"]');
@@ -1085,6 +1412,41 @@
         showToast('Resident photo uploaded securely.');
       } catch (error) {
         showToast(`Photo uploaded, but the resident details did not refresh: ${error.message}`);
+      }
+      return;
+    }
+
+    if (form.matches('[data-resident-profile]')) {
+      event.preventDefault();
+      const submit = form.querySelector('button[type="submit"]');
+      const status = form.querySelector('[data-profile-status]');
+      const residentId = form.dataset.residentId;
+      const payload = Object.fromEntries(new FormData(form).entries());
+      const aadhaarInput = form.elements.namedItem('aadhaar');
+      if (aadhaarInput?.dataset.preserveEmpty === 'true' && !aadhaarInput.value.trim()) {
+        delete payload.aadhaar;
+      }
+      submit.disabled = true;
+      status.textContent = 'Saving details…';
+      try {
+        await apiRequest(`/api/residents/${encodeURIComponent(residentId)}/profile`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+      } catch (error) {
+        status.textContent = error.message;
+        submit.disabled = false;
+        return;
+      }
+      submit.disabled = false;
+      try {
+        await refreshDashboard();
+        const resident = await apiRequest(`/api/residents/${encodeURIComponent(residentId)}`);
+        renderResidentDetails(resident);
+        showToast('Resident details saved securely.');
+      } catch (error) {
+        status.textContent = `Details saved, but the profile did not refresh: ${error.message}`;
+        showToast(`Details saved, but the profile did not refresh: ${error.message}`);
       }
       return;
     }
@@ -1267,6 +1629,7 @@
       const charges = [...form.querySelectorAll('[data-share-count]')]
         .filter(input => String(payload.get(input.name)).trim() !== '')
         .map(input => ({
+          floor_type: input.dataset.floorType,
           share_count: Number(input.dataset.shareCount),
           ac_type: input.dataset.acType,
           monthly_rent: Number(payload.get(input.name)),
@@ -1432,21 +1795,22 @@
       return;
     }
 
-    if (form.matches('[data-floor-form]')) {
+    if (form.matches('[data-floor-batch-form]')) {
       event.preventDefault();
       const submit = form.querySelector('button[type="submit"]');
       submit.disabled = true;
       try {
         const payload = new FormData(form);
-        await apiRequest(`/api/hostels/${encodeURIComponent(form.dataset.hostelId)}/floors`, {
+        const floorCount = Number(payload.get('floor_count'));
+        await apiRequest(`/api/hostels/${encodeURIComponent(form.dataset.hostelId)}/floors/batch`, {
           method: 'POST',
           body: JSON.stringify({
-            floor_number: Number(payload.get('floor_number')),
+            floor_count: floorCount,
             floor_type: payload.get('floor_type'),
           }),
         });
         await refreshDashboard();
-        showToast('Floor added. Configure the rooms on this floor.');
+        showToast(`${floorCount} floor${floorCount === 1 ? '' : 's'} added. Configure the rooms on each floor.`);
       } catch (error) {
         showToast(error.message);
       } finally {
@@ -1455,12 +1819,24 @@
       return;
     }
 
-    if (form.matches('[data-room-form]')) {
+    if (form.matches('[data-room-layout-form]')) {
       event.preventDefault();
-      const submit = form.querySelector('button[type="submit"]');
-      submit.disabled = true;
+      const activeSubmit = event.submitter || form.querySelector('button[type="submit"]:not([disabled])');
+      const copyLayout = form.querySelector('[data-copy-layout-toggle]')?.checked || false;
+      if (!activeSubmit) return;
+      activeSubmit.disabled = true;
       try {
         const payload = new FormData(form);
+        if (copyLayout) {
+          const result = await apiRequest(`/api/floors/${encodeURIComponent(form.dataset.floorId)}/rooms/copy-layout`, {
+            method: 'POST',
+            body: JSON.stringify({ source_floor_id: payload.get('source_floor_id') }),
+          });
+          selectedStructureFloorIds.set(form.dataset.hostelId, form.dataset.floorId);
+          await refreshDashboard();
+          showToast(`${result.created_count} rooms copied to ${floorLabel(result.floor_number)}.`);
+          return;
+        }
         await apiRequest(`/api/floors/${encodeURIComponent(form.dataset.floorId)}/rooms`, {
           method: 'POST',
           body: JSON.stringify({
@@ -1469,12 +1845,13 @@
             ac_type: payload.get('ac_type'),
           }),
         });
+        form.reset();
         await refreshDashboard();
         showToast('Room added with its sharing capacity.');
       } catch (error) {
         showToast(error.message);
       } finally {
-        submit.disabled = false;
+        if (activeSubmit.isConnected) activeSubmit.disabled = false;
       }
     }
   });
@@ -1482,7 +1859,7 @@
   $('#payment-status').addEventListener('change', event => {
     const unpaid = event.target.value === 'unpaid';
     $('#amount-due-field').hidden = !unpaid;
-    $('#amount-due').required = unpaid;
+    $('#amount-due').required = false;
     if (unpaid) updateAmountDueFromRoom(state.rooms.find(room => room.id === roomSelect.value));
     else {
       $('#amount-due').value = '';
@@ -1493,8 +1870,8 @@
   $('#amount-due').addEventListener('input', () => { $('#amount-due').dataset.rateDefault = 'false'; });
   roomSelect.addEventListener('change', renderBedOptions);
   joiningDate.addEventListener('input', updatePaymentDate);
-  $('#resident-search').addEventListener('input', () => renderResidents());
-  $('#resident-search-all').addEventListener('input', () => renderResidents());
+  $('#resident-search').addEventListener('input', handleActiveResidentSearch);
+  $('#resident-search-all').addEventListener('input', handleActiveResidentSearch);
   $('#exited-resident-search').addEventListener('input', () => loadExitedResidents(0));
   $('#open-exited-residents').addEventListener('click', async () => {
     const section = $('#exited-residents-section');
@@ -1504,8 +1881,69 @@
   });
   $('#whatsapp-broadcast-hostel').addEventListener('change', renderWhatsAppBroadcast);
   $('#whatsapp-broadcast-message').addEventListener('input', renderWhatsAppBroadcast);
-  $('#roster-read-image').addEventListener('click', readRosterImage);
-  $('#roster-import-hostel').addEventListener('change', updateRosterAssignments);
+  $('#monthly-report-hostel').addEventListener('change', renderMonthlyReportSettings);
+  $('#monthly-report-settings-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const submit = $('#save-monthly-report-settings');
+    submit.disabled = true;
+    try {
+      await apiRequest(
+        `/api/hostels/${encodeURIComponent($('#monthly-report-hostel').value)}/monthly-report-settings`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            email_recipients: $('#monthly-report-emails').value.trim(),
+            whatsapp_number: $('#monthly-report-whatsapp').value.trim(),
+          }),
+        },
+      );
+      state.monthlyReportSettings = await apiRequest('/api/monthly-reports/settings');
+      renderMonthlyReportSettings();
+      showToast('Monthly report recipients saved.');
+    } catch (error) {
+      showToast(error.message);
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  $('#download-annual-report').addEventListener('click', async event => {
+    const button = event.currentTarget;
+    const hostelId = $('#monthly-report-hostel').value;
+    const year = Number($('#monthly-report-year').value);
+    if (!hostelId || !Number.isInteger(year) || year < 2000 || year > 2100) {
+      showToast('Choose a hostel and valid report year.');
+      return;
+    }
+    button.disabled = true;
+    try {
+      const response = await fetch(
+        `/api/hostels/${encodeURIComponent(hostelId)}/reports/annual.xlsx?year=${year}`,
+        { credentials: 'same-origin', cache: 'no-store' },
+      );
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null);
+        throw new Error(payload?.detail || 'Could not download the Excel report.');
+      }
+      const downloadUrl = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.href = downloadUrl;
+      link.download = `Hostel-Report-${year}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(downloadUrl);
+    } catch (error) {
+      showToast(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  $('#monthly-report-year').value = String(new Date().getFullYear());
+  $('#roster-import-image').addEventListener('change', readRosterImage);
+  $('#roster-import-hostel').addEventListener('change', () => {
+    updateRosterImportStatus();
+    updateRosterAssignments();
+  });
   $('#roster-add-row-manual').addEventListener('click', () => {
     rosterImportRows.push(newRosterRow());
     renderRosterRows();
@@ -1518,20 +1956,18 @@
     if (!event.target.matches('[data-roster-field]')) return;
     const rowElement = event.target.closest('[data-roster-row]');
     const row = rosterImportRows[Number(rowElement.dataset.rosterRow)];
-    row[event.target.dataset.rosterField] = event.target.value;
-    if (event.target.dataset.rosterField === 'payment_status') {
-      if (row.payment_status !== 'unpaid') row.amount_due = '';
-      const amountInput = rowElement.querySelector('[data-roster-field="amount_due"]');
-      amountInput.disabled = row.payment_status !== 'unpaid';
-      amountInput.value = row.amount_due;
-    }
+    row[event.target.dataset.rosterField] = event.target.type === 'checkbox'
+      ? event.target.checked
+      : event.target.value;
     updateRosterAssignments();
   });
   $('#roster-import-rows').addEventListener('change', event => {
     if (!event.target.matches('[data-roster-field]')) return;
     const rowElement = event.target.closest('[data-roster-row]');
     const row = rosterImportRows[Number(rowElement.dataset.rosterRow)];
-    row[event.target.dataset.rosterField] = event.target.value;
+    row[event.target.dataset.rosterField] = event.target.type === 'checkbox'
+      ? event.target.checked
+      : event.target.value;
     updateRosterAssignments();
   });
   $('#confirm-roster-import').addEventListener('click', async event => {
@@ -1540,7 +1976,7 @@
     const importHostel = state.hostels.find(hostel => hostel.id === $('#roster-import-hostel').value);
     if (!window.confirm(
       `Import ${rosterImportRows.length} residents into ${importHostel?.name || 'this hostel'}? ` +
-      'This import can only be completed once. Confirm that every row and bed preview is correct.'
+      'Confirm that every row and bed preview is correct. Duplicate resident numbers and unavailable beds will be rejected.'
     )) return;
     button.disabled = true;
     $('#roster-import-error').hidden = true;
@@ -1553,15 +1989,17 @@
             name: row.name.trim(),
             room_number: row.room_number.trim(),
             mobile: row.mobile.trim(),
-            aadhaar_last4: row.aadhaar_last4,
-            joining_date: row.joining_date,
-            payment_status: row.payment_status,
-            amount_due: row.payment_status === 'unpaid' ? Number(row.amount_due) : 0,
+            payment_due_date: row.payment_due_date,
+            emergency_contact: row.emergency_contact.trim() || null,
+            whatsapp_opt_in: row.whatsapp_opt_in,
           })),
         }),
       });
       const hostel = state.hostels.find(item => item.id === $('#roster-import-hostel').value);
-      if (hostel) hostel.roster_imported_at = new Date().toISOString();
+      if (hostel) {
+        hostel.roster_imported_at = new Date().toISOString();
+        hostel.roster_import_count = Number(hostel.roster_import_count || 0) + 1;
+      }
       rosterImportRows = [];
       $('#roster-import-image').value = '';
       $('#roster-import-review').hidden = true;
@@ -1586,6 +2024,12 @@
     renderRosterRows();
   });
   document.addEventListener('change', event => {
+    if (event.target.matches('[data-copy-layout-toggle]')) {
+      updateRoomLayoutMode(event.target.closest('[data-room-layout-form]'));
+    }
+    if (event.target.matches('[data-copy-layout-source]')) {
+      updateRoomCopyPreview(event.target.closest('[data-room-layout-form]'));
+    }
     if (event.target.matches('[data-room-charge-share-selection]')) {
       const form = event.target.closest('[data-room-charges-form]');
       const addButton = form?.querySelector('[data-add-room-charge-sharing]');
@@ -1612,6 +2056,47 @@
     }
   });
   document.addEventListener('click', async event => {
+    const editRoomNumberButton = event.target.closest('[data-edit-room-number]');
+    if (editRoomNumberButton) {
+      const tile = editRoomNumberButton.closest('.room-structure-tile');
+      const form = tile.querySelector('[data-room-number-edit-form]');
+      const input = form.querySelector('[name="room_number"]');
+      editRoomNumberButton.hidden = true;
+      editRoomNumberButton.setAttribute('aria-expanded', 'true');
+      form.hidden = false;
+      input.focus();
+      input.select();
+    }
+
+    const cancelRoomNumberEditButton = event.target.closest('[data-cancel-room-number-edit]');
+    if (cancelRoomNumberEditButton) {
+      const tile = cancelRoomNumberEditButton.closest('.room-structure-tile');
+      const form = cancelRoomNumberEditButton.closest('[data-room-number-edit-form]');
+      const input = form.querySelector('[name="room_number"]');
+      input.value = input.defaultValue;
+      input.setCustomValidity('');
+      form.hidden = true;
+      const editButton = tile.querySelector('[data-edit-room-number]');
+      editButton.hidden = false;
+      editButton.setAttribute('aria-expanded', 'false');
+    }
+
+    const structureFloorTab = event.target.closest('[data-structure-floor-tab]');
+    if (structureFloorTab) {
+      const hostelId = structureFloorTab.dataset.hostelId;
+      const floorId = structureFloorTab.dataset.floorId;
+      const hostelCard = structureFloorTab.closest('.hostel-card');
+      selectedStructureFloorIds.set(hostelId, floorId);
+      hostelCard.querySelectorAll('[data-structure-floor-tab]').forEach(button => {
+        button.setAttribute('aria-pressed', String(button.dataset.floorId === floorId));
+      });
+      hostelCard.querySelectorAll('[data-structure-floor-panel]').forEach(panel => {
+        const selected = panel.dataset.floorId === floorId;
+        panel.hidden = !selected;
+        panel.classList.toggle('floor-panel-active', selected);
+      });
+    }
+
     const residentPageButton = event.target.closest('[data-resident-offset]');
     if (residentPageButton && !residentPageButton.disabled) {
       await loadResidentPage(Number(residentPageButton.dataset.residentOffset));
@@ -1706,6 +2191,12 @@
     const joinButton = event.target.closest('.open-join');
     if (joinButton && !ownerLayoutNeedsSetup()) openJoinModal();
 
+    if (event.target.closest('[data-open-registration]')) {
+      closeJoinModal();
+      setActiveView('registrations');
+      $('#registration-whatsapp').focus();
+    }
+
     if (event.target.closest('#create-registration-invite')) {
       const submit = $('#create-registration-invite');
       const whatsappInput = $('#registration-whatsapp');
@@ -1791,22 +2282,26 @@
       const hostelId = addRoomChargeSharingButton.dataset.hostelId;
       const hostel = state.hostels.find(item => item.id === hostelId);
       const form = addRoomChargeSharingButton.closest('[data-room-charges-form]');
-      const fields = form?.querySelector('.room-charge-fields');
       const shareSelection = form?.querySelector('[data-room-charge-share-selection]');
       const shareCount = Number(shareSelection?.value);
       const extraShareCounts = state.roomChargeExtraShareCounts[hostelId] || [];
-      if (!hostel || !fields || !shareSelection || !Number.isInteger(shareCount) || shareCount < 7 || shareCount > 20 || extraShareCounts.includes(shareCount)) {
+      const floorSections = form?.querySelectorAll('[data-room-charge-floor]');
+      if (!hostel || !floorSections?.length || !shareSelection || !Number.isInteger(shareCount) || shareCount < 7 || shareCount > 20 || extraShareCounts.includes(shareCount)) {
         showToast('Choose an available sharing capacity between 7 and 20.');
         return;
       }
       const hostelRooms = hostel.floors.flatMap(floor => floor.rooms);
       const rateTypes = hostel.ac_type === 'ac' ? [['ac', 'AC']] : [['ac', 'AC'], ['non_ac', 'Non-AC']];
       state.roomChargeExtraShareCounts[hostelId] = [...extraShareCounts, shareCount];
-      const rowMarkup = roomTypeChargeRowMarkup(hostel, hostelRooms, rateTypes, shareCount);
-      const nextRow = [...fields.querySelectorAll('.room-charge-row')]
-        .find(row => Number(row.dataset.shareCount) > shareCount);
-      if (nextRow) nextRow.insertAdjacentHTML('beforebegin', rowMarkup);
-      else fields.insertAdjacentHTML('beforeend', rowMarkup);
+      floorSections.forEach(section => {
+        const floorType = section.dataset.roomChargeFloor;
+        const fields = section.querySelector('.room-charge-fields');
+        const rowMarkup = roomTypeChargeRowMarkup(hostel, hostelRooms, rateTypes, floorType, shareCount);
+        const nextRow = [...fields.querySelectorAll('.room-charge-row')]
+          .find(row => Number(row.dataset.shareCount) > shareCount);
+        if (nextRow) nextRow.insertAdjacentHTML('beforebegin', rowMarkup);
+        else fields.insertAdjacentHTML('beforeend', rowMarkup);
+      });
       shareSelection.querySelector(`option[value="${shareCount}"]`)?.remove();
       shareSelection.value = '';
       addRoomChargeSharingButton.disabled = true;
@@ -2033,6 +2528,32 @@
         await apiRequest(`/api/residents/${encodeURIComponent(resident.id)}/payment`, { method: 'POST' });
         await refreshDashboard();
         showToast(`Payment marked as paid for ${resident.name}.`);
+      } catch (error) {
+        showToast(error.message);
+      }
+    }
+
+    const balanceButton = event.target.closest('[data-set-balance]');
+    if (balanceButton) {
+      const resident = state.residents.find(item => item.id === balanceButton.dataset.setBalance);
+      if (!resident || resident.payment_status !== 'unpaid') return;
+      const currentBalance = resident.amount_due_paise > 0
+        ? (resident.amount_due_paise / 100).toFixed(2)
+        : '';
+      const enteredBalance = window.prompt('Outstanding balance in INR', currentBalance);
+      if (enteredBalance === null) return;
+      const amountDue = Number(enteredBalance);
+      if (!Number.isFinite(amountDue) || amountDue <= 0 || amountDue > 1000000) {
+        showToast('Enter a balance greater than 0 and no more than ₹10,00,000.');
+        return;
+      }
+      try {
+        await apiRequest(`/api/residents/${encodeURIComponent(resident.id)}/payment`, {
+          method: 'PATCH',
+          body: JSON.stringify({ amount_due: amountDue }),
+        });
+        await refreshDashboard();
+        showToast(`Balance updated for ${resident.name}.`);
       } catch (error) {
         showToast(error.message);
       }
