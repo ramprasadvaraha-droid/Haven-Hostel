@@ -270,6 +270,7 @@ class RegistrationApprovalRequest(BaseModel):
     joining_date: str = Field(min_length=1, max_length=10)
     payment_status: Literal["paid", "unpaid"]
     amount_due: Decimal = Field(default=Decimal("0"), ge=0, le=1000000)
+    monthly_rent: Decimal | None = Field(default=None, ge=0, le=1000000)
 
 
 class WhatsAppConsentRequest(BaseModel):
@@ -575,7 +576,8 @@ def post_due_monthly_rent(today: date | None = None) -> dict[str, int | str]:
     with database.transaction() as connection:
         residents = connection.execute(
             "SELECT resident.id, resident.amount_due_paise, resident.next_rent_charge_date, "
-            "room.monthly_rent_paise FROM residents resident "
+            "COALESCE(resident.monthly_rent_paise, room.monthly_rent_paise) AS monthly_rent_paise "
+            "FROM residents resident "
             "JOIN rooms room ON room.id = resident.room_id "
             "JOIN floors floor ON floor.id = room.floor_id "
             "JOIN hostels hostel ON hostel.id = floor.hostel_id "
@@ -1916,6 +1918,9 @@ def serialize_resident(row: sqlite3.Row, documents: list[dict[str, str]]) -> dic
         "payment_due_date": row["payment_due_date"],
         "payment_status": row["payment_status"],
         "amount_due_paise": row["amount_due_paise"],
+        "monthly_rent_paise": row["monthly_rent_paise"]
+        if row["monthly_rent_paise"] is not None
+        else row["room_monthly_rent_paise"],
         "whatsapp_opt_in": bool(row["whatsapp_opt_in"]),
         "terms_accepted_at": row["terms_accepted_at"],
         "checked_out_at": row["checked_out_at"],
@@ -1933,7 +1938,8 @@ def _resident_page(
 ) -> tuple[list[dict[str, object]], dict[str, int | bool]]:
     search_value = search.strip().casefold()
     resident_query = (
-        "SELECT resident.*, room.room_number, floor.floor_number, hostel.id AS hostel_id, "
+        "SELECT resident.*, room.room_number, room.monthly_rent_paise AS room_monthly_rent_paise, "
+        "floor.floor_number, hostel.id AS hostel_id, "
         "hostel.name AS hostel_name, "
         "(SELECT MAX(application.terms_accepted_at) FROM registration_applications application "
         "WHERE application.resident_id = resident.id) AS terms_accepted_at "
@@ -2312,7 +2318,8 @@ def list_checked_out_residents(
     search_value = search.strip().lower()
     with database.read_connection() as connection:
         rows = connection.execute(
-            "SELECT resident.*, room.room_number, floor.floor_number, hostel.id AS hostel_id, "
+            "SELECT resident.*, room.room_number, room.monthly_rent_paise AS room_monthly_rent_paise, "
+            "floor.floor_number, hostel.id AS hostel_id, "
             "hostel.name AS hostel_name, "
             "(SELECT MAX(application.terms_accepted_at) FROM registration_applications application "
             "WHERE application.resident_id = resident.id) AS terms_accepted_at "
@@ -2377,7 +2384,8 @@ def resident_details(
 ) -> dict[str, object]:
     with database.transaction() as connection:
         row = connection.execute(
-            "SELECT resident.*, room.room_number, floor.floor_number, hostel.id AS hostel_id, "
+            "SELECT resident.*, room.room_number, room.monthly_rent_paise AS room_monthly_rent_paise, "
+            "floor.floor_number, hostel.id AS hostel_id, "
             "hostel.name AS hostel_name, "
             "(SELECT MAX(application.terms_accepted_at) FROM registration_applications application "
             "WHERE application.resident_id = resident.id) AS terms_accepted_at "
@@ -5335,6 +5343,9 @@ def approve_registration_application(
         if payload.amount_due:
             raise HTTPException(status_code=422, detail="A paid resident cannot have an outstanding balance.")
         amount_due_paise = 0
+    requested_monthly_rent_paise = (
+        rent_to_paise(str(payload.monthly_rent)) if payload.monthly_rent is not None else None
+    )
     resident_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat()
     with database.transaction() as connection:
@@ -5365,6 +5376,12 @@ def approve_registration_application(
         ).fetchone()
         if not room:
             raise HTTPException(status_code=422, detail="Choose a valid room in the applicant's hostel.")
+        monthly_rent_override_paise = (
+            requested_monthly_rent_paise
+            if requested_monthly_rent_paise is not None
+            and requested_monthly_rent_paise != int(room["monthly_rent_paise"])
+            else None
+        )
         if payload.bed_number > room["share_count"]:
             raise HTTPException(status_code=422, detail="That bed number exceeds this room's sharing capacity.")
         reserved = connection.execute(
@@ -5385,9 +5402,9 @@ def approve_registration_application(
             "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, emergency_contact_ciphertext, "
             "emergency_contact_relationship_ciphertext, "
             "aadhaar_ciphertext, purpose_of_stay_ciphertext, office_address_ciphertext, room_id, bed_number, "
-            "joining_date, payment_due_date, next_rent_charge_date, payment_status, amount_due_paise, "
+            "joining_date, payment_due_date, next_rent_charge_date, payment_status, amount_due_paise, monthly_rent_paise, "
             "whatsapp_opt_in, created_by, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 resident_id,
                 staff["owner_id"],
@@ -5405,12 +5422,18 @@ def approve_registration_application(
                 next_future_due_date(payment_due, datetime.now(ZoneInfo("Asia/Kolkata")).date()).isoformat(),
                 payload.payment_status,
                 amount_due_paise,
+                monthly_rent_override_paise,
                 application["whatsapp_opt_in"],
                 staff["id"],
                 now,
             ),
         )
-        initial_charge = amount_due_paise if payload.payment_status == "unpaid" else room["monthly_rent_paise"]
+        monthly_rent_paise = (
+            monthly_rent_override_paise
+            if monthly_rent_override_paise is not None
+            else room["monthly_rent_paise"]
+        )
+        initial_charge = amount_due_paise if payload.payment_status == "unpaid" else monthly_rent_paise
         if initial_charge > 0:
             _record_resident_account_entry(
                 connection,
@@ -5485,6 +5508,7 @@ def approve_registration_application(
                 "bed_number": payload.bed_number,
                 "payment_status": payload.payment_status,
                 "amount_due_paise": amount_due_paise,
+                "monthly_rent_paise": monthly_rent_paise,
                 "payment_due_date": payment_due.isoformat(),
                 "registration_application_id": application_id,
             },
@@ -5507,6 +5531,7 @@ async def create_resident(
     joining_date: str = Form(),
     payment_status: Literal["paid", "unpaid"] = Form(),
     amount_due: str = Form(default=""),
+    monthly_rent: str = Form(default=""),
     whatsapp_opt_in: bool = Form(default=False),
     person_photo: UploadFile | None = File(default=None),
     aadhaar_photo: UploadFile | None = File(default=None),
@@ -5533,6 +5558,7 @@ async def create_resident(
     joined = parse_date(joining_date, "joining date")
     payment_due = due_date_after_one_month(joined)
     amount_due_paise = amount_to_paise(amount_due) if payment_status == "unpaid" and amount_due.strip() else 0
+    requested_monthly_rent_paise = rent_to_paise(monthly_rent) if monthly_rent.strip() else None
     if payment_status == "paid" and amount_due.strip():
         raise HTTPException(status_code=422, detail="A paid resident cannot have an outstanding balance.")
 
@@ -5566,13 +5592,19 @@ async def create_resident(
                 raise HTTPException(status_code=409, detail="This room is reserved for a visit. Choose another room.")
             if bed_number > room_record["share_count"]:
                 raise HTTPException(status_code=422, detail="That bed number exceeds this room's sharing capacity.")
+            monthly_rent_override_paise = (
+                requested_monthly_rent_paise
+                if requested_monthly_rent_paise is not None
+                and requested_monthly_rent_paise != int(room_record["monthly_rent_paise"])
+                else None
+            )
             connection.execute(
                 "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, emergency_contact_ciphertext, "
                 "emergency_contact_relationship_ciphertext, "
                 "aadhaar_ciphertext, purpose_of_stay_ciphertext, office_address_ciphertext, room_id, bed_number, "
-                "joining_date, payment_due_date, next_rent_charge_date, payment_status, amount_due_paise, "
+                "joining_date, payment_due_date, next_rent_charge_date, payment_status, amount_due_paise, monthly_rent_paise, "
                 "whatsapp_opt_in, created_by, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     resident_id,
                     staff["owner_id"],
@@ -5590,12 +5622,18 @@ async def create_resident(
                     next_future_due_date(payment_due, datetime.now(ZoneInfo("Asia/Kolkata")).date()).isoformat(),
                     payment_status,
                     amount_due_paise,
+                    monthly_rent_override_paise,
                     int(whatsapp_opt_in),
                     staff["id"],
                     created_at,
                 ),
             )
-            initial_charge = amount_due_paise if payment_status == "unpaid" else room_record["monthly_rent_paise"]
+            monthly_rent_paise = (
+                monthly_rent_override_paise
+                if monthly_rent_override_paise is not None
+                else room_record["monthly_rent_paise"]
+            )
+            initial_charge = amount_due_paise if payment_status == "unpaid" else monthly_rent_paise
             if initial_charge > 0:
                 _record_resident_account_entry(
                     connection,
@@ -5648,6 +5686,7 @@ async def create_resident(
                     "bed_number": bed_number,
                     "payment_status": payment_status,
                     "amount_due_paise": amount_due_paise,
+                    "monthly_rent_paise": monthly_rent_paise,
                     "payment_due_date": payment_due.isoformat(),
                 },
             )

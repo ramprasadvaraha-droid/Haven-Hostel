@@ -12,6 +12,7 @@
   const roomChargesModal = $('#room-charges-modal');
   const roomSelect = $('#room-select');
   const bedSelect = $('#bed-select');
+  const monthlyRentInput = $('#monthly-rent');
   const joiningDate = $('#checkin-input');
   const paymentDate = $('#payment-date');
   const emergencyContactInput = $('#emergency-contact-input');
@@ -235,15 +236,26 @@
       ? bedNumbers.map(number => `<option value="${number}">Bed ${number}</option>`).join('')
       : '<option value="" disabled selected>No beds available</option>';
     bedSelect.disabled = !bedNumbers.length;
-    updateAmountDueFromRoom(room);
+    updateMonthlyRentFromRoom(room);
   }
 
-  function updateAmountDueFromRoom(room) {
+  function roomRateInputValue(room) {
+    return room?.monthly_rent_paise ? (room.monthly_rent_paise / 100).toFixed(2) : '';
+  }
+
+  function updateMonthlyRentFromRoom(room) {
+    if (monthlyRentInput.dataset.roomRateDefault === 'false') return;
+    monthlyRentInput.value = roomRateInputValue(room);
+    monthlyRentInput.dataset.roomRateDefault = 'true';
+    updateAmountDueFromRoom();
+  }
+
+  function updateAmountDueFromRoom() {
     const amountDue = $('#amount-due');
     if ($('#payment-status').value !== 'unpaid') return;
-    if (amountDue.dataset.rateDefault !== 'true' && amountDue.value) return;
-    amountDue.value = room?.monthly_rent_paise ? (room.monthly_rent_paise / 100).toFixed(2) : '';
-    amountDue.dataset.rateDefault = room?.monthly_rent_paise ? 'true' : 'false';
+    if (amountDue.dataset.rateDefault === 'false') return;
+    amountDue.value = monthlyRentInput.value;
+    amountDue.dataset.rateDefault = 'true';
   }
 
   function renderRooms() {
@@ -504,6 +516,7 @@
       ['Joining date', formatDate(resident.joining_date)],
       ['Next payment date', formatDate(resident.payment_due_date)],
       ['Payment status', resident.payment_status === 'paid' ? 'Paid' : 'Unpaid'],
+      ['Agreed monthly rent', `${formatCurrency(resident.monthly_rent_paise)} / month`],
       ['Outstanding balance', balance],
       ['WhatsApp updates', resident.whatsapp_opt_in ? 'Opted in' : 'Not opted in'],
       ['Checked out', resident.checked_out_at ? formatDate(resident.checked_out_at.slice(0, 10)) : 'Still staying'],
@@ -582,7 +595,7 @@
     if (!filtered.length) {
       return `<div class="table-empty">${searchValue.trim() ? 'No residents match your search.' : 'No active residents yet. Register a joiner to get started.'}</div>`;
     }
-    return `<div class="table-scroll"><table><thead><tr><th>Resident</th><th>Hostel / Floor / Room</th><th>Joining date</th><th>Next payment date</th><th>Payment</th><th>Documents</th><th>WhatsApp</th><th>Actions</th></tr></thead><tbody>${filtered.map(resident => `<tr><td><button class="resident-name-button" type="button" title="View full resident details" data-resident-details="${escapeHTML(resident.id)}">${escapeHTML(resident.name)}</button><div class="resident-contact">${escapeHTML(resident.mobile)}${resident.aadhaar_last4 ? ` · Aadhaar ending ${escapeHTML(resident.aadhaar_last4)}` : ''}</div>${resident.emergency_contact ? `<div class="resident-contact">Emergency: ${escapeHTML(resident.emergency_contact)}${resident.emergency_contact_relationship ? ` · ${escapeHTML(resident.emergency_contact_relationship)}` : ''}</div>` : ''}${resident.purpose_of_stay ? `<div class="resident-contact">Purpose: ${escapeHTML(resident.purpose_of_stay)}</div>` : ''}${resident.office_address ? `<div class="resident-contact">Workplace/college: ${escapeHTML(resident.office_address)}</div>` : ''}<div class="resident-contact">Rules accepted: ${resident.terms_accepted_at ? escapeHTML(formatDate(resident.terms_accepted_at.slice(0, 10))) : 'Not recorded'}</div></td><td><span class="room-pill">${escapeHTML(resident.room)} · Bed ${resident.bed_number}</span><div class="resident-contact">${escapeHTML(resident.hostel_name)} · ${floorLabel(resident.floor_number)}</div></td><td>${escapeHTML(formatDate(resident.joining_date))}</td><td>${escapeHTML(formatDate(resident.payment_due_date))}</td><td>${resident.payment_status === 'unpaid' ? `<span class="payment-unpaid">${resident.amount_due_paise > 0 ? `${escapeHTML(formatCurrency(resident.amount_due_paise))} due` : 'Balance not entered'}</span>` : '<span class="payment-paid">Paid</span>'}</td><td>${residentDocuments(resident)}</td><td><span class="resident-contact">${resident.whatsapp_opt_in ? 'Opted in' : 'Not opted in'}</span><button class="consent-toggle" type="button" data-whatsapp-consent="${escapeHTML(resident.id)}">${resident.whatsapp_opt_in ? 'Opt out' : 'Record opt-in'}</button></td><td><div class="payment-actions">${resident.payment_status === 'unpaid' ? `${resident.amount_due_paise === 0 ? `<button class="mark-paid-button" type="button" data-set-balance="${escapeHTML(resident.id)}">Set balance</button>` : `<button class="mark-paid-button" type="button" data-set-balance="${escapeHTML(resident.id)}">Edit balance</button><button class="whatsapp-button" type="button" data-whatsapp="${escapeHTML(resident.id)}">Send reminder</button>`}<button class="mark-paid-button" type="button" data-mark-paid="${escapeHTML(resident.id)}">Mark paid</button>` : ''}<button class="exit-button" type="button" data-checkout="${escapeHTML(resident.id)}">Check out</button></div></td></tr>`).join('')}</tbody></table></div>`;
+    return `<div class="table-scroll"><table><thead><tr><th>Resident</th><th>Hostel / Floor / Room</th><th>Joining date</th><th>Next payment date</th><th>Payment</th><th>Documents</th><th>WhatsApp</th><th>Actions</th></tr></thead><tbody>${filtered.map(resident => `<tr><td><button class="resident-name-button" type="button" title="View full resident details" data-resident-details="${escapeHTML(resident.id)}">${escapeHTML(resident.name)}</button><div class="resident-contact">${escapeHTML(resident.mobile)}${resident.aadhaar_last4 ? ` · Aadhaar ending ${escapeHTML(resident.aadhaar_last4)}` : ''}</div>${resident.emergency_contact ? `<div class="resident-contact">Emergency: ${escapeHTML(resident.emergency_contact)}${resident.emergency_contact_relationship ? ` · ${escapeHTML(resident.emergency_contact_relationship)}` : ''}</div>` : ''}${resident.purpose_of_stay ? `<div class="resident-contact">Purpose: ${escapeHTML(resident.purpose_of_stay)}</div>` : ''}${resident.office_address ? `<div class="resident-contact">Workplace/college: ${escapeHTML(resident.office_address)}</div>` : ''}<div class="resident-contact">Rules accepted: ${resident.terms_accepted_at ? escapeHTML(formatDate(resident.terms_accepted_at.slice(0, 10))) : 'Not recorded'}</div></td><td><span class="room-pill">${escapeHTML(resident.room)} · Bed ${resident.bed_number}</span><div class="resident-contact">${escapeHTML(resident.hostel_name)} · ${floorLabel(resident.floor_number)}</div><div class="resident-contact">${escapeHTML(formatCurrency(resident.monthly_rent_paise))}/month</div></td><td>${escapeHTML(formatDate(resident.joining_date))}</td><td>${escapeHTML(formatDate(resident.payment_due_date))}</td><td>${resident.payment_status === 'unpaid' ? `<span class="payment-unpaid">${resident.amount_due_paise > 0 ? `${escapeHTML(formatCurrency(resident.amount_due_paise))} due` : 'Balance not entered'}</span>` : '<span class="payment-paid">Paid</span>'}</td><td>${residentDocuments(resident)}</td><td><span class="resident-contact">${resident.whatsapp_opt_in ? 'Opted in' : 'Not opted in'}</span><button class="consent-toggle" type="button" data-whatsapp-consent="${escapeHTML(resident.id)}">${resident.whatsapp_opt_in ? 'Opt out' : 'Record opt-in'}</button></td><td><div class="payment-actions">${resident.payment_status === 'unpaid' ? `${resident.amount_due_paise === 0 ? `<button class="mark-paid-button" type="button" data-set-balance="${escapeHTML(resident.id)}">Set balance</button>` : `<button class="mark-paid-button" type="button" data-set-balance="${escapeHTML(resident.id)}">Edit balance</button><button class="whatsapp-button" type="button" data-whatsapp="${escapeHTML(resident.id)}">Send reminder</button>`}<button class="mark-paid-button" type="button" data-mark-paid="${escapeHTML(resident.id)}">Mark paid</button>` : ''}<button class="exit-button" type="button" data-checkout="${escapeHTML(resident.id)}">Check out</button></div></td></tr>`).join('')}</tbody></table></div>`;
   }
 
   function exitedResidentRows() {
@@ -1054,6 +1067,13 @@
       : '<div class="table-empty">No pending visits.</div>';
   }
 
+  function updateRegistrationAmountDue(form) {
+    const amountInput = form.querySelector('[data-registration-amount-due]');
+    if (form.querySelector('[data-registration-payment]').value !== 'unpaid') return;
+    if (amountInput.dataset.rateDefault === 'false') return;
+    amountInput.value = form.querySelector('[data-registration-monthly-rent]').value;
+  }
+
   function renderRegistrationWorkspace() {
     const workspace = state.registrations;
     const hostelSelect = $('#registration-hostel-select');
@@ -1093,9 +1113,10 @@
         const roomOptions = availableRooms.map(room => `<option value="${escapeHTML(room.id)}">${escapeHTML(room.hostel_name)} · Room ${escapeHTML(room.room_number)} · ${room.available_beds} bed${room.available_beds === 1 ? '' : 's'} available</option>`).join('');
         const firstRoom = availableRooms[0];
         const availableBeds = firstRoom ? firstRoom.beds.filter(bed => !bed.occupied && !bed.reserved) : [];
+        const firstMonthlyRent = roomRateInputValue(firstRoom);
         const submitted = formatDate(application.submitted_at.slice(0, 10));
         const approveForm = availableRooms.length
-          ? `<form data-registration-approval="${escapeHTML(application.id)}"><div class="registration-approval-grid"><div class="field"><label>Room</label><select name="room_id" data-registration-room required>${roomOptions}</select></div><div class="field"><label>Bed</label><select name="bed_number" data-registration-bed required>${availableBeds.map(bed => `<option value="${bed.number}">Bed ${bed.number}</option>`).join('')}</select></div><div class="field"><label>Joining date</label><input name="joining_date" type="date" value="${today}" required></div><div class="field"><label>Payment status</label><select name="payment_status" data-registration-payment required><option value="" selected disabled>Choose</option><option value="paid">Paid</option><option value="unpaid">Unpaid</option></select></div><div class="field" data-registration-amount-field hidden><label>Balance due (INR)</label><input name="amount_due" type="number" min="0.01" max="1000000" step="0.01"></div></div><div class="registration-actions"><button class="primary-button" type="submit">Approve and check in</button></div></form>`
+            ? `<form data-registration-approval="${escapeHTML(application.id)}"><div class="registration-approval-grid"><div class="field"><label>Room</label><select name="room_id" data-registration-room required>${roomOptions}</select></div><div class="field"><label>Bed</label><select name="bed_number" data-registration-bed required>${availableBeds.map(bed => `<option value="${bed.number}">Bed ${bed.number}</option>`).join('')}</select></div><div class="field"><label>Joining date</label><input name="joining_date" type="date" value="${today}" required></div><div class="field"><label>Agreed monthly rent (INR)</label><input name="monthly_rent" type="number" min="0" max="1000000" step="0.01" value="${escapeHTML(firstMonthlyRent)}" data-registration-monthly-rent data-room-rate-default="true"><div class="field-help">Starts with the room rate; change it for this resident's recurring price.</div></div><div class="field"><label>Payment status</label><select name="payment_status" data-registration-payment required><option value="" selected disabled>Choose</option><option value="paid">Paid</option><option value="unpaid">Unpaid</option></select></div><div class="field" data-registration-amount-field hidden><label>Balance due (INR)</label><input name="amount_due" type="number" min="0.01" max="1000000" step="0.01" data-registration-amount-due data-rate-default="true"><div class="field-help">Defaults from the agreed monthly rent; adjust to the actual outstanding balance.</div></div></div><div class="registration-actions"><button class="primary-button" type="submit">Approve and check in</button></div></form>`
           : '<div class="registration-status">Add an available bed in this hostel before approving and assigning a room.</div>';
         const termsAccepted = application.terms_accepted_at
           ? `Accepted ${escapeHTML(formatDate(application.terms_accepted_at.slice(0, 10)))} (${escapeHTML(application.terms_version)})`
@@ -1334,6 +1355,7 @@
     $('#resident-registration-shortcut').hidden = state.user?.role !== 'admin';
     const now = new Date();
     joiningDate.value = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+    updateMonthlyRentFromRoom(state.rooms.find(room => room.id === roomSelect.value));
     updatePaymentDate();
     joinModal.hidden = false;
     $('#resident-name-input').focus();
@@ -1346,7 +1368,8 @@
     updateJoinConditionalFields();
     $('#amount-due-field').hidden = true;
     $('#amount-due').required = false;
-    $('#amount-due').dataset.rateDefault = 'false';
+    $('#amount-due').dataset.rateDefault = 'true';
+    monthlyRentInput.dataset.roomRateDefault = 'true';
   }
 
   emergencyContactInput.addEventListener('input', updateJoinConditionalFields);
@@ -1539,6 +1562,7 @@
             joining_date: payload.get('joining_date'),
             payment_status: payload.get('payment_status'),
             amount_due: payload.get('payment_status') === 'unpaid' ? Number(payload.get('amount_due')) : 0,
+            monthly_rent: payload.get('monthly_rent') || null,
           }),
         });
         await refreshDashboard();
@@ -1890,13 +1914,17 @@
     const unpaid = event.target.value === 'unpaid';
     $('#amount-due-field').hidden = !unpaid;
     $('#amount-due').required = false;
-    if (unpaid) updateAmountDueFromRoom(state.rooms.find(room => room.id === roomSelect.value));
+    if (unpaid) updateAmountDueFromRoom();
     else {
       $('#amount-due').value = '';
       $('#amount-due').dataset.rateDefault = 'false';
     }
   });
   $('#registration-whatsapp').addEventListener('input', event => event.target.setCustomValidity(''));
+  monthlyRentInput.addEventListener('input', () => {
+    monthlyRentInput.dataset.roomRateDefault = 'false';
+    updateAmountDueFromRoom();
+  });
   $('#amount-due').addEventListener('input', () => { $('#amount-due').dataset.rateDefault = 'false'; });
   roomSelect.addEventListener('change', renderBedOptions);
   joiningDate.addEventListener('input', updatePaymentDate);
@@ -2055,6 +2083,14 @@
   });
   document.addEventListener('input', event => {
     if (event.target === platformOwnerPassword) updatePlatformPasswordRules();
+    if (event.target.matches('[data-registration-monthly-rent]')) {
+      const form = event.target.closest('[data-registration-approval]');
+      event.target.dataset.roomRateDefault = 'false';
+      updateRegistrationAmountDue(form);
+    }
+    if (event.target.matches('[data-registration-amount-due]')) {
+      event.target.dataset.rateDefault = 'false';
+    }
   });
   updatePlatformPasswordRules();
   document.addEventListener('change', event => {
@@ -2081,6 +2117,11 @@
         ? beds.map(bed => `<option value="${bed.number}">Bed ${bed.number}</option>`).join('')
         : '<option value="">No beds available</option>';
       bedSelect.disabled = !beds.length;
+      const monthlyRent = form.querySelector('[data-registration-monthly-rent]');
+      if (monthlyRent.dataset.roomRateDefault !== 'false') {
+        monthlyRent.value = roomRateInputValue(room);
+        updateRegistrationAmountDue(form);
+      }
     }
     if (event.target.matches('[data-registration-payment]')) {
       const form = event.target.closest('[data-registration-approval]');
@@ -2089,7 +2130,11 @@
       const unpaid = event.target.value === 'unpaid';
       amountField.hidden = !unpaid;
       amountInput.required = unpaid;
-      if (!unpaid) amountInput.value = '';
+      if (unpaid) updateRegistrationAmountDue(form);
+      else {
+        amountInput.value = '';
+        amountInput.dataset.rateDefault = 'true';
+      }
     }
   });
   document.addEventListener('click', async event => {

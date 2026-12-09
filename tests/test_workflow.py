@@ -245,7 +245,7 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
 
     assert response.status_code == 200
     assert 'href="/static/app.css?v=20261210-owner-onboarding"' in response.text
-    assert 'src="/static/app.js?v=20261210-owner-onboarding"' in response.text
+    assert 'src="/static/app.js?v=20261210-resident-monthly-rent"' in response.text
     assert 'id="landing-screen"' in response.text
     assert 'id="hostel-app"' in response.text
     assert 'id="platform-app"' in response.text
@@ -1221,9 +1221,11 @@ def test_annual_report_settings_and_download_include_filterable_month_sheets(log
 def test_monthly_rent_job_charges_due_residents_once_and_records_payment_ledger(logged_in_client):
     client, csrf = logged_in_client
     headers = {"X-CSRF-Token": csrf}
+    with database.transaction() as connection:
+        connection.execute("UPDATE rooms SET monthly_rent_paise = ? WHERE id = ?", (125050, "room-101"))
     created = client.post(
         "/api/residents",
-        data=resident_form(),
+        data=resident_form(monthly_rent="1250.50"),
         files=resident_uploads(),
         headers=headers,
     )
@@ -1261,6 +1263,42 @@ def test_monthly_rent_job_charges_due_residents_once_and_records_payment_ledger(
         ("payment", -125050),
         ("charge", 200000),
     ]
+
+
+def test_negotiated_resident_rent_is_used_for_future_monthly_charges(logged_in_client):
+    client, csrf = logged_in_client
+    with database.transaction() as connection:
+        connection.execute("UPDATE rooms SET monthly_rent_paise = ? WHERE id = ?", (750000, "room-101"))
+
+    created = client.post(
+        "/api/residents",
+        data=resident_form(payment_status="paid", amount_due="", monthly_rent="6500"),
+        files=resident_uploads(),
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert created.status_code == 201
+    resident_id = client.get("/api/dashboard").json()["residents"][0]["id"]
+    resident_data = client.get(f"/api/residents/{resident_id}").json()
+    assert resident_data["monthly_rent_paise"] == 650000
+
+    today = date.today()
+    with database.transaction() as connection:
+        connection.execute("UPDATE rooms SET monthly_rent_paise = ? WHERE id = ?", (800000, "room-101"))
+        connection.execute(
+            "UPDATE residents SET next_rent_charge_date = ? WHERE id = ?",
+            (today.isoformat(), resident_id),
+        )
+
+    result = main_module.post_due_monthly_rent(today)
+    assert result["charge_count"] == 1
+    assert result["total_charged_paise"] == 650000
+    with database.read_connection() as connection:
+        resident = connection.execute(
+            "SELECT amount_due_paise, monthly_rent_paise FROM residents WHERE id = ?",
+            (resident_id,),
+        ).fetchone()
+    assert resident["monthly_rent_paise"] == 650000
+    assert resident["amount_due_paise"] == 650000
 
 
 def test_existing_residents_begin_rent_charges_at_next_future_due_date(logged_in_client):
@@ -1849,6 +1887,7 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
         "bed_number": 3,
         "joining_date": "2026-11-13",
         "payment_status": "paid",
+        "monthly_rent": 7000,
     }
     invalid_approval = client.post(
         f"/api/registration-applications/{application['id']}/approve",
@@ -1872,6 +1911,7 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     assert resident["office_address"] == "45 College Road"
     assert resident["room"] == "101"
     assert resident["bed_number"] == 3
+    assert resident["monthly_rent_paise"] == 700000
     assert resident["whatsapp_opt_in"] is False
     assert resident["terms_accepted_at"] == application["terms_accepted_at"]
     assert [document["kind"] for document in resident["documents"]] == ["person_photo", "aadhaar_photo"]
