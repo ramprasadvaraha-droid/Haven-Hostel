@@ -19,6 +19,18 @@
           <section class="section"><div class="section-head"><div><h2 class="section-title">Registered clients</h2><div class="section-subtitle" id="platform-client-count">No clients yet</div><div class="field-help">Inactive after more than two months without a successful sign-in.</div></div><div class="platform-client-filter"><label for="platform-client-filter">Show</label><select class="platform-layout-select" id="platform-client-filter" aria-label="Filter registered clients by status"><option value="active">Active clients</option><option value="inactive">Inactive clients</option></select></div></div><div class="platform-client-list" id="platform-client-list"><div class="table-empty">No clients registered yet.</div></div></section>
           <section class="section"><div class="section-head"><div><h2 class="section-title">Record subscription payment</h2><div class="section-subtitle">Add a client invoice to the pending list.</div></div></div><form class="platform-form-body" id="platform-subscription-form"><div class="field"><label for="subscription-owner">Client</label><select class="platform-layout-select" id="subscription-owner" name="owner_id" required></select></div><div class="field"><label for="subscription-period">Billing period</label><input id="subscription-period" name="billing_period" type="month" required></div><div class="field"><label for="subscription-amount">Subscription amount (INR)</label><input id="subscription-amount" name="amount" type="number" min="0.01" max="1000000" step="0.01" required></div><div class="field"><label for="subscription-due-date">Due date</label><input id="subscription-due-date" name="due_date" type="date" required></div><button class="primary-button" type="submit">Record pending payment</button></form></section>
         </div>
+        <section class="section" id="marketing-referral-section">
+          <div class="section-head">
+            <div><h2 class="section-title">Influencer referral codes</h2><div class="section-subtitle">Create unique codes for social influencers and track owner signups.</div></div>
+          </div>
+          <form class="platform-form-body marketing-referral-form" id="marketing-referral-form">
+            <div class="field"><label for="marketing-influencer-name">Influencer name or handle</label><input id="marketing-influencer-name" name="influencer_name" required minlength="2" maxlength="100" placeholder="e.g. @campuscreator"></div>
+            <div class="field"><label for="marketing-referral-code">Custom code <span class="field-help-inline">Optional</span></label><input id="marketing-referral-code" name="code" maxlength="40" pattern="[A-Za-z0-9_-]{4,40}" placeholder="Leave blank to generate"></div>
+            <button class="primary-button" type="submit">Create referral code</button>
+          </form>
+          <p class="field-help marketing-referral-status" id="marketing-referral-status" role="status" hidden></p>
+          <div class="platform-client-list" id="marketing-referral-list"><div class="table-empty">No influencer codes created yet.</div></div>
+        </section>
         <section class="section"><div class="section-head"><div><h2 class="section-title">Client subscriptions</h2><div class="section-subtitle" id="subscription-count">No subscription payments</div></div></div><div class="platform-client-list" id="platform-subscription-list"><div class="table-empty">No subscription payments recorded yet.</div></div></section>
       </section>
     </main>

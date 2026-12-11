@@ -142,6 +142,8 @@
     state.user = user;
     landingScreen.hidden = true;
     $('#staff-identity').textContent = `${user.username} · ${user.role}`;
+    $('#owner-referral-card').hidden = user.role !== 'admin';
+    $('#owner-referral-code').textContent = user.owner_referral_code || '';
     const layoutLocked = ownerLayoutNeedsSetup();
     document.querySelectorAll('.nav-button').forEach(button => {
       const ownerOnly = button.dataset.view === 'qr' || button.hasAttribute('data-admin-only');
@@ -1226,6 +1228,10 @@
     $('#platform-client-list').innerHTML = visibleClients.length
       ? `<table><thead><tr><th>Client name</th><th>Hostel name</th><th>Mobile number</th><th>Location</th><th>Registered on</th><th title="Y.M notation: 0.1 is 1 month; 0.12 is 12 months; 1.1 is 13 months.">Age (Y.M)</th></tr></thead><tbody>${visibleClients.map(client => `<tr><td class="resident-name" data-label="Client name"><span class="platform-client-value">${escapeHTML(client.client_name || client.owner_username)}</span></td><td data-label="Hostel name"><span class="platform-client-value">${escapeHTML(client.hostel_name)}</span></td><td data-label="Mobile number"><span class="platform-client-value">${escapeHTML(client.owner_mobile || '—')}</span></td><td data-label="Location"><span class="platform-client-value">${escapeHTML(client.location || '—')}</span></td><td data-label="Registered on"><span class="platform-client-value">${escapeHTML(formatDate(client.registered_on))}</span></td><td data-label="Age (Y.M)"><span class="platform-client-value">${escapeHTML(client.age)}</span></td></tr>`).join('')}</tbody></table>`
       : `<div class="table-empty">${clientFilter === 'active' ? 'No active clients registered yet.' : 'No inactive clients. Clients move here after more than two months without a successful sign-in.'}</div>`;
+    const referralCodes = state.platform.marketing_referral_codes || [];
+    $('#marketing-referral-list').innerHTML = referralCodes.length
+      ? `<table><thead><tr><th>Influencer</th><th>Referral code</th><th>Owner signups</th><th>Status</th><th>Actions</th></tr></thead><tbody>${referralCodes.map(referral => `<tr><td data-label="Influencer"><span class="platform-client-value">${escapeHTML(referral.influencer_name)}</span></td><td data-label="Referral code"><span class="platform-client-value marketing-referral-code">${escapeHTML(referral.code)}</span></td><td data-label="Owner signups"><span class="platform-client-value">${referral.signup_count}</span></td><td data-label="Status"><span class="platform-client-value ${referral.active ? 'payment-paid' : 'payment-unpaid'}">${referral.active ? 'Active' : 'Inactive'}</span></td><td data-label="Actions"><div class="marketing-referral-actions"><button type="button" data-copy-referral="${escapeHTML(referral.id)}" data-code="${escapeHTML(referral.code)}">Copy</button>${referral.active ? `<button type="button" data-deactivate-referral="${escapeHTML(referral.id)}">Deactivate</button>` : ''}</div></td></tr>`).join('')}</tbody></table>`
+      : '<div class="table-empty">No influencer codes created yet.</div>';
     $('#subscription-count').textContent = `${state.platform.subscriptions.length} subscription payment${state.platform.subscriptions.length === 1 ? '' : 's'}`;
     $('#platform-subscription-list').innerHTML = state.platform.subscriptions.length
       ? `<table><thead><tr><th>Client</th><th>Period</th><th>Amount</th><th>Due</th><th>Status</th><th></th></tr></thead><tbody>${state.platform.subscriptions.map(subscription => `<tr><td class="resident-name" data-label="Client"><span class="platform-client-value">${escapeHTML(subscription.client_name || subscription.owner_username)}</span></td><td data-label="Period"><span class="platform-client-value">${escapeHTML(subscription.billing_period)}</span></td><td data-label="Amount"><span class="platform-client-value">${escapeHTML(formatCurrency(subscription.amount_paise))}</span></td><td data-label="Due"><span class="platform-client-value">${escapeHTML(formatDate(subscription.due_date))}</span></td><td data-label="Status"><span class="platform-client-value"><span class="${subscription.status === 'received' ? 'payment-paid' : 'payment-unpaid'}">${subscription.status === 'received' ? 'Received' : 'Pending'}</span></span></td><td data-label="Action">${subscription.status === 'pending' ? `<button class="mark-paid-button" type="button" data-subscription-received="${escapeHTML(subscription.id)}">Mark received</button>` : ''}</td></tr>`).join('')}</tbody></table>`
@@ -1679,7 +1685,7 @@
       event.preventDefault();
       const submit = form.querySelector('button[type="submit"]');
       const payload = new FormData(form);
-      const charges = [...form.querySelectorAll('[data-share-count]')]
+      const charges = [...form.querySelectorAll('input[data-share-count]')]
         .filter(input => String(payload.get(input.name)).trim() !== '')
         .map(input => ({
           floor_type: input.dataset.floorType,
@@ -1729,6 +1735,34 @@
         showToast(error.message);
       } finally {
         submit.disabled = !state.platform?.owners.length;
+      }
+      return;
+    }
+
+    if (form.id === 'marketing-referral-form') {
+      event.preventDefault();
+      const submit = form.querySelector('button[type="submit"]');
+      const status = $('#marketing-referral-status');
+      submit.disabled = true;
+      status.hidden = true;
+      try {
+        const payload = new FormData(form);
+        const created = await apiRequest('/api/platform/referral-codes', {
+          method: 'POST',
+          body: JSON.stringify({
+            influencer_name: payload.get('influencer_name'),
+            code: payload.get('code') || null,
+          }),
+        });
+        form.reset();
+        await refreshPlatformDashboard();
+        status.textContent = `Created ${created.code} for ${created.influencer_name}.`;
+        status.hidden = false;
+      } catch (error) {
+        status.textContent = error.message;
+        status.hidden = false;
+      } finally {
+        submit.disabled = false;
       }
       return;
     }
@@ -2138,6 +2172,45 @@
     }
   });
   document.addEventListener('click', async event => {
+    const copyReferralButton = event.target.closest('[data-copy-referral]');
+    if (copyReferralButton) {
+      const status = $('#marketing-referral-status');
+      try {
+        await navigator.clipboard.writeText(copyReferralButton.dataset.code);
+        status.textContent = `Copied ${copyReferralButton.dataset.code}.`;
+      } catch {
+        status.textContent = `Copy failed. Select ${copyReferralButton.dataset.code} and copy it manually.`;
+      }
+      status.hidden = false;
+    }
+
+    const deactivateReferralButton = event.target.closest('[data-deactivate-referral]');
+    if (deactivateReferralButton) {
+      if (!window.confirm('Deactivate this influencer referral code? It will no longer work for new signups.')) return;
+      try {
+        await apiRequest(
+          `/api/platform/referral-codes/${encodeURIComponent(deactivateReferralButton.dataset.deactivateReferral)}/deactivate`,
+          { method: 'POST', body: JSON.stringify({}) },
+        );
+        await refreshPlatformDashboard();
+        $('#marketing-referral-status').textContent = 'Referral code deactivated.';
+        $('#marketing-referral-status').hidden = false;
+      } catch (error) {
+        showToast(error.message);
+      }
+    }
+
+    if (event.target.closest('#copy-owner-referral-code')) {
+      const code = $('#owner-referral-code').textContent;
+      const status = $('#owner-referral-copy-status');
+      try {
+        await navigator.clipboard.writeText(code);
+        status.textContent = 'Referral code copied.';
+      } catch {
+        status.textContent = 'Copy failed. Select the code and copy it manually.';
+      }
+    }
+
     const editRoomNumberButton = event.target.closest('[data-edit-room-number]');
     if (editRoomNumberButton) {
       const tile = editRoomNumberButton.closest('.room-structure-tile');
@@ -2442,9 +2515,21 @@
         }
         const imageBlob = await response.blob();
         const image = $('#qr-image');
-        if (image.dataset.objectUrl) URL.revokeObjectURL(image.dataset.objectUrl);
-        image.dataset.objectUrl = URL.createObjectURL(imageBlob);
-        image.src = image.dataset.objectUrl;
+        const imageDataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.addEventListener('load', () => {
+            if (typeof reader.result !== 'string') {
+              reject(new Error('Could not read the generated QR code.'));
+              return;
+            }
+            resolve(reader.result);
+          }, { once: true });
+          reader.addEventListener('error', () => {
+            reject(reader.error || new Error('Could not read the generated QR code.'));
+          }, { once: true });
+          reader.readAsDataURL(imageBlob);
+        });
+        image.src = imageDataUrl;
         $('#qr-hostel-name').textContent = hostel.name;
         $('#qr-download').href = `${imageUrl}?download=true`;
         $('#qr-empty').hidden = true;

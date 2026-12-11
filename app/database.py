@@ -1,8 +1,10 @@
 import json
 import os
 import re
+import secrets
 import sqlite3
 import uuid
+from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timezone
 from typing import Any, Iterator
@@ -10,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from app import config
 from app.accounting import next_future_due_date
+from app.security import decrypt_text, hash_address
 
 
 SCHEMA = """
@@ -19,7 +22,11 @@ CREATE TABLE IF NOT EXISTS staff (
     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
     client_name_ciphertext TEXT,
     email_ciphertext TEXT,
+    email_hash TEXT,
     email_verified_at TEXT,
+    referral_code TEXT,
+    owner_referral_code TEXT,
+    referred_by_owner_id TEXT REFERENCES staff(id),
     password_reset_required INTEGER NOT NULL DEFAULT 0 CHECK (password_reset_required IN (0, 1)),
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('admin', 'warden')),
@@ -57,6 +64,16 @@ CREATE TABLE IF NOT EXISTS platform_password_resets (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS platform_password_reset_account ON platform_password_resets(account_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS marketing_referral_codes (
+    id TEXT PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    influencer_name TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    created_by TEXT NOT NULL REFERENCES platform_accounts(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS marketing_referral_code_active ON marketing_referral_codes(active, created_at DESC);
 CREATE TABLE IF NOT EXISTS staff_email_verifications (
     id TEXT PRIMARY KEY,
     staff_id TEXT NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
@@ -456,6 +473,59 @@ def transaction() -> Iterator[sqlite3.Connection | PostgresConnection]:
         raise
     finally:
         connection.close()
+
+
+def _backfill_staff_email_hashes(connection: Any) -> None:
+    email_rows = connection.execute(
+        "SELECT id, email_ciphertext FROM staff WHERE email_ciphertext IS NOT NULL AND email_hash IS NULL"
+    ).fetchall()
+    hashed_emails = [
+        (
+            row["id"],
+            hash_address(f"owner-email:{decrypt_text(row['email_ciphertext']).strip().casefold()}"),
+        )
+        for row in email_rows
+    ]
+    counts = Counter(email_hash for _, email_hash in hashed_emails)
+    for staff_id, email_hash in hashed_emails:
+        if counts[email_hash] == 1:
+            connection.execute(
+                "UPDATE staff SET email_hash = ? WHERE id = ?",
+                (email_hash, staff_id),
+            )
+
+
+def new_owner_referral_code(connection: Any) -> str:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    for _ in range(25):
+        code = f"HAVEN-{''.join(secrets.choice(alphabet) for _ in range(10))}"
+        if not connection.execute(
+            "SELECT 1 FROM staff WHERE owner_referral_code = ?",
+            (code,),
+        ).fetchone():
+            return code
+    raise RuntimeError("Could not generate a unique owner referral code.")
+
+
+def get_or_create_owner_referral_code(connection: Any, owner_id: str) -> str:
+    owner = connection.execute(
+        "SELECT owner_referral_code FROM staff WHERE id = ? AND role = 'admin'",
+        (owner_id,),
+    ).fetchone()
+    if not owner:
+        raise LookupError("Owner account not found while assigning its referral code.")
+    if owner["owner_referral_code"]:
+        return owner["owner_referral_code"]
+    code = new_owner_referral_code(connection)
+    connection.execute(
+        "UPDATE staff SET owner_referral_code = ? WHERE id = ? AND owner_referral_code IS NULL",
+        (code, owner_id),
+    )
+    saved = connection.execute(
+        "SELECT owner_referral_code FROM staff WHERE id = ?",
+        (owner_id,),
+    ).fetchone()
+    return saved["owner_referral_code"]
 
 
 def _migrate_accounting_history(connection) -> None:
@@ -887,6 +957,72 @@ def initialize_database() -> None:
                 )
                 connection.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (26, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            migration_twenty_seven = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 27"
+            ).fetchone()
+            if not migration_twenty_seven:
+                connection.execute("ALTER TABLE staff ADD COLUMN IF NOT EXISTS email_hash TEXT")
+                connection.execute("ALTER TABLE staff ADD COLUMN IF NOT EXISTS referral_code TEXT")
+                _backfill_staff_email_hashes(connection)
+                connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS staff_email_hash "
+                    "ON staff(email_hash) WHERE email_hash IS NOT NULL"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (27, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            migration_twenty_eight = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 28"
+            ).fetchone()
+            if not migration_twenty_eight:
+                connection.execute("ALTER TABLE staff ADD COLUMN IF NOT EXISTS owner_referral_code TEXT")
+                connection.execute(
+                    "ALTER TABLE staff ADD COLUMN IF NOT EXISTS referred_by_owner_id TEXT REFERENCES staff(id)"
+                )
+                owners = connection.execute(
+                    "SELECT id FROM staff WHERE role = 'admin' AND owner_referral_code IS NULL"
+                ).fetchall()
+                for owner in owners:
+                    connection.execute(
+                        "UPDATE staff SET owner_referral_code = ? WHERE id = ?",
+                        (new_owner_referral_code(connection), owner["id"]),
+                    )
+                connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS staff_owner_referral_code "
+                    "ON staff(owner_referral_code) WHERE owner_referral_code IS NOT NULL"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (28, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            migration_twenty_nine = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 29"
+            ).fetchone()
+            if not migration_twenty_nine:
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS marketing_referral_codes ("
+                    "id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, influencer_name TEXT NOT NULL, "
+                    "active BOOLEAN NOT NULL DEFAULT TRUE CHECK (active IN (TRUE, FALSE)), "
+                    "created_by TEXT NOT NULL REFERENCES platform_accounts(id), "
+                    "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS marketing_referral_code_unique "
+                    "ON marketing_referral_codes(code)"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS marketing_referral_code_active "
+                    "ON marketing_referral_codes(active, created_at DESC)"
+                )
+                connection.execute(
+                    "ALTER TABLE staff ADD COLUMN IF NOT EXISTS marketing_referral_code_id TEXT "
+                    "REFERENCES marketing_referral_codes(id)"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (29, ?) ON CONFLICT DO NOTHING",
                     (now,),
                 )
         return
@@ -1499,6 +1635,82 @@ def initialize_database() -> None:
                     )
                 connection.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (26, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            migration_twenty_seven = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 27"
+            ).fetchone()
+            if not migration_twenty_seven:
+                staff_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(staff)").fetchall()
+                }
+                if "email_hash" not in staff_columns:
+                    connection.execute("ALTER TABLE staff ADD COLUMN email_hash TEXT")
+                if "referral_code" not in staff_columns:
+                    connection.execute("ALTER TABLE staff ADD COLUMN referral_code TEXT")
+                _backfill_staff_email_hashes(connection)
+                connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS staff_email_hash "
+                    "ON staff(email_hash) WHERE email_hash IS NOT NULL"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (27, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            migration_twenty_eight = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 28"
+            ).fetchone()
+            if not migration_twenty_eight:
+                staff_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(staff)").fetchall()
+                }
+                if "owner_referral_code" not in staff_columns:
+                    connection.execute("ALTER TABLE staff ADD COLUMN owner_referral_code TEXT")
+                if "referred_by_owner_id" not in staff_columns:
+                    connection.execute(
+                        "ALTER TABLE staff ADD COLUMN referred_by_owner_id TEXT REFERENCES staff(id)"
+                    )
+                owners = connection.execute(
+                    "SELECT id FROM staff WHERE role = 'admin' AND owner_referral_code IS NULL"
+                ).fetchall()
+                for owner in owners:
+                    connection.execute(
+                        "UPDATE staff SET owner_referral_code = ? WHERE id = ?",
+                        (new_owner_referral_code(connection), owner["id"]),
+                    )
+                connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS staff_owner_referral_code "
+                    "ON staff(owner_referral_code) WHERE owner_referral_code IS NOT NULL"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (28, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            migration_twenty_nine = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 29"
+            ).fetchone()
+            if not migration_twenty_nine:
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS marketing_referral_codes ("
+                    "id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE COLLATE NOCASE, "
+                    "influencer_name TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1 "
+                    "CHECK (active IN (0, 1)), created_by TEXT NOT NULL REFERENCES platform_accounts(id), "
+                    "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                )
+                staff_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(staff)").fetchall()
+                }
+                if "marketing_referral_code_id" not in staff_columns:
+                    connection.execute(
+                        "ALTER TABLE staff ADD COLUMN marketing_referral_code_id TEXT "
+                        "REFERENCES marketing_referral_codes(id)"
+                    )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS marketing_referral_code_active "
+                    "ON marketing_referral_codes(active, created_at DESC)"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (29, ?)",
                     (datetime.now(timezone.utc).isoformat(),),
                 )
             connection.execute(

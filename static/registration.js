@@ -3,7 +3,6 @@
   const message = document.querySelector('#registration-message');
   const submit = form.querySelector('button[type="submit"]');
   const token = window.location.pathname.split('/').pop();
-  const previewUrls = new Map();
   const emergencyContact = form.querySelector('[name="emergency_contact"]');
   const emergencyRelationship = form.querySelector('[name="emergency_contact_relationship"]');
   const emergencyRelationshipField = form.querySelector('#emergency-relationship-field');
@@ -23,9 +22,6 @@
   }
 
   function clearPhotoPreview(input, preview) {
-    const previousUrl = previewUrls.get(input.id);
-    if (previousUrl) URL.revokeObjectURL(previousUrl);
-    previewUrls.delete(input.id);
     preview.querySelector('img').removeAttribute('src');
     preview.hidden = true;
   }
@@ -36,10 +32,18 @@
       clearPhotoPreview(input, preview);
       const file = input.files[0];
       if (!file || !['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) return;
-      const previewUrl = URL.createObjectURL(file);
-      previewUrls.set(input.id, previewUrl);
-      preview.querySelector('img').src = previewUrl;
-      preview.hidden = false;
+      const reader = new FileReader();
+      reader.addEventListener('load', () => {
+        if (input.files[0] !== file || typeof reader.result !== 'string') return;
+        preview.querySelector('img').src = reader.result;
+        preview.hidden = false;
+      }, { once: true });
+      reader.addEventListener('error', () => {
+        if (input.files[0] === file) {
+          showMessage(`Could not preview ${input.labels[0].textContent}.`, true);
+        }
+      }, { once: true });
+      reader.readAsDataURL(file);
     });
   }
 
@@ -105,7 +109,6 @@
     }
   });
 
-  window.addEventListener('beforeunload', clearPhotoPreviews);
   updateConditionalFields();
   loadInvitation();
 })();

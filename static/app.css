@@ -79,6 +79,14 @@
     .platform-step-actions .secondary-button { min-height: 42px; padding: 0 14px; border: 1px solid var(--line); border-radius: 5px; color: #405047; background: white; font-size: 11px; font-weight: 700; }
     .platform-form-body { padding: 16px; display: grid; gap: 12px; }
     .platform-form-body input, .platform-layout-select { width: 100%; height: 38px; padding: 0 9px; border: 1px solid #dfe2da; border-radius: 5px; background: white; font-size: 11px; }
+    .marketing-referral-form { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; }
+    .marketing-referral-form .primary-button { min-height: 38px; }
+    .marketing-referral-status { padding: 0 16px 14px; }
+    .marketing-referral-code { font-size: 12px; font-weight: 800; letter-spacing: .05em; }
+    .marketing-referral-actions { display: flex; align-items: center; gap: 8px; }
+    .marketing-referral-actions button { min-height: 32px; padding: 0 10px; border: 1px solid var(--line); border-radius: 5px; color: var(--green-dark); background: #fff; font-size: 10px; font-weight: 700; cursor: pointer; }
+    .marketing-referral-actions button:hover { background: #edf3ed; }
+    .marketing-referral-actions button[data-deactivate-referral]:hover { color: #8e3527; background: #fff0ed; }
     .password-rules { margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 10px; color: var(--muted); font-size: 10px; list-style: none; }
     .password-rules li { display: flex; align-items: center; gap: 6px; }
     .password-rules li::before { width: 7px; height: 7px; flex: 0 0 7px; border: 1px solid currentColor; border-radius: 50%; content: ""; }
@@ -93,6 +101,7 @@
     .platform-client-list td { vertical-align: middle; }
     .platform-layout-select { max-width: 320px; }
     @media (max-width: 650px) {
+      .marketing-referral-form { grid-template-columns: 1fr; }
       .platform-client-filter { width: 100%; justify-content: space-between; }
       .platform-client-filter .platform-layout-select { flex: 1; }
       .platform-client-list { overflow: visible; }
@@ -280,6 +289,12 @@
     .content-grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(260px, .8fr); align-items: start; gap: 20px; }
     .section { min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--white); }
     .section-head { min-height: 66px; padding: 16px 19px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--line); }
+    .owner-referral-card { margin-top: 12px; padding: 18px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 14px; }
+    .owner-referral-card .eyebrow { margin: 0 0 6px; }
+    .owner-referral-card .section-subtitle { max-width: 420px; line-height: 1.5; }
+    .owner-referral-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
+    .owner-referral-actions code { padding: 10px 12px; border: 1px dashed #9aae9c; border-radius: 5px; color: #234832; background: #f3f7f2; font-size: 13px; font-weight: 800; letter-spacing: .08em; }
+    .owner-referral-card .field-help { flex-basis: 100%; margin: -7px 0 0; }
     .broadcast-status { padding: 14px 14px 0; line-height: 1.5; }
     .page-view > .section + .section,
     .page-view > .section + details.section,

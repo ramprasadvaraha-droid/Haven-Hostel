@@ -22,13 +22,14 @@
       <h1 id="auth-title">Welcome back.</h1>
       <p class="auth-copy">Sign in to manage residents, rooms, and payments.</p>
       <form id="owner-sign-in-form">
-        <div class="auth-field"><label for="owner-username">Username</label><input id="owner-username" name="username" autocomplete="username" required maxlength="40"></div>
+        <div class="auth-field"><label for="owner-username">Email address or username</label><input id="owner-username" name="username" autocomplete="username" required maxlength="254"></div>
         <div class="auth-field"><label for="owner-password">Password</label><input id="owner-password" name="password" type="password" autocomplete="current-password" required maxlength="200"></div>
         <p class="auth-message" id="owner-sign-in-message" role="alert" hidden></p>
         <button class="auth-button" type="submit">Sign in</button>
       </form>
       <p class="auth-footnote"><a href="/owner/forgot-password">Forgot your owner password?</a></p>
       <nav class="auth-links" aria-label="Owner sign-in links">
+        <a href="/owner/sign-up">Create an owner account</a>
         <a href="/owner/setup">First-time setup</a>
         <a href="/">Back to Haven Hostel</a>
       </nav>

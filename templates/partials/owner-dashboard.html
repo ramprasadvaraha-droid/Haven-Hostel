@@ -42,6 +42,18 @@
           <button class="stat stat-link" type="button" data-goto="residents"><div class="stat-label">Payments due</div><div class="stat-value" id="stat-pending-count">0</div><div class="stat-meta" id="stat-outstanding-text">₹0 outstanding</div></button>
           <button class="stat stat-link" type="button" data-goto="residents"><div class="stat-label">Payments received</div><div class="stat-value stat-accent" id="stat-paid-count">0</div><div class="stat-meta" id="stat-paid-text">₹0 received this month</div></button>
         </div>
+        <section class="section owner-referral-card" id="owner-referral-card" aria-labelledby="owner-referral-title" hidden>
+          <div>
+            <p class="eyebrow">Invite another hostel owner</p>
+            <h2 class="section-title" id="owner-referral-title">Your referral code</h2>
+            <p class="section-subtitle">Share this unique code so a new owner can enter it during signup.</p>
+          </div>
+          <div class="owner-referral-actions">
+            <code id="owner-referral-code"></code>
+            <button class="secondary-button" id="copy-owner-referral-code" type="button">Copy code</button>
+          </div>
+          <p class="field-help" id="owner-referral-copy-status" role="status" aria-live="polite"></p>
+        </section>
         <div class="overview-insights">
           <section class="section occupancy-panel" aria-labelledby="occupancy-title">
             <div class="section-head">

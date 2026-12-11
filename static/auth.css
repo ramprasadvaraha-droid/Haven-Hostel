@@ -120,6 +120,13 @@ body {
 }
 .auth-button:hover { background: var(--auth-green-dark); }
 .auth-button:disabled { opacity: .65; cursor: wait; }
+.auth-button-secondary {
+  margin-top: 10px;
+  border: 1px solid var(--auth-line);
+  color: var(--auth-green-dark);
+  background: #fff;
+}
+.auth-button-secondary:hover { color: #fff; }
 .auth-message {
   margin: 14px 0 0;
   padding: 10px 11px;

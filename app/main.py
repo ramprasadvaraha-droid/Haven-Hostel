@@ -19,7 +19,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from email.message import EmailMessage
 from email.utils import parseaddr
 from io import BytesIO
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -79,7 +79,7 @@ MAX_IMAGE_PIXELS = 12_000_000
 
 
 class LoginRequest(BaseModel):
-    username: str = Field(min_length=3, max_length=40)
+    username: str = Field(min_length=3, max_length=254)
     password: str = Field(min_length=1, max_length=200)
 
 
@@ -122,33 +122,68 @@ class PlatformPasswordResetConfirmRequest(StrongPasswordRequest):
     code: str = Field(min_length=8, max_length=8, pattern=r"^[0-9]{8}$")
 
 
+def _normalize_owner_email(email: str) -> str:
+    normalized = email.strip()
+    if not re.fullmatch(
+        r"[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?"
+        r"(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+",
+        normalized,
+        flags=re.IGNORECASE,
+    ):
+        raise ValueError("Enter a valid email address.")
+    return normalized.casefold()
+
+
 class OwnerEmailVerificationRequest(BaseModel):
     email: str = Field(min_length=5, max_length=254)
 
     @field_validator("email")
     @classmethod
     def validate_email_address(cls, email: str) -> str:
-        normalized = email.strip()
-        if not re.fullmatch(
-            r"[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?"
-            r"(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+",
-            normalized,
-            flags=re.IGNORECASE,
-        ):
-            raise ValueError("Enter a valid email address.")
-        return normalized.casefold()
+        return _normalize_owner_email(email)
 
 
 class OwnerEmailVerificationCodeRequest(BaseModel):
     code: str = Field(min_length=8, max_length=8, pattern=r"^[0-9]{8}$")
 
 
+class OwnerSignupRequest(StrongPasswordRequest):
+    owner_name: str = Field(min_length=2, max_length=100)
+    hostel_name: str = Field(min_length=2, max_length=100)
+    mobile: str = Field(min_length=10, max_length=20, pattern=r"^\+?[0-9\s().-]{10,20}$")
+    email: str = Field(min_length=5, max_length=254)
+    referral_code: str | None = Field(default=None, max_length=40)
+
+    @field_validator("owner_name", "hostel_name")
+    @classmethod
+    def clean_required_names(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("This field cannot be blank.")
+        return normalized
+
+    @field_validator("email")
+    @classmethod
+    def clean_signup_email(cls, email: str) -> str:
+        return _normalize_owner_email(email)
+
+    @field_validator("referral_code")
+    @classmethod
+    def clean_referral_code(cls, referral_code: str | None) -> str | None:
+        normalized = referral_code.strip() if referral_code else ""
+        return normalized.upper() or None
+
+
+class OwnerSignupConfirmRequest(OwnerEmailVerificationRequest):
+    code: str = Field(min_length=8, max_length=8, pattern=r"^[0-9]{8}$")
+
+
 class OwnerPasswordResetCodeRequest(BaseModel):
-    username: str = Field(min_length=3, max_length=40)
+    username: str = Field(min_length=3, max_length=254)
 
 
 class OwnerPasswordResetConfirmRequest(StrongPasswordRequest):
-    username: str = Field(min_length=3, max_length=40)
+    username: str = Field(min_length=3, max_length=254)
     code: str = Field(min_length=8, max_length=8, pattern=r"^[0-9]{8}$")
 
 
@@ -179,6 +214,27 @@ class PlatformClientRequest(StrongPasswordRequest):
     @classmethod
     def clean_optional_location(cls, location: str | None) -> str | None:
         return location.strip() or None if location else None
+
+
+class MarketingReferralCodeRequest(BaseModel):
+    influencer_name: str = Field(min_length=2, max_length=100)
+    code: str | None = Field(default=None, max_length=40)
+
+    @field_validator("influencer_name")
+    @classmethod
+    def clean_influencer_name(cls, influencer_name: str) -> str:
+        normalized = influencer_name.strip()
+        if not normalized:
+            raise ValueError("Enter the influencer name or handle.")
+        return normalized
+
+    @field_validator("code")
+    @classmethod
+    def clean_marketing_code(cls, code: str | None) -> str | None:
+        normalized = code.strip().upper() if code else ""
+        if normalized and not re.fullmatch(r"[A-Z0-9_-]{4,40}", normalized):
+            raise ValueError("Use 4–40 letters, numbers, hyphens, or underscores.")
+        return normalized or None
 
 
 class PlatformHostelRequest(BaseModel):
@@ -460,6 +516,12 @@ def owner_sign_in_page() -> FileResponse:
     return _auth_page("owner-sign-in.html")
 
 
+@app.get("/owner/sign-up")
+@app.get("/api/pages/owner/sign-up", include_in_schema=False)
+def owner_sign_up_page() -> FileResponse:
+    return _auth_page("owner-sign-up.html")
+
+
 @app.get("/owner/verify-email")
 @app.get("/api/pages/owner/verify-email", include_in_schema=False)
 def owner_verify_email_page() -> FileResponse:
@@ -695,9 +757,17 @@ def setup_admin(payload: InitialAdminRequest, request: Request, response: Respon
             if account_count:
                 raise HTTPException(status_code=409, detail="Initial setup is already complete. Sign in instead.")
             connection.execute(
-                "INSERT INTO staff (id, owner_id, username, password_hash, role, created_at) "
-                "VALUES (?, ?, ?, ?, 'admin', ?)",
-                (staff_id, staff_id, payload.username, password_hash, now.isoformat()),
+                "INSERT INTO staff "
+                "(id, owner_id, username, owner_referral_code, password_hash, role, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'admin', ?)",
+                (
+                    staff_id,
+                    staff_id,
+                    payload.username,
+                    database.new_owner_referral_code(connection),
+                    password_hash,
+                    now.isoformat(),
+                ),
             )
             database.write_audit(
                 connection,
@@ -1185,6 +1255,22 @@ def send_owner_account_code(
         smtp.send_message(message)
 
 
+def _owner_email_hash(email: str) -> str:
+    return hash_address(f"owner-email:{email.strip().casefold()}")
+
+
+def _new_marketing_referral_code(connection: Any) -> str:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    for _ in range(25):
+        code = f"INFL-{''.join(secrets.choice(alphabet) for _ in range(8))}"
+        if not connection.execute(
+            "SELECT 1 FROM marketing_referral_codes WHERE code = ?",
+            (code,),
+        ).fetchone():
+            return code
+    raise RuntimeError("Could not generate a unique marketing referral code.")
+
+
 def _validated_report_emails(value: str) -> list[str]:
     addresses = [address.strip() for address in re.split(r"[,;\n]+", value) if address.strip()]
     if not addresses or len(addresses) > 10:
@@ -1451,6 +1537,7 @@ async def run_scheduled_monthly_reports(request: Request) -> dict[str, int | str
 def login(payload: LoginRequest, request: Request, response: Response) -> dict[str, object]:
     address = request.client.host if request.client else "unknown"
     address_hash = hash_address(address)
+    identity_hash = _owner_email_hash(payload.username)
     now = datetime.now(timezone.utc)
     cutoff = (now - timedelta(minutes=15)).isoformat()
     with database.read_connection() as connection:
@@ -1464,6 +1551,12 @@ def login(payload: LoginRequest, request: Request, response: Response) -> dict[s
             "FROM staff WHERE username = ?",
             (payload.username,),
         ).fetchone()
+        if not row:
+            row = connection.execute(
+                "SELECT id, username, password_hash, role, active, password_reset_required, email_verified_at "
+                "FROM staff WHERE email_hash = ?",
+                (identity_hash,),
+            ).fetchone()
     if failures >= 8:
         raise HTTPException(status_code=429, detail="Too many sign-in attempts. Try again in 15 minutes.")
     if row:
@@ -1503,6 +1596,277 @@ def login(payload: LoginRequest, request: Request, response: Response) -> dict[s
             "onboarding_required": bool(row["password_reset_required"]),
             "email_verified": bool(row["email_verified_at"]),
         },
+        "csrf_token": csrf_token,
+    }
+
+
+@app.post("/api/owner/sign-up", status_code=201)
+def owner_sign_up(payload: OwnerSignupRequest, request: Request) -> dict[str, str]:
+    if not config.HOSTEL_SMTP_HOST or not config.HOSTEL_SMTP_FROM:
+        raise HTTPException(status_code=503, detail="Email verification is unavailable. Try again later.")
+
+    now = datetime.now(timezone.utc)
+    now_text = now.isoformat()
+    address = request.client.host if request.client else "unknown"
+    address_hash = hash_address(address)
+    email_hash = _owner_email_hash(payload.email)
+    owner_id = str(uuid.uuid4())
+    hostel_id = str(uuid.uuid4())
+    username = f"owner-{uuid.uuid4().hex[:24]}"
+    verification_id = str(uuid.uuid4())
+    code = f"{secrets.randbelow(100_000_000):08d}"
+    owner_mobile = _normalize_phone(payload.mobile)
+
+    with database.transaction() as connection:
+        email_attempts = connection.execute(
+            "SELECT COUNT(*) FROM login_attempts WHERE username = ? AND address_hash = ? "
+            "AND succeeded = 0 AND attempted_at > ?",
+            (f"owner:signup:{email_hash}", address_hash, (now - timedelta(hours=1)).isoformat()),
+        ).fetchone()[0]
+        ip_attempts = connection.execute(
+            "SELECT COUNT(*) FROM login_attempts WHERE username = 'owner:signup:ip' "
+            "AND address_hash = ? AND succeeded = 0 AND attempted_at > ?",
+            (address_hash, (now - timedelta(hours=1)).isoformat()),
+        ).fetchone()[0]
+        if email_attempts >= 3 or ip_attempts >= 10:
+            raise HTTPException(status_code=429, detail="Too many signup attempts. Try again later.")
+
+        connection.execute(
+            "INSERT INTO login_attempts (username, address_hash, succeeded, attempted_at) VALUES (?, ?, 0, ?)",
+            (f"owner:signup:{email_hash}", address_hash, now_text),
+        )
+        connection.execute(
+            "INSERT INTO login_attempts (username, address_hash, succeeded, attempted_at) VALUES "
+            "('owner:signup:ip', ?, 0, ?)",
+            (address_hash, now_text),
+        )
+
+        registered_email = connection.execute(
+            "SELECT id FROM staff WHERE email_hash = ? OR LOWER(username) = LOWER(?) LIMIT 1",
+            (email_hash, payload.email),
+        ).fetchone()
+        if not registered_email:
+            legacy_emails = connection.execute(
+                "SELECT email_ciphertext FROM staff WHERE email_ciphertext IS NOT NULL AND email_hash IS NULL"
+            ).fetchall()
+            registered_email = next(
+                (
+                    row
+                    for row in legacy_emails
+                    if decrypt_text(row["email_ciphertext"]).casefold() == payload.email
+                ),
+                None,
+            )
+        if registered_email:
+            raise HTTPException(
+                status_code=409,
+                detail="An account already uses this email address. Sign in or reset your password.",
+            )
+        referred_by_owner_id = None
+        marketing_referral_code_id = None
+        if payload.referral_code:
+            referring_owner = connection.execute(
+                "SELECT id FROM staff WHERE owner_referral_code = ? AND role = 'admin' AND active = 1",
+                (payload.referral_code,),
+            ).fetchone()
+            marketing_code = connection.execute(
+                "SELECT id FROM marketing_referral_codes WHERE code = ? AND active = 1",
+                (payload.referral_code,),
+            ).fetchone()
+            if not referring_owner and not marketing_code:
+                raise HTTPException(status_code=422, detail="That referral code was not found or is inactive.")
+            if referring_owner:
+                referred_by_owner_id = referring_owner["id"]
+            if marketing_code:
+                marketing_referral_code_id = marketing_code["id"]
+
+        try:
+            owner_referral_code = database.new_owner_referral_code(connection)
+            connection.execute(
+                "INSERT INTO staff "
+                "(id, owner_id, username, client_name_ciphertext, email_ciphertext, email_hash, referral_code, "
+                "owner_referral_code, referred_by_owner_id, marketing_referral_code_id, password_reset_required, "
+                "password_hash, role, active, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'admin', 0, ?)",
+                (
+                    owner_id,
+                    owner_id,
+                    username,
+                    encrypt_text(payload.owner_name),
+                    encrypt_text(payload.email),
+                    email_hash,
+                    payload.referral_code,
+                    owner_referral_code,
+                    referred_by_owner_id,
+                    marketing_referral_code_id,
+                    hash_password(payload.password),
+                    now_text,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO hostels "
+                "(id, owner_id, name, owner_mobile_ciphertext, created_by, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (hostel_id, owner_id, payload.hostel_name, encrypt_text(owner_mobile), owner_id, now_text),
+            )
+            connection.execute(
+                "INSERT INTO staff_email_verifications "
+                "(id, staff_id, email_ciphertext, code_hash, attempts, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?, 0, ?, ?)",
+                (
+                    verification_id,
+                    owner_id,
+                    encrypt_text(payload.email),
+                    hash_password(code),
+                    (now + timedelta(minutes=15)).isoformat(),
+                    now_text,
+                ),
+            )
+        except sqlite3.IntegrityError as error:
+            raise HTTPException(
+                status_code=409,
+                detail="That hostel name is already registered. Check the name and try again.",
+            ) from error
+
+    try:
+        send_owner_account_code(payload.email, code, "email_verification")
+    except (OSError, smtplib.SMTPException, RuntimeError) as error:
+        logger.exception("Failed to send an owner signup verification code.")
+        with database.transaction() as connection:
+            connection.execute("DELETE FROM hostels WHERE id = ?", (hostel_id,))
+            connection.execute("DELETE FROM staff WHERE id = ?", (owner_id,))
+        raise HTTPException(status_code=503, detail="The verification email could not be sent. Try again.") from error
+
+    return {"message": "A verification code has been sent to your email address."}
+
+
+@app.post("/api/owner/sign-up/resend")
+def resend_owner_signup_code(payload: OwnerEmailVerificationRequest, request: Request) -> dict[str, str]:
+    if not config.HOSTEL_SMTP_HOST or not config.HOSTEL_SMTP_FROM:
+        raise HTTPException(status_code=503, detail="Email verification is unavailable. Try again later.")
+
+    now = datetime.now(timezone.utc)
+    now_text = now.isoformat()
+    address = request.client.host if request.client else "unknown"
+    address_hash = hash_address(address)
+    email_hash = _owner_email_hash(payload.email)
+    verification_id = str(uuid.uuid4())
+    code = f"{secrets.randbelow(100_000_000):08d}"
+    owner_id = None
+
+    with database.transaction() as connection:
+        rate_key = f"owner:signup:resend:{email_hash}"
+        recent_requests = connection.execute(
+            "SELECT COUNT(*) FROM login_attempts WHERE username = ? AND address_hash = ? "
+            "AND succeeded = 0 AND attempted_at > ?",
+            (rate_key, address_hash, (now - timedelta(hours=1)).isoformat()),
+        ).fetchone()[0]
+        if recent_requests >= 3:
+            raise HTTPException(status_code=429, detail="Too many verification codes requested. Try again later.")
+        connection.execute(
+            "INSERT INTO login_attempts (username, address_hash, succeeded, attempted_at) VALUES (?, ?, 0, ?)",
+            (rate_key, address_hash, now_text),
+        )
+        owner = connection.execute(
+            "SELECT id, email_ciphertext FROM staff WHERE email_hash = ? AND role = 'admin' "
+            "AND active = 0 AND password_reset_required = 1",
+            (email_hash,),
+        ).fetchone()
+        if owner:
+            owner_id = owner["id"]
+            connection.execute("DELETE FROM staff_email_verifications WHERE staff_id = ?", (owner_id,))
+            connection.execute(
+                "INSERT INTO staff_email_verifications "
+                "(id, staff_id, email_ciphertext, code_hash, attempts, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?, 0, ?, ?)",
+                (
+                    verification_id,
+                    owner_id,
+                    owner["email_ciphertext"],
+                    hash_password(code),
+                    (now + timedelta(minutes=15)).isoformat(),
+                    now_text,
+                ),
+            )
+
+    if owner_id:
+        try:
+            send_owner_account_code(payload.email, code, "email_verification")
+        except (OSError, smtplib.SMTPException, RuntimeError) as error:
+            logger.exception("Failed to resend an owner signup verification code.")
+            with database.transaction() as connection:
+                connection.execute("DELETE FROM staff_email_verifications WHERE id = ?", (verification_id,))
+            raise HTTPException(status_code=503, detail="The verification email could not be sent. Try again.") from error
+
+    return {"message": "If signup is awaiting verification, a new code has been sent."}
+
+
+@app.post("/api/owner/sign-up/confirm")
+def confirm_owner_signup(
+    payload: OwnerSignupConfirmRequest,
+    request: Request,
+    response: Response,
+) -> dict[str, object]:
+    now = datetime.now(timezone.utc)
+    now_text = now.isoformat()
+    email_hash = _owner_email_hash(payload.email)
+    session_token, csrf_token = new_token(), new_token()
+    owner_username = ""
+    verified = False
+
+    with database.transaction() as connection:
+        owner = connection.execute(
+            "SELECT id, username FROM staff WHERE email_hash = ? AND role = 'admin' "
+            "AND active = 0 AND password_reset_required = 1",
+            (email_hash,),
+        ).fetchone()
+        verification = connection.execute(
+            "SELECT id, code_hash, attempts FROM staff_email_verifications "
+            "WHERE staff_id = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+            (owner["id"], now_text),
+        ).fetchone() if owner else None
+        if verification and verification["attempts"] < 5 and verify_password(
+            verification["code_hash"], payload.code
+        ):
+            connection.execute(
+                "UPDATE staff SET active = 1, email_verified_at = ?, password_reset_required = 0 WHERE id = ?",
+                (now_text, owner["id"]),
+            )
+            connection.execute("DELETE FROM staff_email_verifications WHERE staff_id = ?", (owner["id"],))
+            connection.execute(
+                "INSERT INTO sessions (token_hash, csrf_token, staff_id, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    hash_session_token(session_token),
+                    encrypt_csrf_token(csrf_token),
+                    owner["id"],
+                    (now + timedelta(hours=config.SESSION_HOURS)).isoformat(),
+                    now_text,
+                ),
+            )
+            database.write_audit(connection, owner["id"], "owner.self_signup", "staff", owner["id"])
+            owner_username = owner["username"]
+            verified = True
+        elif verification:
+            connection.execute(
+                "UPDATE staff_email_verifications SET attempts = attempts + 1 WHERE id = ?",
+                (verification["id"],),
+            )
+
+    if not verified:
+        raise HTTPException(status_code=400, detail="The verification code is invalid or expired.")
+
+    response.set_cookie(
+        config.COOKIE_NAME,
+        session_token,
+        max_age=config.SESSION_HOURS * 60 * 60,
+        httponly=True,
+        secure=config.COOKIE_SECURE,
+        samesite="strict",
+        path="/",
+    )
+    return {
+        "user": {"username": owner_username, "role": "admin", "onboarding_required": False, "email_verified": True},
         "csrf_token": csrf_token,
     }
 
@@ -1605,10 +1969,26 @@ def confirm_owner_email_verification(
         if verification and verification["attempts"] < 5 and verify_password(
             verification["code_hash"], payload.code
         ):
-            connection.execute(
-                "UPDATE staff SET email_ciphertext = ?, email_verified_at = ? WHERE id = ?",
-                (verification["email_ciphertext"], now_text, staff["id"]),
-            )
+            email = decrypt_text(verification["email_ciphertext"])
+            existing_username = connection.execute(
+                "SELECT id FROM staff WHERE LOWER(username) = LOWER(?) AND id != ?",
+                (email, staff["id"]),
+            ).fetchone()
+            if existing_username:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This email address is already associated with another owner account.",
+                )
+            try:
+                connection.execute(
+                    "UPDATE staff SET email_ciphertext = ?, email_hash = ?, email_verified_at = ? WHERE id = ?",
+                    (verification["email_ciphertext"], _owner_email_hash(email), now_text, staff["id"]),
+                )
+            except sqlite3.IntegrityError as error:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This email address is already associated with another owner account.",
+                ) from error
             connection.execute("DELETE FROM staff_email_verifications WHERE staff_id = ?", (staff["id"],))
             database.write_audit(connection, staff["id"], "auth.email_verified", "staff", staff["id"])
             verified = True
@@ -1656,6 +2036,12 @@ def request_owner_password_reset(
             "AND active = 1 AND email_verified_at IS NOT NULL",
             (payload.username,),
         ).fetchone()
+        if not owner:
+            owner = connection.execute(
+                "SELECT id, email_ciphertext FROM staff WHERE email_hash = ? AND role = 'admin' "
+                "AND active = 1 AND email_verified_at IS NOT NULL",
+                (_owner_email_hash(payload.username),),
+            ).fetchone()
         if owner and owner["email_ciphertext"]:
             recent_codes = connection.execute(
                 "SELECT COUNT(*) FROM staff_password_resets WHERE staff_id = ? AND created_at > ?",
@@ -1699,6 +2085,11 @@ def reset_owner_password(payload: OwnerPasswordResetConfirmRequest) -> dict[str,
             "SELECT id, username FROM staff WHERE username = ? AND role = 'admin' AND active = 1",
             (payload.username,),
         ).fetchone()
+        if not owner:
+            owner = connection.execute(
+                "SELECT id, username FROM staff WHERE email_hash = ? AND role = 'admin' AND active = 1",
+                (_owner_email_hash(payload.username),),
+            ).fetchone()
         reset = connection.execute(
             "SELECT id, code_hash, attempts FROM staff_password_resets "
             "WHERE staff_id = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
@@ -2033,6 +2424,10 @@ def dashboard(
     resident_search: str = Query(default="", max_length=100),
     staff: dict[str, str] = Depends(current_staff),
 ) -> dict[str, object]:
+    owner_referral_code = None
+    if staff["role"] == "admin":
+        with database.transaction() as connection:
+            owner_referral_code = database.get_or_create_owner_referral_code(connection, staff["id"])
     with database.read_connection() as connection:
         today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
         month_start = today.replace(day=1)
@@ -2265,7 +2660,11 @@ def dashboard(
         )
     capacity = sum(room["share_count"] for room in rooms)
     return {
-        "user": {"username": staff["username"], "role": staff["role"]},
+        "user": {
+            "username": staff["username"],
+            "role": staff["role"],
+            "owner_referral_code": owner_referral_code,
+        },
         "summary": {
             "capacity": capacity,
             "total_hostels": len(hostel_rows),
@@ -2581,6 +2980,111 @@ def _timestamp_local_date(value: str) -> date:
     return parsed.astimezone(ZoneInfo("Asia/Kolkata")).date()
 
 
+@app.post("/api/platform/referral-codes", status_code=201)
+def create_marketing_referral_code(
+    payload: MarketingReferralCodeRequest,
+    account: dict[str, str] = Depends(require_platform_write),
+) -> dict[str, object]:
+    now = datetime.now(timezone.utc).isoformat()
+    code_id = str(uuid.uuid4())
+    with database.transaction() as connection:
+        code = payload.code or _new_marketing_referral_code(connection)
+        try:
+            connection.execute(
+                "INSERT INTO marketing_referral_codes "
+                "(id, code, influencer_name, active, created_by, created_at, updated_at) "
+                "VALUES (?, ?, ?, 1, ?, ?, ?)",
+                (code_id, code, payload.influencer_name, account["id"], now, now),
+            )
+        except sqlite3.IntegrityError as error:
+            raise HTTPException(status_code=409, detail="That referral code is already in use.") from error
+        database.write_audit(
+            connection,
+            None,
+            "marketing.referral_code_created",
+            "marketing_referral_code",
+            code_id,
+            {"code": code, "influencer_name": payload.influencer_name, "created_by": account["username"]},
+        )
+    return {
+        "id": code_id,
+        "code": code,
+        "influencer_name": payload.influencer_name,
+        "active": True,
+        "signup_count": 0,
+    }
+
+
+@app.patch("/api/platform/referral-codes/{code_id}")
+def update_marketing_referral_code(
+    code_id: str,
+    payload: MarketingReferralCodeRequest,
+    account: dict[str, str] = Depends(require_platform_write),
+) -> dict[str, object]:
+    now = datetime.now(timezone.utc).isoformat()
+    with database.transaction() as connection:
+        existing = connection.execute(
+            "SELECT id FROM marketing_referral_codes WHERE id = ?",
+            (code_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Referral code not found.")
+        try:
+            connection.execute(
+                "UPDATE marketing_referral_codes SET influencer_name = ?, updated_at = ? WHERE id = ?",
+                (payload.influencer_name, now, code_id),
+            )
+        except sqlite3.IntegrityError as error:
+            raise HTTPException(status_code=409, detail="That referral code is already in use.") from error
+        database.write_audit(
+            connection,
+            None,
+            "marketing.referral_code_updated",
+            "marketing_referral_code",
+            code_id,
+            {"influencer_name": payload.influencer_name, "updated_by": account["username"]},
+        )
+        code = connection.execute(
+            "SELECT code, influencer_name, active FROM marketing_referral_codes WHERE id = ?",
+            (code_id,),
+        ).fetchone()
+        signup_count = connection.execute(
+            "SELECT COUNT(*) FROM staff WHERE marketing_referral_code_id = ?",
+            (code_id,),
+        ).fetchone()[0]
+    return {
+        "id": code_id,
+        "code": code["code"],
+        "influencer_name": code["influencer_name"],
+        "active": bool(code["active"]),
+        "signup_count": signup_count,
+    }
+
+
+@app.post("/api/platform/referral-codes/{code_id}/deactivate")
+def deactivate_marketing_referral_code(
+    code_id: str,
+    account: dict[str, str] = Depends(require_platform_write),
+) -> dict[str, bool]:
+    now = datetime.now(timezone.utc).isoformat()
+    with database.transaction() as connection:
+        updated = connection.execute(
+            "UPDATE marketing_referral_codes SET active = 0, updated_at = ? WHERE id = ? AND active = 1",
+            (now, code_id),
+        )
+        if updated.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Active referral code not found.")
+        database.write_audit(
+            connection,
+            None,
+            "marketing.referral_code_deactivated",
+            "marketing_referral_code",
+            code_id,
+            {"updated_by": account["username"]},
+        )
+    return {"ok": True}
+
+
 @app.get("/api/platform/dashboard")
 def platform_dashboard(account: dict[str, str] = Depends(current_platform_user)) -> dict[str, object]:
     with database.read_connection() as connection:
@@ -2635,6 +3139,14 @@ def platform_dashboard(account: dict[str, str] = Depends(current_platform_user))
             "JOIN hostels hostel ON hostel.id = charge.hostel_id "
             "WHERE hostel.active = 1 "
             "ORDER BY charge.hostel_id, charge.floor_type, charge.share_count, charge.ac_type"
+        ).fetchall()
+        marketing_referral_rows = connection.execute(
+            "SELECT referral.id, referral.code, referral.influencer_name, referral.active, "
+            "referral.created_at, COUNT(staff.id) AS signup_count "
+            "FROM marketing_referral_codes referral "
+            "LEFT JOIN staff staff ON staff.marketing_referral_code_id = referral.id "
+            "GROUP BY referral.id, referral.code, referral.influencer_name, referral.active, referral.created_at "
+            "ORDER BY referral.active DESC, referral.created_at DESC"
         ).fetchall()
 
     hostels_by_id: dict[str, dict[str, object]] = {}
@@ -2722,6 +3234,17 @@ def platform_dashboard(account: dict[str, str] = Depends(current_platform_user))
                 else row["owner_username"],
             }
             for row in subscription_rows
+        ],
+        "marketing_referral_codes": [
+            {
+                "id": row["id"],
+                "code": row["code"],
+                "influencer_name": row["influencer_name"],
+                "active": bool(row["active"]),
+                "signup_count": row["signup_count"],
+                "created_at": row["created_at"],
+            }
+            for row in marketing_referral_rows
         ],
         "hostels": list(hostels_by_id.values()),
         "room_type_charges": [dict(row) for row in room_type_charge_rows],
@@ -2835,15 +3358,17 @@ def create_platform_client(
         raise HTTPException(status_code=422, detail="Enter a hostel name.")
     try:
         with database.transaction() as connection:
+            owner_referral_code = database.new_owner_referral_code(connection)
             connection.execute(
                 "INSERT INTO staff "
-                "(id, owner_id, username, client_name_ciphertext, password_reset_required, password_hash, role, created_at) "
-                "VALUES (?, ?, ?, ?, 1, ?, 'admin', ?)",
+                "(id, owner_id, username, client_name_ciphertext, owner_referral_code, password_reset_required, "
+                "password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, 'admin', ?)",
                 (
                     owner_id,
                     owner_id,
                     owner_username,
                     encrypt_text(client_name),
+                    owner_referral_code,
                     hash_password(payload.password),
                     now,
                 ),
@@ -2882,6 +3407,7 @@ def create_platform_client(
         "client_name": client_name,
         "hostel_id": hostel_id,
         "hostel_name": hostel_name,
+        "owner_referral_code": owner_referral_code,
     }
 
 

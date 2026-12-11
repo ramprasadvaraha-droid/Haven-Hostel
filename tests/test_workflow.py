@@ -152,6 +152,7 @@ def login_platform(client: TestClient) -> str:
     ("path", "page_name", "form_id"),
     [
         ("/owner/sign-in", "owner-sign-in", "owner-sign-in-form"),
+        ("/owner/sign-up", "owner-sign-up", "owner-signup-form"),
         ("/owner/setup", "owner-setup", "owner-setup-form"),
         ("/owner/verify-email", "owner-verify-email", "owner-email-request-form"),
         ("/owner/forgot-password", "owner-forgot-password", "owner-forgot-password-form"),
@@ -175,6 +176,9 @@ def test_auth_pages_are_separate_routes(logged_in_client, path: str, page_name: 
     assert f'data-auth-page="{page_name}"' in response.text
     assert f'data-auth-page="{page_name}"' in vercel_response.text
     assert f'id="{form_id}"' in response.text
+    if page_name == "owner-sign-up":
+        assert "Referral code (optional)" in response.text
+        assert "existing hostel owner or a Haven Hostel influencer" in response.text
     assert '/manifest.webmanifest' in response.text
     assert '/static/auth.css' in response.text
     assert '/static/auth.js' in response.text
@@ -227,6 +231,7 @@ def test_vercel_rewrites_auth_routes_to_fastapi_pages():
         "/manifest.webmanifest": "/api/pages/manifest.webmanifest",
         "/privacy-policy": "/api/pages/privacy-policy",
         "/owner/sign-in": "/api/pages/owner/sign-in",
+        "/owner/sign-up": "/api/pages/owner/sign-up",
         "/owner/setup": "/api/pages/owner/setup",
         "/owner/verify-email": "/api/pages/owner/verify-email",
         "/owner/forgot-password": "/api/pages/owner/forgot-password",
@@ -244,8 +249,8 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
     response = client.get("/")
 
     assert response.status_code == 200
-    assert 'href="/static/app.css?v=20261210-owner-onboarding"' in response.text
-    assert 'src="/static/app.js?v=20261210-resident-monthly-rent"' in response.text
+    assert 'href="/static/app.css?v=20261211-influencer-referrals"' in response.text
+    assert 'src="/static/app.js?v=20261211-influencer-referrals"' in response.text
     assert 'id="landing-screen"' in response.text
     assert 'id="hostel-app"' in response.text
     assert 'id="platform-app"' in response.text
@@ -254,6 +259,8 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
         assert f'data-password-rule="{password_rule}"' in response.text
     assert 'id="client-name" name="client_name"' in response.text
     assert 'id="platform-client-filter"' in response.text
+    assert 'id="marketing-referral-form"' in response.text
+    assert 'id="marketing-referral-list"' in response.text
     assert 'type="application/json"' not in response.text
     stylesheet = client.get("/static/app.css")
     assert stylesheet.status_code == 200
@@ -261,6 +268,7 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
     assert 'href="/manifest.webmanifest"' in response.text
     assert 'href="/privacy-policy"' in response.text
     assert 'href="/owner/sign-in"' in response.text
+    assert 'href="/owner/sign-up"' in response.text
     assert 'href="/platform/sign-in"' in response.text
     for embedded_form in (
         'id="login-form"',
@@ -2537,6 +2545,25 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
     assert dashboard.json()["clients"][0]["client_name"] == dashboard.json()["clients"][0]["owner_username"]
     assert dashboard.json()["clients"][0]["status"] == "active"
 
+    referral = client.post(
+        "/api/platform/referral-codes",
+        json={"influencer_name": "@CampusCreator", "code": "CAMPUS-2026"},
+        headers={"X-CSRF-Token": platform_csrf},
+    )
+    assert referral.status_code == 201
+    assert referral.json()["code"] == "CAMPUS-2026"
+    assert referral.json()["signup_count"] == 0
+    referral_dashboard = client.get("/api/platform/dashboard").json()
+    assert referral_dashboard["marketing_referral_codes"][0]["influencer_name"] == "@CampusCreator"
+    assert referral_dashboard["marketing_referral_codes"][0]["signup_count"] == 0
+    deactivate = client.post(
+        f"/api/platform/referral-codes/{referral.json()['id']}/deactivate",
+        json={},
+        headers={"X-CSRF-Token": platform_csrf},
+    )
+    assert deactivate.status_code == 200
+    assert client.get("/api/platform/dashboard").json()["marketing_referral_codes"][0]["active"] is False
+
     missing_name = client.post(
         "/api/platform/clients",
         json={
@@ -2565,6 +2592,7 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
     )
     assert created.status_code == 201
     assert created.json()["client_name"] == "Bhanu"
+    assert created.json()["owner_referral_code"].startswith("HAVEN-")
     setup_url = f"/api/platform/hostels/{created.json()['hostel_id']}/setup"
     invalid_setup = client.put(
         setup_url,
@@ -4313,6 +4341,223 @@ def test_first_admin_signup_is_local_only_and_single_use(tmp_path: Path, monkeyp
             json={"username": "second-admin", "password": "Second-admin-test-password1!"},
         )
         assert second_signup.status_code == 409
+
+
+def test_owner_self_signup_requires_email_code_and_creates_first_hostel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    data_dir = tmp_path / "owner-signup-data"
+    monkeypatch.setattr(config, "DATA_DIR", data_dir)
+    monkeypatch.setattr(config, "DATABASE_PATH", data_dir / "hostel.sqlite3")
+    monkeypatch.setattr(config, "DOCUMENTS_DIR", data_dir / "documents")
+    monkeypatch.setattr(config, "BACKUPS_DIR", data_dir / "backups")
+    monkeypatch.setattr(config, "COOKIE_SECURE", False)
+    monkeypatch.setattr(config, "HOSTEL_SMTP_HOST", "smtp.example.com")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_FROM", "no-reply@example.com")
+    monkeypatch.setenv("HOSTEL_ENCRYPTION_KEY", Fernet.generate_key().decode("ascii"))
+    sent_codes: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        "app.main.send_owner_account_code",
+        lambda email, code, purpose: sent_codes.append((email, code, purpose)),
+    )
+
+    with TestClient(app, client=("203.0.113.30", 5000)) as client:
+        with database.transaction() as connection:
+            connection.execute(
+                "INSERT INTO staff "
+                "(id, owner_id, username, password_hash, role, owner_referral_code, created_at) "
+                "VALUES (?, ?, ?, ?, 'admin', ?, ?)",
+                (
+                    "referring-owner",
+                    "referring-owner",
+                    "referring-owner",
+                    "unused-password-hash",
+                    "HAVEN-ABCD234567",
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+        invalid_referral = client.post(
+            "/api/owner/sign-up",
+            json={
+                "owner_name": "Asha Rao",
+                "hostel_name": "Green Haven",
+                "mobile": "9876543210",
+                "email": "Asha.Owner@example.com",
+                "password": "Owner-Strong1!",
+                "referral_code": "HAVEN-NOTVALID",
+            },
+        )
+        assert invalid_referral.status_code == 422
+        signup = client.post(
+            "/api/owner/sign-up",
+            json={
+                "owner_name": "Asha Rao",
+                "hostel_name": "Green Haven",
+                "mobile": "9876543210",
+                "email": "Asha.Owner@example.com",
+                "password": "Owner-Strong1!",
+                "referral_code": "haven-abcd234567",
+            },
+        )
+        assert signup.status_code == 201
+        assert len(sent_codes) == 1
+        assert sent_codes[0][0] == "asha.owner@example.com"
+        assert sent_codes[0][2] == "email_verification"
+        assert client.post(
+            "/api/session",
+            json={"username": "asha.owner@example.com", "password": "Owner-Strong1!"},
+        ).status_code == 401
+
+        resent = client.post(
+            "/api/owner/sign-up/resend",
+            json={"email": "asha.owner@example.com"},
+        )
+        assert resent.status_code == 200
+        assert len(sent_codes) == 2
+        wrong_code = "00000000" if sent_codes[1][1] != "00000000" else "00000001"
+        invalid = client.post(
+            "/api/owner/sign-up/confirm",
+            json={"email": "asha.owner@example.com", "code": wrong_code},
+        )
+        assert invalid.status_code == 400
+        verified = client.post(
+            "/api/owner/sign-up/confirm",
+            json={"email": "asha.owner@example.com", "code": sent_codes[1][1]},
+        )
+        assert verified.status_code == 200
+        assert verified.json()["user"]["email_verified"] is True
+        assert client.get("/api/session").json()["user"]["onboarding_required"] is False
+        dashboard = client.get("/api/dashboard")
+        assert dashboard.status_code == 200
+        assert dashboard.json()["hostels"][0]["name"] == "Green Haven"
+        assert dashboard.json()["hostels"][0]["owner_mobile"] == "+919876543210"
+        referral_code = dashboard.json()["user"]["owner_referral_code"]
+        assert referral_code.startswith("HAVEN-")
+        assert len(referral_code) == 16
+
+        with database.read_connection() as connection:
+            owner = connection.execute(
+                "SELECT client_name_ciphertext, email_ciphertext, email_hash, referral_code, "
+                "owner_referral_code, referred_by_owner_id, active, email_verified_at, password_reset_required "
+                "FROM staff WHERE email_hash IS NOT NULL"
+            ).fetchone()
+            hostel = connection.execute(
+                "SELECT owner_mobile_ciphertext FROM hostels WHERE name = ?",
+                ("Green Haven",),
+            ).fetchone()
+        assert owner["active"] == 1
+        assert owner["email_verified_at"]
+        assert owner["password_reset_required"] == 0
+        assert owner["referral_code"] == "HAVEN-ABCD234567"
+        assert owner["owner_referral_code"] == referral_code
+        assert owner["referred_by_owner_id"] == "referring-owner"
+        assert "Asha Rao" not in owner["client_name_ciphertext"]
+        assert "asha.owner@example.com" not in owner["email_ciphertext"]
+        assert "9876543210" not in hostel["owner_mobile_ciphertext"]
+
+    with TestClient(app) as returning_owner:
+        login = returning_owner.post(
+            "/api/session",
+            json={"username": "asha.owner@example.com", "password": "Owner-Strong1!"},
+        )
+        assert login.status_code == 200
+        assert login.json()["user"]["onboarding_required"] is False
+
+
+def test_marketing_referral_code_is_attributed_to_owner_signup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    data_dir = tmp_path / "marketing-referral-data"
+    monkeypatch.setattr(config, "DATA_DIR", data_dir)
+    monkeypatch.setattr(config, "DATABASE_PATH", data_dir / "hostel.sqlite3")
+    monkeypatch.setattr(config, "DOCUMENTS_DIR", data_dir / "documents")
+    monkeypatch.setattr(config, "BACKUPS_DIR", data_dir / "backups")
+    monkeypatch.setattr(config, "COOKIE_SECURE", False)
+    monkeypatch.setattr(config, "HOSTEL_SMTP_HOST", "smtp.example.com")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_FROM", "no-reply@example.com")
+    monkeypatch.setenv("HOSTEL_ENCRYPTION_KEY", Fernet.generate_key().decode("ascii"))
+    sent_codes: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        "app.main.send_owner_account_code",
+        lambda email, code, purpose: sent_codes.append((email, code, purpose)),
+    )
+
+    with TestClient(app, client=("203.0.113.31", 5000)) as client:
+        with database.transaction() as connection:
+            connection.execute(
+                "INSERT INTO platform_accounts (id, username, password_hash, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                ("platform-admin", "developer", "unused", "2026-01-01T00:00:00+00:00"),
+            )
+            connection.execute(
+                "INSERT INTO marketing_referral_codes "
+                "(id, code, influencer_name, active, created_by, created_at, updated_at) "
+                "VALUES (?, ?, ?, 1, ?, ?, ?)",
+                (
+                    "marketing-code",
+                    "INFLUENCER-1",
+                    "@Influencer",
+                    "platform-admin",
+                    datetime.now(timezone.utc).isoformat(),
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+        signup = client.post(
+            "/api/owner/sign-up",
+            json={
+                "owner_name": "Nisha Owner",
+                "hostel_name": "Influencer Hostel",
+                "mobile": "9876543211",
+                "email": "nisha.owner@example.com",
+                "password": "Owner-Strong2!",
+                "referral_code": "influencer-1",
+            },
+        )
+        assert signup.status_code == 201
+        verified = client.post(
+            "/api/owner/sign-up/confirm",
+            json={"email": "nisha.owner@example.com", "code": sent_codes[0][1]},
+        )
+        assert verified.status_code == 200
+        with database.read_connection() as connection:
+            attributed_owner = connection.execute(
+                "SELECT marketing_referral_code_id, referral_code FROM staff "
+                "WHERE email_hash = ?",
+                (main_module._owner_email_hash("nisha.owner@example.com"),),
+            ).fetchone()
+        assert attributed_owner["marketing_referral_code_id"] == "marketing-code"
+        assert attributed_owner["referral_code"] == "INFLUENCER-1"
+
+
+def test_existing_owner_accounts_receive_unique_referral_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    data_dir = tmp_path / "owner-referral-migration-data"
+    monkeypatch.setattr(config, "DATABASE_URL", "")
+    monkeypatch.setattr(config, "DATA_DIR", data_dir)
+    monkeypatch.setattr(config, "DATABASE_PATH", data_dir / "hostel.sqlite3")
+    database.initialize_database()
+
+    with database.transaction() as connection:
+        for owner_id in ("existing-owner-one", "existing-owner-two"):
+            connection.execute(
+                "INSERT INTO staff (id, owner_id, username, password_hash, role, created_at) "
+                "VALUES (?, ?, ?, ?, 'admin', ?)",
+                (owner_id, owner_id, owner_id, "unused", "2026-01-01T00:00:00+00:00"),
+            )
+        connection.execute("DELETE FROM schema_migrations WHERE version = 28")
+
+    database.initialize_database()
+    with database.read_connection() as connection:
+        codes = [
+            row["owner_referral_code"]
+            for row in connection.execute(
+                "SELECT owner_referral_code FROM staff WHERE id LIKE 'existing-owner-%' ORDER BY id"
+            ).fetchall()
+        ]
+    assert len(codes) == 2
+    assert all(code.startswith("HAVEN-") and len(code) == 16 for code in codes)
+    assert len(set(codes)) == 2
 
 
 @pytest.mark.parametrize(

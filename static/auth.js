@@ -159,6 +159,96 @@
     }
   }
 
+  function initializeOwnerSignup() {
+    const email = sessionStorage.getItem('owner-signup-email');
+    $('#owner-signup-resend').addEventListener('click', resendOwnerSignupCode);
+    if (email) {
+      $('#signup-email').value = email;
+      $('#owner-signup-form').hidden = true;
+      $('#owner-signup-confirm-form').hidden = false;
+      showMessage($('#owner-signup-status'), `Enter the verification code sent to ${email}.`, 'success');
+    }
+  }
+
+  async function submitOwnerSignup(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const message = $('#owner-signup-message');
+    message.hidden = true;
+    if ($('#signup-password').value !== $('#signup-confirm-password').value) {
+      showMessage(message, 'The passwords do not match.');
+      return;
+    }
+
+    setBusy(form, true);
+    try {
+      const payload = await request('/api/owner/sign-up', {
+        method: 'POST',
+        body: JSON.stringify({
+          owner_name: $('#signup-owner-name').value.trim(),
+          hostel_name: $('#signup-hostel-name').value.trim(),
+          mobile: $('#signup-mobile').value.trim(),
+          email: $('#signup-email').value.trim(),
+          password: $('#signup-password').value,
+          referral_code: $('#signup-referral-code').value.trim() || null,
+        }),
+      });
+      const email = $('#signup-email').value.trim().toLowerCase();
+      sessionStorage.setItem('owner-signup-email', email);
+      $('#signup-password').value = '';
+      $('#signup-confirm-password').value = '';
+      $('#owner-signup-form').hidden = true;
+      $('#owner-signup-confirm-form').hidden = false;
+      showMessage($('#owner-signup-status'), payload.message, 'success');
+      $('#signup-code').focus();
+    } catch (error) {
+      showMessage(message, error.message);
+    } finally {
+      setBusy(form, false);
+    }
+  }
+
+  async function submitOwnerSignupCode(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const message = $('#owner-signup-confirm-message');
+    const email = sessionStorage.getItem('owner-signup-email') || $('#signup-email').value.trim();
+    message.hidden = true;
+    setBusy(form, true);
+    try {
+      const payload = await request('/api/owner/sign-up/confirm', {
+        method: 'POST',
+        body: JSON.stringify({ email, code: $('#signup-code').value.trim() }),
+      });
+      ownerCsrfToken = payload.csrf_token;
+      sessionStorage.removeItem('owner-signup-email');
+      window.location.assign('/');
+    } catch (error) {
+      showMessage(message, error.message);
+    } finally {
+      setBusy(form, false);
+    }
+  }
+
+  async function resendOwnerSignupCode() {
+    const button = $('#owner-signup-resend');
+    const email = sessionStorage.getItem('owner-signup-email') || $('#signup-email').value.trim();
+    const message = $('#owner-signup-confirm-message');
+    message.hidden = true;
+    button.disabled = true;
+    try {
+      const payload = await request('/api/owner/sign-up/resend', {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      });
+      showMessage(message, payload.message, 'success');
+    } catch (error) {
+      showMessage(message, error.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   async function submitPlatformSignIn(event) {
     event.preventDefault();
     const form = event.currentTarget;
@@ -397,6 +487,13 @@
       initialize: initializeOwnerSignIn,
       form: '#owner-sign-in-form',
       submit: submitOwnerSignIn,
+    },
+    'owner-sign-up': {
+      initialize: initializeOwnerSignup,
+      forms: [
+        ['#owner-signup-form', submitOwnerSignup],
+        ['#owner-signup-confirm-form', submitOwnerSignupCode],
+      ],
     },
     'owner-setup': {
       initialize: initializeOwnerSetup,

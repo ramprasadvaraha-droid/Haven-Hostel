@@ -23,6 +23,10 @@
       "destination": "/api/pages/owner/sign-in"
     },
     {
+      "source": "/owner/sign-up",
+      "destination": "/api/pages/owner/sign-up"
+    },
+    {
       "source": "/owner/setup",
       "destination": "/api/pages/owner/setup"
     },
