@@ -249,8 +249,8 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
     response = client.get("/")
 
     assert response.status_code == 200
-    assert 'href="/static/app.css?v=20261211-owner-deletion"' in response.text
-    assert 'src="/static/app.js?v=20261211-owner-deletion"' in response.text
+    assert 'href="/static/app.css?v=20261211-vacating-beds"' in response.text
+    assert 'src="/static/app.js?v=20261211-vacating-beds"' in response.text
     assert 'id="landing-screen"' in response.text
     assert 'id="hostel-app"' in response.text
     assert 'id="platform-app"' in response.text
@@ -258,6 +258,7 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
     for password_rule in ("length", "uppercase", "lowercase", "number", "special"):
         assert f'data-password-rule="{password_rule}"' in response.text
     assert 'id="client-name" name="client_name"' in response.text
+    assert 'id="client-owner-email"' in response.text
     assert 'id="platform-client-filter"' in response.text
     assert 'id="marketing-referral-form"' in response.text
     assert 'id="marketing-referral-list"' in response.text
@@ -974,6 +975,33 @@ def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tm
     assert dashboard["summary"]["received_this_month_paise"] == 0
     assert [document["kind"] for document in resident["documents"]] == ["person_photo", "aadhaar_photo"]
 
+    planned_checkout_date = (date.today() + timedelta(days=30)).isoformat()
+    planned_checkout = client.patch(
+        f"/api/residents/{resident['id']}/planned-checkout",
+        json={"planned_checkout_date": planned_checkout_date},
+        headers=headers,
+    )
+    assert planned_checkout.status_code == 200
+    planned_dashboard = client.get("/api/dashboard").json()
+    planned_room = next(room for room in planned_dashboard["rooms"] if room["id"] == "room-101")
+    assert planned_room["vacating"] == 1
+    assert planned_room["beds"][1]["vacating"] is True
+    assert planned_room["beds"][1]["occupied"] is True
+    assert planned_dashboard["summary"]["available"] == 3
+    assert planned_dashboard["residents"][0]["planned_checkout_date"] == planned_checkout_date
+    assert client.patch(
+        f"/api/residents/{resident['id']}/planned-checkout",
+        json={"planned_checkout_date": "2020-01-01"},
+        headers=headers,
+    ).status_code == 422
+    cancelled_checkout = client.patch(
+        f"/api/residents/{resident['id']}/planned-checkout",
+        json={"planned_checkout_date": None},
+        headers=headers,
+    )
+    assert cancelled_checkout.status_code == 200
+    assert client.get("/api/dashboard").json()["rooms"][0]["vacating"] == 0
+
     conflict = client.post(
         "/api/residents",
         data=resident_form(payment_status="paid", amount_due=""),
@@ -1005,6 +1033,7 @@ def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tm
     assert after_checkout["summary"]["paid_count"] == 0
     assert after_checkout["summary"]["received_this_month_paise"] == 125050
     assert next(room for room in after_checkout["rooms"] if room["id"] == "room-101")["beds"][1]["occupied"] is False
+    assert next(room for room in after_checkout["rooms"] if room["id"] == "room-101")["beds"][1]["vacating"] is False
 
     audit = client.get("/api/audit").json()
     actions = {event["action"] for event in audit}
@@ -2568,6 +2597,7 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
         "/api/platform/clients",
         json={
             "owner_username": "missing-name",
+            "owner_email": "missing-name@example.com",
             "password": "New-owner-password1!",
             "hostel_name": "Missing Name Hostel",
             "hostel_address": "12 Palm Street, Central District",
@@ -2576,12 +2606,26 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
         headers={"X-CSRF-Token": platform_csrf},
     )
     assert missing_name.status_code == 422
+    missing_email = client.post(
+        "/api/platform/clients",
+        json={
+            "client_name": "Missing Email",
+            "owner_username": "missing-email",
+            "password": "New-owner-password1!",
+            "hostel_name": "Missing Email Hostel",
+            "hostel_address": "12 Palm Street, Central District",
+            "owner_mobile": "9876543210",
+        },
+        headers={"X-CSRF-Token": platform_csrf},
+    )
+    assert missing_email.status_code == 422
 
     created = client.post(
         "/api/platform/clients",
         json={
             "client_name": "  Bhanu  ",
             "owner_username": "new-owner",
+            "owner_email": "Bhanu.Owner@example.com",
             "password": "New-owner-password1!",
             "hostel_name": "New Owner Hostel",
             "hostel_address": "12 Palm Street, Central District",
@@ -2644,6 +2688,7 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
     assert saved_hostel["owner_mobile"] == "+919876543210"
     assert saved_client["owner_mobile"] == "+919876543210"
     assert saved_client["location"] == "Near Central Park"
+    assert saved_client["owner_email"] == "bhanu.owner@example.com"
     assert saved_client["client_name"] == "Bhanu"
     assert date.fromisoformat(saved_client["registered_on"]) <= datetime.now(ZoneInfo("Asia/Kolkata")).date()
     assert saved_client["age"] == "0.0"
@@ -2669,6 +2714,13 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
     assert "12 Palm Street" not in private_fields["address_ciphertext"]
     assert "Central Park" not in private_fields["location_ciphertext"]
     assert "9876543210" not in private_fields["owner_mobile_ciphertext"]
+    with database.read_connection() as connection:
+        private_owner_email = connection.execute(
+            "SELECT email_ciphertext, email_hash FROM staff WHERE id = ?",
+            (created.json()["owner_id"],),
+        ).fetchone()
+    assert "bhanu.owner@example.com" not in private_owner_email["email_ciphertext"]
+    assert private_owner_email["email_hash"] == main_module._owner_email_hash("bhanu.owner@example.com")
 
     with TestClient(app) as new_owner_client:
         owner_login = new_owner_client.post(
@@ -2676,6 +2728,7 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
         )
         assert owner_login.status_code == 200
         assert owner_login.json()["user"]["onboarding_required"] is True
+        assert new_owner_client.get("/api/session").json()["user"]["email"] == "bhanu.owner@example.com"
         assert new_owner_client.get("/api/dashboard").status_code == 403
         monkeypatch.setattr(config, "HOSTEL_SMTP_HOST", "smtp.example.com")
         monkeypatch.setattr(config, "HOSTEL_SMTP_FROM", "no-reply@example.com")
@@ -2690,6 +2743,12 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
             headers={"X-CSRF-Token": owner_login.json()["csrf_token"]},
         )
         assert verification.status_code == 200
+        wrong_email = new_owner_client.post(
+            "/api/session/email/verification/request",
+            json={"email": "different@example.com"},
+            headers={"X-CSRF-Token": owner_login.json()["csrf_token"]},
+        )
+        assert wrong_email.status_code == 422
         assert len(sent_owner_codes) == 1
         assert sent_owner_codes[0][0] == "bhanu.owner@example.com"
         assert sent_owner_codes[0][2] == "email_verification"
@@ -2774,6 +2833,7 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
         json={
             "client_name": "No Ground Client",
             "owner_username": "no-ground-owner",
+            "owner_email": "no-ground-owner@example.com",
             "password": "NoGround-password1!",
             "hostel_name": "No Ground Hostel",
             "hostel_address": "2 Upper Street, Central District",

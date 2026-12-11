@@ -315,6 +315,7 @@
     .beds { display: flex; gap: 5px; }
     .bed { width: 30px; height: 31px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0; border: 1px solid #dce8de; border-radius: 4px; background: #edf4ee; color: var(--green); }
     .bed.filled { border-color: #e8e8e2; background: #f1f1ed; color: #a0a39b; }
+    .bed.vacating { border-color: #e0ad3d; background: #fff1c7; color: #805b08; }
     .bed svg { width: 14px; height: 14px; }
     .bed-number { font-size: 9px; font-weight: 700; line-height: 10px; }
     .room-capacity { text-align: right; font-size: 11px; font-weight: 700; }
@@ -479,6 +480,12 @@
     @keyframes floor-panel-in { from { opacity: .65; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
     .floor-group:last-child { border-bottom: 0; }
     .floor-head { margin-bottom: 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .bed-status-legend { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; color: var(--muted); font-size: 9px; font-weight: 600; }
+    .bed-status-legend span { display: inline-flex; align-items: center; gap: 5px; }
+    .bed-status-dot { width: 9px; height: 9px; display: inline-block; border: 1px solid transparent; border-radius: 3px; }
+    .bed-status-dot.occupied { border-color: #e8e8e2; background: #f1f1ed; }
+    .bed-status-dot.vacating { border-color: #e0ad3d; background: #fff1c7; }
+    .bed-status-dot.available { border-color: #dce8de; background: #edf4ee; }
     .floor-title { margin: 0; font: 700 12px var(--display); }
     .floor-selector { padding: 12px 18px 0; display: flex; gap: 7px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; }
     .floor-selector-button { min-width: max-content; min-height: 44px; padding: 7px 12px; display: grid; align-content: center; gap: 2px; border: 1px solid rgba(34, 52, 43, 0.12); border-radius: 10px; color: var(--muted); background: rgba(255,255,255,0.82); text-align: left; transition: color .18s, border-color .18s, background-color .18s; }
@@ -528,6 +535,8 @@
     .delete-room-button:disabled { cursor: not-allowed; opacity: .55; }
     .room-pill.reserved { color: #7b5a08; background: #fff0b9; }
     .bed.reserved { border-color: #e2c35c; color: #76570d; background: #fff1bd; }
+    .schedule-checkout-button { min-height: 30px; padding: 0 8px; border: 1px solid #e6c977; border-radius: 8px; color: #76570d; background: #fff8df; font-size: 10px; font-weight: 700; cursor: pointer; }
+    .schedule-checkout-button:hover { background: #fff1bd; }
     .rent-form { margin-top: 10px; display: flex; align-items: center; gap: 6px; }
     .rent-form input { width: 96px; height: 30px; padding: 0 7px; border: 1px solid var(--line); border-radius: 8px; font-size: 10px; }
     .rent-form button { min-height: 30px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; color: var(--green-dark); background: white; font-size: 10px; font-weight: 700; }

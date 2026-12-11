@@ -205,6 +205,7 @@ class OwnerPasswordResetConfirmRequest(StrongPasswordRequest):
 class PlatformClientRequest(StrongPasswordRequest):
     client_name: str = Field(min_length=2, max_length=100)
     owner_username: str = Field(min_length=3, max_length=40, pattern=r"^[A-Za-z0-9._-]+$")
+    owner_email: str = Field(min_length=5, max_length=254)
     hostel_name: str = Field(min_length=2, max_length=100)
     hostel_address: str = Field(min_length=5, max_length=300)
     location: str | None = Field(default=None, max_length=160)
@@ -217,6 +218,11 @@ class PlatformClientRequest(StrongPasswordRequest):
         if not normalized:
             raise ValueError("Enter the client name.")
         return normalized
+
+    @field_validator("owner_email")
+    @classmethod
+    def clean_owner_email(cls, owner_email: str) -> str:
+        return _normalize_owner_email(owner_email)
 
     @field_validator("hostel_address")
     @classmethod
@@ -386,6 +392,12 @@ class ResidentProfileRequest(BaseModel):
     purpose_of_stay: str = Field(max_length=120)
     purpose_other: str = Field(default="", max_length=120)
     office_address: str = Field(max_length=300)
+
+
+class ResidentPlannedCheckoutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    planned_checkout_date: date | None = None
 
 
 class MonthlyReportSettingsRequest(BaseModel):
@@ -826,7 +838,7 @@ def current_staff(request: Request) -> dict[str, str]:
     with database.read_connection() as connection:
         row = connection.execute(
             "SELECT s.id, s.owner_id, s.username, s.role, s.active, s.email_verified_at, "
-            "s.password_reset_required, ss.csrf_token, ss.expires_at "
+            "s.email_ciphertext, s.password_reset_required, ss.csrf_token, ss.expires_at "
             "FROM sessions ss JOIN staff s ON s.id = ss.staff_id WHERE ss.token_hash = ?",
             (token_hash,),
         ).fetchone()
@@ -859,6 +871,7 @@ def current_staff(request: Request) -> dict[str, str]:
         "owner_id": row["owner_id"],
         "username": row["username"],
         "role": row["role"],
+        "email": decrypt_text(row["email_ciphertext"]) if row["email_ciphertext"] else "",
     }
 
 
@@ -1905,6 +1918,7 @@ def session_info(request: Request, staff: dict[str, str] = Depends(current_staff
             "role": staff["role"],
             "onboarding_required": request.state.owner_onboarding_required,
             "email_verified": request.state.owner_email_verified,
+            "email": staff["email"],
         },
         "csrf_token": request.state.csrf_token,
     }
@@ -1932,6 +1946,8 @@ def request_owner_email_verification(
         raise HTTPException(status_code=409, detail="Your email is already verified.")
     if not config.HOSTEL_SMTP_HOST or not config.HOSTEL_SMTP_FROM:
         raise HTTPException(status_code=503, detail="Email verification is unavailable. Contact the platform administrator.")
+    if staff["email"] and payload.email != staff["email"].casefold():
+        raise HTTPException(status_code=422, detail="Use the email address registered for this owner account.")
 
     now = datetime.now(timezone.utc)
     now_text = now.isoformat()
@@ -2341,6 +2357,7 @@ def serialize_resident(row: sqlite3.Row, documents: list[dict[str, str]]) -> dic
         "whatsapp_opt_in": bool(row["whatsapp_opt_in"]),
         "terms_accepted_at": row["terms_accepted_at"],
         "checked_out_at": row["checked_out_at"],
+        "planned_checkout_date": row["planned_checkout_date"],
         "documents": documents,
     }
 
@@ -2469,6 +2486,8 @@ def dashboard(
         occupancy_rows = connection.execute(
             "SELECT resident.room_id, MIN(hostel.id) AS hostel_id, COUNT(*) AS occupied_count, "
             "SUM(1 << (resident.bed_number - 1)) AS occupied_bed_mask, "
+            "SUM(CASE WHEN resident.planned_checkout_date IS NOT NULL "
+            "THEN 1 << (resident.bed_number - 1) ELSE 0 END) AS vacating_bed_mask, "
             "COALESCE(SUM(resident.amount_due_paise), 0) AS outstanding_paise, "
             "COUNT(CASE WHEN resident.payment_status = 'paid' THEN 1 END) AS paid_count, "
             "COUNT(CASE WHEN resident.payment_status = 'unpaid' THEN 1 END) AS unpaid_count, "
@@ -2500,6 +2519,7 @@ def dashboard(
             occupied_by_room[row["room_id"]] = {
                 "count": row["occupied_count"],
                 "bed_mask": row["occupied_bed_mask"] or 0,
+                "vacating_bed_mask": row["vacating_bed_mask"] or 0,
             }
             whatsapp_opt_in_by_hostel[row["hostel_id"]] = (
                 whatsapp_opt_in_by_hostel.get(row["hostel_id"], 0) + row["opted_in_count"]
@@ -2635,11 +2655,19 @@ def dashboard(
             }
             floors_by_id[row["floor_id"]] = floor
             hostel["floors"].append(floor)
-        occupancy = occupied_by_room.get(row["id"], {"count": 0, "bed_mask": 0})
+        occupancy = occupied_by_room.get(
+            row["id"],
+            {"count": 0, "bed_mask": 0, "vacating_bed_mask": 0},
+        )
         occupied_beds = {
             number
             for number in range(1, row["share_count"] + 1)
             if occupancy["bed_mask"] & (1 << (number - 1))
+        }
+        vacating_beds = {
+            number
+            for number in range(1, row["share_count"] + 1)
+            if occupancy["vacating_bed_mask"] & (1 << (number - 1))
         }
         reservation = bookings_by_room.get(row["id"])
         free_beds = [number for number in range(1, row["share_count"] + 1) if number not in occupied_beds]
@@ -2657,12 +2685,18 @@ def dashboard(
             "floor_number": row["floor_number"],
             "floor_type": row["floor_type"],
             "occupied": occupancy["count"],
+            "vacating": len(vacating_beds),
             "reserved": reservation is not None,
             "reservation_name": decrypt_text(reservation["student_name"]) if reservation and reservation["student_name"] else "",
             "reservation_visit_time": reservation["visit_time"] if reservation else "",
             "available_beds": len(free_beds) - len(reserved_beds),
             "beds": [
-                {"number": number, "occupied": number in occupied_beds, "reserved": number in reserved_beds}
+                {
+                    "number": number,
+                    "occupied": number in occupied_beds,
+                    "vacating": number in vacating_beds,
+                    "reserved": number in reserved_beds,
+                }
                 for number in range(1, row["share_count"] + 1)
             ],
         }
@@ -3258,7 +3292,7 @@ def platform_dashboard(account: dict[str, str] = Depends(current_platform_user))
         ).fetchone()
         client_rows = connection.execute(
             "SELECT owner.id AS owner_id, owner.username AS owner_username, "
-            "owner.client_name_ciphertext, owner.created_at AS registered_at, "
+            "owner.client_name_ciphertext, owner.email_ciphertext, owner.created_at AS registered_at, "
             "recent_login.last_login_at, hostel.id AS hostel_id, "
             "hostel.name AS hostel_name, hostel.location_ciphertext, hostel.owner_mobile_ciphertext "
             "FROM hostels hostel JOIN staff owner ON owner.id = hostel.owner_id "
@@ -3360,6 +3394,7 @@ def platform_dashboard(account: dict[str, str] = Depends(current_platform_user))
                 "client_name": decrypt_text(row["client_name_ciphertext"])
                 if row["client_name_ciphertext"]
                 else row["owner_username"],
+                "owner_email": decrypt_text(row["email_ciphertext"]) if row["email_ciphertext"] else "",
                 "hostel_id": row["hostel_id"],
                 "hostel_name": row["hostel_name"],
                 "location": decrypt_text(row["location_ciphertext"]) if row["location_ciphertext"] else "",
@@ -3507,6 +3542,7 @@ def create_platform_client(
     now = datetime.now(timezone.utc).isoformat()
     client_name = payload.client_name.strip()
     owner_username = payload.owner_username.strip()
+    owner_email = payload.owner_email
     hostel_name = payload.hostel_name.strip()
     hostel_address = payload.hostel_address.strip()
     location = payload.location.strip() if payload.location else ""
@@ -3520,13 +3556,16 @@ def create_platform_client(
             owner_referral_code = database.new_owner_referral_code(connection)
             connection.execute(
                 "INSERT INTO staff "
-                "(id, owner_id, username, client_name_ciphertext, owner_referral_code, password_reset_required, "
-                "password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, 'admin', ?)",
+                "(id, owner_id, username, client_name_ciphertext, email_ciphertext, email_hash, "
+                "owner_referral_code, password_reset_required, password_hash, role, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 'admin', ?)",
                 (
                     owner_id,
                     owner_id,
                     owner_username,
                     encrypt_text(client_name),
+                    encrypt_text(owner_email),
+                    _owner_email_hash(owner_email),
                     owner_referral_code,
                     hash_password(payload.password),
                     now,
@@ -7041,7 +7080,7 @@ def checkout_resident(resident_id: str, staff: dict[str, str] = Depends(require_
         if not row:
             raise HTTPException(status_code=404, detail="Active resident not found.")
         connection.execute(
-            "UPDATE residents SET checked_out_at = ? WHERE id = ?",
+            "UPDATE residents SET checked_out_at = ?, planned_checkout_date = NULL WHERE id = ?",
             (datetime.now(timezone.utc).isoformat(), resident_id),
         )
         database.write_audit(
@@ -7059,6 +7098,41 @@ def checkout_resident(resident_id: str, staff: dict[str, str] = Depends(require_
             },
         )
     return {"status": "checked_out"}
+
+
+@app.patch("/api/residents/{resident_id}/planned-checkout")
+def update_resident_planned_checkout(
+    resident_id: str,
+    payload: ResidentPlannedCheckoutRequest,
+    staff: dict[str, str] = Depends(require_write),
+) -> dict[str, str | None]:
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    planned_checkout_date = payload.planned_checkout_date
+    if planned_checkout_date and planned_checkout_date < today:
+        raise HTTPException(status_code=422, detail="The planned checkout date cannot be in the past.")
+    with database.transaction() as connection:
+        resident = connection.execute(
+            "SELECT resident.id FROM residents resident "
+            "JOIN rooms room ON room.id = resident.room_id JOIN floors floor ON floor.id = room.floor_id "
+            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE resident.id = ? AND resident.checked_out_at IS NULL AND hostel.owner_id = ?",
+            (resident_id, staff["owner_id"]),
+        ).fetchone()
+        if not resident:
+            raise HTTPException(status_code=404, detail="Active resident not found.")
+        connection.execute(
+            "UPDATE residents SET planned_checkout_date = ? WHERE id = ?",
+            (planned_checkout_date.isoformat() if planned_checkout_date else None, resident_id),
+        )
+        database.write_audit(
+            connection,
+            staff["id"],
+            "resident.planned_checkout_updated",
+            "resident",
+            resident_id,
+            {"planned_checkout_date": planned_checkout_date.isoformat() if planned_checkout_date else None},
+        )
+    return {"planned_checkout_date": planned_checkout_date.isoformat() if planned_checkout_date else None}
 
 
 @app.get("/api/documents/{document_id}")

@@ -361,6 +361,11 @@
       }
       if (session.user.email_verified) {
         window.location.replace('/owner/forgot-password');
+        return;
+      }
+      if (session.user.email) {
+        $('#owner-email').value = session.user.email;
+        $('#owner-email').readOnly = true;
       }
     } catch (error) {
       if (error.status === 401) {

@@ -167,6 +167,7 @@ CREATE TABLE IF NOT EXISTS residents (
     amount_due_paise INTEGER NOT NULL DEFAULT 0 CHECK (amount_due_paise >= 0),
     monthly_rent_paise INTEGER CHECK (monthly_rent_paise IS NULL OR monthly_rent_paise >= 0),
     next_rent_charge_date TEXT,
+    planned_checkout_date TEXT,
     aadhaar_last4_only INTEGER NOT NULL DEFAULT 0 CHECK (aadhaar_last4_only IN (0, 1)),
     whatsapp_opt_in INTEGER NOT NULL DEFAULT 0 CHECK (whatsapp_opt_in IN (0, 1)),
     created_by TEXT NOT NULL REFERENCES staff(id),
@@ -1025,6 +1026,17 @@ def initialize_database() -> None:
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (29, ?) ON CONFLICT DO NOTHING",
                     (now,),
                 )
+            migration_thirty = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 30"
+            ).fetchone()
+            if not migration_thirty:
+                connection.execute(
+                    "ALTER TABLE residents ADD COLUMN IF NOT EXISTS planned_checkout_date TEXT"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (30, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
         return
     with read_connection() as connection:
         existing_tables = {
@@ -1711,6 +1723,19 @@ def initialize_database() -> None:
                 )
                 connection.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (29, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            migration_thirty = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 30"
+            ).fetchone()
+            if not migration_thirty:
+                resident_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(residents)").fetchall()
+                }
+                if "planned_checkout_date" not in resident_columns:
+                    connection.execute("ALTER TABLE residents ADD COLUMN planned_checkout_date TEXT")
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (30, ?)",
                     (datetime.now(timezone.utc).isoformat(),),
                 )
             connection.execute(

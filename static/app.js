@@ -226,8 +226,9 @@
 
   function renderBeds(room) {
     return room.beds.map(bed => {
-      const status = bed.occupied ? 'occupied' : bed.reserved ? 'reserved' : 'available';
-      return `<span class="bed ${bed.occupied ? 'filled' : bed.reserved ? 'reserved' : ''}" title="Bed ${bed.number} ${status}" aria-label="Bed ${bed.number} ${status}">${bedIcon}<span class="bed-number">${bed.number}</span></span>`;
+      const status = bed.occupied ? (bed.vacating ? 'vacating' : 'occupied') : bed.reserved ? 'reserved' : 'available';
+      const className = bed.occupied ? (bed.vacating ? 'vacating' : 'filled') : bed.reserved ? 'reserved' : '';
+      return `<span class="bed ${className}" title="Bed ${bed.number} ${status}" aria-label="Bed ${bed.number} ${status}">${bedIcon}<span class="bed-number">${bed.number}</span></span>`;
     }).join('');
   }
 
@@ -303,7 +304,8 @@
       : `<span class="room-pill">${room.available_beds} open</span>`;
     const monthlyCharge = room.monthly_rent_paise > 0 ? ` · ${formatCurrency(room.monthly_rent_paise)}/month` : '';
     const roomType = room.ac_type === 'ac' ? 'AC' : 'Non-AC';
-    return `<article class="room-structure-tile ${room.reserved ? 'reserved' : ''}"><div class="room-tile-top"><div><div class="room-id"><span>Room ${escapeHTML(room.room_number)}</span>${editNumberButton}</div><div class="room-type">${room.share_count}-share · ${roomType} · ${room.occupied}/${room.share_count} occupied${monthlyCharge}</div></div>${badge}</div>${editNumberForm}<div class="beds" aria-label="${room.occupied} occupied, ${room.available_beds} available">${renderBeds(room)}</div>${deleteButton}</article>`;
+    const vacatingText = room.vacating ? ` · ${room.vacating} vacating` : '';
+    return `<article class="room-structure-tile ${room.reserved ? 'reserved' : ''}"><div class="room-tile-top"><div><div class="room-id"><span>Room ${escapeHTML(room.room_number)}</span>${editNumberButton}</div><div class="room-type">${room.share_count}-share · ${roomType} · ${room.occupied}/${room.share_count} occupied${vacatingText}${monthlyCharge}</div></div>${badge}</div>${editNumberForm}<div class="beds" aria-label="${room.occupied} occupied, ${room.vacating} vacating, ${room.available_beds} available">${renderBeds(room)}</div>${deleteButton}</article>`;
   }
 
   function roomLayoutCopyPlan(sourceFloor, targetFloor) {
@@ -466,7 +468,8 @@
               : '';
             const totalBeds = floor.rooms.reduce((total, room) => total + Number(room.share_count || 0), 0);
             const availableBeds = floor.rooms.reduce((total, room) => total + Number(room.available_beds || 0), 0);
-            return `<section class="floor-group" id="structure-floor-${escapeHTML(floor.id)}" data-structure-floor-panel data-floor-id="${escapeHTML(floor.id)}" ${floor.id !== selectedFloorId ? 'hidden' : ''}><div class="floor-head"><div><h3 class="floor-title">${escapeHTML(platformFloorLabel(floor, hostel.floors))}</h3><div class="section-subtitle">${floor.rooms.length} rooms · ${totalBeds} beds · ${availableBeds} available</div></div>${deleteFloor}</div>${roomsMarkup}${canManage ? renderFloorRoomForm(hostel, floor) : ''}</section>`;
+            const vacatingBeds = floor.rooms.reduce((total, room) => total + Number(room.vacating || 0), 0);
+            return `<section class="floor-group" id="structure-floor-${escapeHTML(floor.id)}" data-structure-floor-panel data-floor-id="${escapeHTML(floor.id)}" ${floor.id !== selectedFloorId ? 'hidden' : ''}><div class="floor-head"><div><h3 class="floor-title">${escapeHTML(platformFloorLabel(floor, hostel.floors))}</h3><div class="section-subtitle">${floor.rooms.length} rooms · ${totalBeds} beds · ${availableBeds} available${vacatingBeds ? ` · ${vacatingBeds} vacating` : ''}</div></div><div class="bed-status-legend" aria-label="Bed status colors"><span><i class="bed-status-dot occupied"></i>Occupied</span><span><i class="bed-status-dot vacating"></i>Vacating</span><span><i class="bed-status-dot available"></i>Vacant</span></div>${deleteFloor}</div>${roomsMarkup}${canManage ? renderFloorRoomForm(hostel, floor) : ''}</section>`;
           }).join('')}`
           : `<div class="layout-empty-state">${canManage ? 'Add your first floor using the form above.' : '<div>No floors configured yet.</div>'}</div>`;
         const highestFloorNumber = hostel.floors.reduce(
@@ -597,7 +600,7 @@
     if (!filtered.length) {
       return `<div class="table-empty">${searchValue.trim() ? 'No residents match your search.' : 'No active residents yet. Register a joiner to get started.'}</div>`;
     }
-    return `<div class="table-scroll"><table><thead><tr><th>Resident</th><th>Hostel / Floor / Room</th><th>Joining date</th><th>Next payment date</th><th>Payment</th><th>Documents</th><th>WhatsApp</th><th>Actions</th></tr></thead><tbody>${filtered.map(resident => `<tr><td><button class="resident-name-button" type="button" title="View full resident details" data-resident-details="${escapeHTML(resident.id)}">${escapeHTML(resident.name)}</button><div class="resident-contact">${escapeHTML(resident.mobile)}${resident.aadhaar_last4 ? ` · Aadhaar ending ${escapeHTML(resident.aadhaar_last4)}` : ''}</div>${resident.emergency_contact ? `<div class="resident-contact">Emergency: ${escapeHTML(resident.emergency_contact)}${resident.emergency_contact_relationship ? ` · ${escapeHTML(resident.emergency_contact_relationship)}` : ''}</div>` : ''}${resident.purpose_of_stay ? `<div class="resident-contact">Purpose: ${escapeHTML(resident.purpose_of_stay)}</div>` : ''}${resident.office_address ? `<div class="resident-contact">Workplace/college: ${escapeHTML(resident.office_address)}</div>` : ''}<div class="resident-contact">Rules accepted: ${resident.terms_accepted_at ? escapeHTML(formatDate(resident.terms_accepted_at.slice(0, 10))) : 'Not recorded'}</div></td><td><span class="room-pill">${escapeHTML(resident.room)} · Bed ${resident.bed_number}</span><div class="resident-contact">${escapeHTML(resident.hostel_name)} · ${floorLabel(resident.floor_number)}</div><div class="resident-contact">${escapeHTML(formatCurrency(resident.monthly_rent_paise))}/month</div></td><td>${escapeHTML(formatDate(resident.joining_date))}</td><td>${escapeHTML(formatDate(resident.payment_due_date))}</td><td>${resident.payment_status === 'unpaid' ? `<span class="payment-unpaid">${resident.amount_due_paise > 0 ? `${escapeHTML(formatCurrency(resident.amount_due_paise))} due` : 'Balance not entered'}</span>` : '<span class="payment-paid">Paid</span>'}</td><td>${residentDocuments(resident)}</td><td><span class="resident-contact">${resident.whatsapp_opt_in ? 'Opted in' : 'Not opted in'}</span><button class="consent-toggle" type="button" data-whatsapp-consent="${escapeHTML(resident.id)}">${resident.whatsapp_opt_in ? 'Opt out' : 'Record opt-in'}</button></td><td><div class="payment-actions">${resident.payment_status === 'unpaid' ? `${resident.amount_due_paise === 0 ? `<button class="mark-paid-button" type="button" data-set-balance="${escapeHTML(resident.id)}">Set balance</button>` : `<button class="mark-paid-button" type="button" data-set-balance="${escapeHTML(resident.id)}">Edit balance</button><button class="whatsapp-button" type="button" data-whatsapp="${escapeHTML(resident.id)}">Send reminder</button>`}<button class="mark-paid-button" type="button" data-mark-paid="${escapeHTML(resident.id)}">Mark paid</button>` : ''}<button class="exit-button" type="button" data-checkout="${escapeHTML(resident.id)}">Check out</button></div></td></tr>`).join('')}</tbody></table></div>`;
+    return `<div class="table-scroll"><table><thead><tr><th>Resident</th><th>Hostel / Floor / Room</th><th>Joining date</th><th>Next payment date</th><th>Payment</th><th>Documents</th><th>WhatsApp</th><th>Actions</th></tr></thead><tbody>${filtered.map(resident => `<tr><td><button class="resident-name-button" type="button" title="View full resident details" data-resident-details="${escapeHTML(resident.id)}">${escapeHTML(resident.name)}</button><div class="resident-contact">${escapeHTML(resident.mobile)}${resident.aadhaar_last4 ? ` · Aadhaar ending ${escapeHTML(resident.aadhaar_last4)}` : ''}</div>${resident.emergency_contact ? `<div class="resident-contact">Emergency: ${escapeHTML(resident.emergency_contact)}${resident.emergency_contact_relationship ? ` · ${escapeHTML(resident.emergency_contact_relationship)}` : ''}</div>` : ''}${resident.purpose_of_stay ? `<div class="resident-contact">Purpose: ${escapeHTML(resident.purpose_of_stay)}</div>` : ''}${resident.office_address ? `<div class="resident-contact">Workplace/college: ${escapeHTML(resident.office_address)}</div>` : ''}<div class="resident-contact">Rules accepted: ${resident.terms_accepted_at ? escapeHTML(formatDate(resident.terms_accepted_at.slice(0, 10))) : 'Not recorded'}</div></td><td><span class="room-pill">${escapeHTML(resident.room)} · Bed ${resident.bed_number}</span><div class="resident-contact">${escapeHTML(resident.hostel_name)} · ${floorLabel(resident.floor_number)}</div><div class="resident-contact">${escapeHTML(formatCurrency(resident.monthly_rent_paise))}/month</div></td><td>${escapeHTML(formatDate(resident.joining_date))}</td><td>${escapeHTML(formatDate(resident.payment_due_date))}</td><td>${resident.payment_status === 'unpaid' ? `<span class="payment-unpaid">${resident.amount_due_paise > 0 ? `${escapeHTML(formatCurrency(resident.amount_due_paise))} due` : 'Balance not entered'}</span>` : '<span class="payment-paid">Paid</span>'}</td><td>${residentDocuments(resident)}</td><td><span class="resident-contact">${resident.whatsapp_opt_in ? 'Opted in' : 'Not opted in'}</span><button class="consent-toggle" type="button" data-whatsapp-consent="${escapeHTML(resident.id)}">${resident.whatsapp_opt_in ? 'Opt out' : 'Record opt-in'}</button></td><td><div class="payment-actions">${resident.payment_status === 'unpaid' ? `${resident.amount_due_paise === 0 ? `<button class="mark-paid-button" type="button" data-set-balance="${escapeHTML(resident.id)}">Set balance</button>` : `<button class="mark-paid-button" type="button" data-set-balance="${escapeHTML(resident.id)}">Edit balance</button><button class="whatsapp-button" type="button" data-whatsapp="${escapeHTML(resident.id)}">Send reminder</button>`}<button class="mark-paid-button" type="button" data-mark-paid="${escapeHTML(resident.id)}">Mark paid</button>` : ''}${resident.planned_checkout_date ? `<span class="resident-contact">Vacating ${escapeHTML(formatDate(resident.planned_checkout_date))}</span><button class="schedule-checkout-button" type="button" data-schedule-checkout="${escapeHTML(resident.id)}">Edit exit date</button><button class="schedule-checkout-button" type="button" data-cancel-checkout="${escapeHTML(resident.id)}">Cancel exit</button>` : `<button class="schedule-checkout-button" type="button" data-schedule-checkout="${escapeHTML(resident.id)}">Schedule exit</button>`}<button class="exit-button" type="button" data-checkout="${escapeHTML(resident.id)}">Check out</button></div></td></tr>`).join('')}</tbody></table></div>`;
   }
 
   function exitedResidentRows() {
@@ -1226,7 +1229,7 @@
       button.disabled = clients.length === 0;
     });
     $('#platform-client-list').innerHTML = visibleClients.length
-      ? `<table><thead><tr><th>Client name</th><th>Hostel name</th><th>Mobile number</th><th>Location</th><th>Registered on</th><th title="Y.M notation: 0.1 is 1 month; 0.12 is 12 months; 1.1 is 13 months.">Age (Y.M)</th><th>Action</th></tr></thead><tbody>${visibleClients.map(client => `<tr><td class="resident-name" data-label="Client name"><span class="platform-client-value">${escapeHTML(client.client_name || client.owner_username)}</span></td><td data-label="Hostel name"><span class="platform-client-value">${escapeHTML(client.hostel_name)}</span></td><td data-label="Mobile number"><span class="platform-client-value">${escapeHTML(client.owner_mobile || '—')}</span></td><td data-label="Location"><span class="platform-client-value">${escapeHTML(client.location || '—')}</span></td><td data-label="Registered on"><span class="platform-client-value">${escapeHTML(formatDate(client.registered_on))}</span></td><td data-label="Age (Y.M)"><span class="platform-client-value">${escapeHTML(client.age)}</span></td><td data-label="Action"><button class="delete-owner-button" type="button" data-delete-owner="${escapeHTML(client.owner_id)}" data-owner-name="${escapeHTML(client.client_name || client.owner_username)}">Delete account</button></td></tr>`).join('')}</tbody></table>`
+      ? `<table><thead><tr><th>Client name</th><th>Email address</th><th>Hostel name</th><th>Mobile number</th><th>Location</th><th>Registered on</th><th title="Y.M notation: 0.1 is 1 month; 0.12 is 12 months; 1.1 is 13 months.">Age (Y.M)</th><th>Action</th></tr></thead><tbody>${visibleClients.map(client => `<tr><td class="resident-name" data-label="Client name"><span class="platform-client-value">${escapeHTML(client.client_name || client.owner_username)}</span></td><td data-label="Email address"><span class="platform-client-value">${escapeHTML(client.owner_email || '—')}</span></td><td data-label="Hostel name"><span class="platform-client-value">${escapeHTML(client.hostel_name)}</span></td><td data-label="Mobile number"><span class="platform-client-value">${escapeHTML(client.owner_mobile || '—')}</span></td><td data-label="Location"><span class="platform-client-value">${escapeHTML(client.location || '—')}</span></td><td data-label="Registered on"><span class="platform-client-value">${escapeHTML(formatDate(client.registered_on))}</span></td><td data-label="Age (Y.M)"><span class="platform-client-value">${escapeHTML(client.age)}</span></td><td data-label="Action"><button class="delete-owner-button" type="button" data-delete-owner="${escapeHTML(client.owner_id)}" data-owner-name="${escapeHTML(client.client_name || client.owner_username)}">Delete account</button></td></tr>`).join('')}</tbody></table>`
       : `<div class="table-empty">${clientFilter === 'active' ? 'No active clients registered yet.' : 'No inactive clients. Clients move here after more than two months without a successful sign-in.'}</div>`;
     const referralCodes = state.platform.marketing_referral_codes || [];
     $('#marketing-referral-list').innerHTML = referralCodes.length
@@ -1778,6 +1781,7 @@
           body: JSON.stringify({
             client_name: payload.get('client_name'),
             owner_username: payload.get('owner_username'),
+            owner_email: payload.get('owner_email'),
             password: payload.get('password'),
             hostel_name: payload.get('hostel_name'),
             hostel_address: payload.get('hostel_address'),
@@ -2639,6 +2643,49 @@
     }
 
     const checkoutButton = event.target.closest('[data-checkout]');
+    const scheduleCheckoutButton = event.target.closest('[data-schedule-checkout]');
+    if (scheduleCheckoutButton) {
+      const resident = state.residents.find(item => item.id === scheduleCheckoutButton.dataset.scheduleCheckout);
+      if (!resident) return;
+      const now = new Date();
+      const today = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+      const plannedDate = window.prompt(
+        `When will ${resident.name} leave?`,
+        resident.planned_checkout_date || today,
+      );
+      if (!plannedDate) return;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(plannedDate) || plannedDate < today) {
+        showToast('Choose today or a future checkout date.');
+        return;
+      }
+      try {
+        await apiRequest(`/api/residents/${encodeURIComponent(resident.id)}/planned-checkout`, {
+          method: 'PATCH',
+          body: JSON.stringify({ planned_checkout_date: plannedDate }),
+        });
+        await refreshDashboard();
+        showToast(`${resident.name}'s bed is marked vacating from ${formatDate(plannedDate)}.`);
+      } catch (error) {
+        showToast(error.message);
+      }
+    }
+
+    const cancelCheckoutButton = event.target.closest('[data-cancel-checkout]');
+    if (cancelCheckoutButton) {
+      const resident = state.residents.find(item => item.id === cancelCheckoutButton.dataset.cancelCheckout);
+      if (!resident || !window.confirm(`Cancel the planned checkout for ${resident.name}?`)) return;
+      try {
+        await apiRequest(`/api/residents/${encodeURIComponent(resident.id)}/planned-checkout`, {
+          method: 'PATCH',
+          body: JSON.stringify({ planned_checkout_date: null }),
+        });
+        await refreshDashboard();
+        showToast(`Planned checkout cancelled for ${resident.name}.`);
+      } catch (error) {
+        showToast(error.message);
+      }
+    }
+
     if (checkoutButton) {
       const resident = state.residents.find(item => item.id === checkoutButton.dataset.checkout);
       if (!resident || !window.confirm(`Check out ${resident.name} from ${resident.hostel_name}, ${floorLabel(resident.floor_number)}, Room ${resident.room}, Bed ${resident.bed_number}? This will free the bed.`)) return;
