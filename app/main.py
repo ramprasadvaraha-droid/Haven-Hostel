@@ -150,6 +150,8 @@ class OwnerEmailVerificationCodeRequest(BaseModel):
 class OwnerSignupRequest(StrongPasswordRequest):
     owner_name: str = Field(min_length=2, max_length=100)
     hostel_name: str = Field(min_length=2, max_length=100)
+    hostel_address: str = Field(min_length=5, max_length=300)
+    location: str | None = Field(default=None, max_length=160)
     mobile: str = Field(min_length=10, max_length=20, pattern=r"^\+?[0-9\s().-]{10,20}$")
     email: str = Field(min_length=5, max_length=254)
     referral_code: str | None = Field(default=None, max_length=40)
@@ -161,6 +163,19 @@ class OwnerSignupRequest(StrongPasswordRequest):
         if not normalized:
             raise ValueError("This field cannot be blank.")
         return normalized
+
+    @field_validator("hostel_address")
+    @classmethod
+    def clean_hostel_address(cls, hostel_address: str) -> str:
+        normalized = hostel_address.strip()
+        if not normalized:
+            raise ValueError("Enter the hostel address.")
+        return normalized
+
+    @field_validator("location")
+    @classmethod
+    def clean_location(cls, location: str | None) -> str | None:
+        return location.strip() or None if location else None
 
     @field_validator("email")
     @classmethod
@@ -1616,6 +1631,8 @@ def owner_sign_up(payload: OwnerSignupRequest, request: Request) -> dict[str, st
     verification_id = str(uuid.uuid4())
     code = f"{secrets.randbelow(100_000_000):08d}"
     owner_mobile = _normalize_phone(payload.mobile)
+    hostel_address = payload.hostel_address.strip()
+    location = payload.location.strip() if payload.location else ""
 
     with database.transaction() as connection:
         email_attempts = connection.execute(
@@ -1705,9 +1722,18 @@ def owner_sign_up(payload: OwnerSignupRequest, request: Request) -> dict[str, st
             )
             connection.execute(
                 "INSERT INTO hostels "
-                "(id, owner_id, name, owner_mobile_ciphertext, created_by, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (hostel_id, owner_id, payload.hostel_name, encrypt_text(owner_mobile), owner_id, now_text),
+                "(id, owner_id, name, address_ciphertext, location_ciphertext, owner_mobile_ciphertext, "
+                "created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    hostel_id,
+                    owner_id,
+                    payload.hostel_name,
+                    encrypt_text(hostel_address),
+                    encrypt_text(location) if location else None,
+                    encrypt_text(owner_mobile),
+                    owner_id,
+                    now_text,
+                ),
             )
             connection.execute(
                 "INSERT INTO staff_email_verifications "
@@ -3083,6 +3109,139 @@ def deactivate_marketing_referral_code(
             {"updated_by": account["username"]},
         )
     return {"ok": True}
+
+
+@app.delete("/api/platform/owners/{owner_id}")
+def delete_platform_owner(
+    owner_id: str,
+    account: dict[str, str] = Depends(require_platform_write),
+) -> dict[str, object]:
+    document_paths: list[str] = []
+    deleted_counts = {"hostels": 0, "residents": 0, "staff": 0}
+    with database.transaction() as connection:
+        owner = connection.execute(
+            "SELECT id, username FROM staff WHERE id = ? AND role = 'admin'",
+            (owner_id,),
+        ).fetchone()
+        if not owner:
+            raise HTTPException(status_code=404, detail="Hostel owner not found.")
+
+        hostel_ids = [
+            row["id"]
+            for row in connection.execute(
+                "SELECT id FROM hostels WHERE owner_id = ?",
+                (owner_id,),
+            ).fetchall()
+        ]
+        document_paths = [
+            row["encrypted_path"]
+            for row in connection.execute(
+                "SELECT document.encrypted_path FROM documents document "
+                "JOIN residents resident ON resident.id = document.resident_id "
+                "JOIN rooms room ON room.id = resident.room_id "
+                "JOIN floors floor ON floor.id = room.floor_id "
+                "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+                "WHERE hostel.owner_id = ?",
+                (owner_id,),
+            ).fetchall()
+        ]
+        resident_ids = [
+            row["id"]
+            for row in connection.execute(
+                "SELECT resident.id FROM residents resident "
+                "JOIN rooms room ON room.id = resident.room_id "
+                "JOIN floors floor ON floor.id = room.floor_id "
+                "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+                "WHERE hostel.owner_id = ?",
+                (owner_id,),
+            ).fetchall()
+        ]
+
+        connection.execute(
+            "DELETE FROM registration_applications WHERE hostel_id IN "
+            "(SELECT id FROM hostels WHERE owner_id = ?)",
+            (owner_id,),
+        )
+        connection.execute(
+            "DELETE FROM registration_invites WHERE hostel_id IN "
+            "(SELECT id FROM hostels WHERE owner_id = ?)",
+            (owner_id,),
+        )
+        connection.execute(
+            "DELETE FROM bookings WHERE owner_id = ? OR hostel_id IN "
+            "(SELECT id FROM hostels WHERE owner_id = ?)",
+            (owner_id, owner_id),
+        )
+        connection.execute(
+            "DELETE FROM resident_roster_imports WHERE hostel_id IN "
+            "(SELECT id FROM hostels WHERE owner_id = ?)",
+            (owner_id,),
+        )
+        connection.execute(
+            "DELETE FROM resident_account_entries WHERE hostel_id IN "
+            "(SELECT id FROM hostels WHERE owner_id = ?)",
+            (owner_id,),
+        )
+        connection.execute(
+            "DELETE FROM documents WHERE resident_id IN "
+            "(SELECT resident.id FROM residents resident "
+            "JOIN rooms room ON room.id = resident.room_id "
+            "JOIN floors floor ON floor.id = room.floor_id "
+            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE hostel.owner_id = ?)",
+            (owner_id,),
+        )
+        connection.execute(
+            "DELETE FROM residents WHERE id IN "
+            "(SELECT resident.id FROM residents resident "
+            "JOIN rooms room ON room.id = resident.room_id "
+            "JOIN floors floor ON floor.id = room.floor_id "
+            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE hostel.owner_id = ?)",
+            (owner_id,),
+        )
+        connection.execute("DELETE FROM subscription_payments WHERE owner_id = ?", (owner_id,))
+        connection.execute("DELETE FROM hostels WHERE owner_id = ?", (owner_id,))
+        connection.execute(
+            "UPDATE staff SET referred_by_owner_id = NULL WHERE referred_by_owner_id = ?",
+            (owner_id,),
+        )
+        deleted_counts["staff"] = connection.execute(
+            "DELETE FROM staff WHERE owner_id = ?",
+            (owner_id,),
+        ).rowcount
+        deleted_counts["hostels"] = len(hostel_ids)
+        deleted_counts["residents"] = len(resident_ids)
+        database.write_audit(
+            connection,
+            None,
+            "platform.owner_deleted",
+            "staff",
+            owner_id,
+            {
+                "owner_username": owner["username"],
+                "hostels_deleted": deleted_counts["hostels"],
+                "residents_deleted": deleted_counts["residents"],
+                "staff_deleted": deleted_counts["staff"],
+                "deleted_by": account["username"],
+            },
+        )
+
+    for document_path in document_paths:
+        try:
+            remove_encrypted_document(document_path)
+        except (OSError, RuntimeError, ValueError, httpx.HTTPError) as error:
+            logger.exception("Failed to remove a document while deleting owner %s.", owner_id)
+            raise HTTPException(
+                status_code=503,
+                detail="The owner account was deleted, but one or more stored documents could not be removed.",
+            ) from error
+
+    return {
+        "ok": True,
+        "owner_id": owner_id,
+        "deleted": deleted_counts,
+    }
 
 
 @app.get("/api/platform/dashboard")

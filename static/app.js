@@ -1226,7 +1226,7 @@
       button.disabled = clients.length === 0;
     });
     $('#platform-client-list').innerHTML = visibleClients.length
-      ? `<table><thead><tr><th>Client name</th><th>Hostel name</th><th>Mobile number</th><th>Location</th><th>Registered on</th><th title="Y.M notation: 0.1 is 1 month; 0.12 is 12 months; 1.1 is 13 months.">Age (Y.M)</th></tr></thead><tbody>${visibleClients.map(client => `<tr><td class="resident-name" data-label="Client name"><span class="platform-client-value">${escapeHTML(client.client_name || client.owner_username)}</span></td><td data-label="Hostel name"><span class="platform-client-value">${escapeHTML(client.hostel_name)}</span></td><td data-label="Mobile number"><span class="platform-client-value">${escapeHTML(client.owner_mobile || '—')}</span></td><td data-label="Location"><span class="platform-client-value">${escapeHTML(client.location || '—')}</span></td><td data-label="Registered on"><span class="platform-client-value">${escapeHTML(formatDate(client.registered_on))}</span></td><td data-label="Age (Y.M)"><span class="platform-client-value">${escapeHTML(client.age)}</span></td></tr>`).join('')}</tbody></table>`
+      ? `<table><thead><tr><th>Client name</th><th>Hostel name</th><th>Mobile number</th><th>Location</th><th>Registered on</th><th title="Y.M notation: 0.1 is 1 month; 0.12 is 12 months; 1.1 is 13 months.">Age (Y.M)</th><th>Action</th></tr></thead><tbody>${visibleClients.map(client => `<tr><td class="resident-name" data-label="Client name"><span class="platform-client-value">${escapeHTML(client.client_name || client.owner_username)}</span></td><td data-label="Hostel name"><span class="platform-client-value">${escapeHTML(client.hostel_name)}</span></td><td data-label="Mobile number"><span class="platform-client-value">${escapeHTML(client.owner_mobile || '—')}</span></td><td data-label="Location"><span class="platform-client-value">${escapeHTML(client.location || '—')}</span></td><td data-label="Registered on"><span class="platform-client-value">${escapeHTML(formatDate(client.registered_on))}</span></td><td data-label="Age (Y.M)"><span class="platform-client-value">${escapeHTML(client.age)}</span></td><td data-label="Action"><button class="delete-owner-button" type="button" data-delete-owner="${escapeHTML(client.owner_id)}" data-owner-name="${escapeHTML(client.client_name || client.owner_username)}">Delete account</button></td></tr>`).join('')}</tbody></table>`
       : `<div class="table-empty">${clientFilter === 'active' ? 'No active clients registered yet.' : 'No inactive clients. Clients move here after more than two months without a successful sign-in.'}</div>`;
     const referralCodes = state.platform.marketing_referral_codes || [];
     $('#marketing-referral-list').innerHTML = referralCodes.length
@@ -2172,6 +2172,24 @@
     }
   });
   document.addEventListener('click', async event => {
+    const deleteOwnerButton = event.target.closest('[data-delete-owner]');
+    if (deleteOwnerButton) {
+      const ownerName = deleteOwnerButton.dataset.ownerName;
+      if (!window.confirm(`Permanently delete ${ownerName} and all of their hostel data? This cannot be undone.`)) return;
+      deleteOwnerButton.disabled = true;
+      try {
+        const deleted = await apiRequest(
+          `/api/platform/owners/${encodeURIComponent(deleteOwnerButton.dataset.deleteOwner)}`,
+          { method: 'DELETE' },
+        );
+        await refreshPlatformDashboard();
+        showToast(`${ownerName} deleted (${deleted.deleted.hostels} hostel${deleted.deleted.hostels === 1 ? '' : 's'}, ${deleted.deleted.residents} resident${deleted.deleted.residents === 1 ? '' : 's'}).`);
+      } catch (error) {
+        showToast(error.message);
+        deleteOwnerButton.disabled = false;
+      }
+    }
+
     const copyReferralButton = event.target.closest('[data-copy-referral]');
     if (copyReferralButton) {
       const status = $('#marketing-referral-status');

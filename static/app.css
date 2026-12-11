@@ -99,6 +99,9 @@
     .platform-client-list { overflow-x: auto; }
     .platform-client-list table { min-width: 620px; }
     .platform-client-list td { vertical-align: middle; }
+    .delete-owner-button { min-height: 32px; padding: 0 10px; border: 1px solid #efc7bf; border-radius: 5px; color: #8e3527; background: #fff7f5; font-size: 10px; font-weight: 700; cursor: pointer; }
+    .delete-owner-button:hover { border-color: #d99082; background: #fff0ed; }
+    .delete-owner-button:disabled { opacity: .55; cursor: wait; }
     .platform-layout-select { max-width: 320px; }
     @media (max-width: 650px) {
       .marketing-referral-form { grid-template-columns: 1fr; }

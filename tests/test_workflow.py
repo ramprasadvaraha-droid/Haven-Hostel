@@ -249,8 +249,8 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
     response = client.get("/")
 
     assert response.status_code == 200
-    assert 'href="/static/app.css?v=20261211-influencer-referrals"' in response.text
-    assert 'src="/static/app.js?v=20261211-influencer-referrals"' in response.text
+    assert 'href="/static/app.css?v=20261211-owner-deletion"' in response.text
+    assert 'src="/static/app.js?v=20261211-owner-deletion"' in response.text
     assert 'id="landing-screen"' in response.text
     assert 'id="hostel-app"' in response.text
     assert 'id="platform-app"' in response.text
@@ -2993,6 +2993,114 @@ def test_owner_room_type_charges_flow_through_rooms_vacancy_and_booking(logged_i
     assert resident["mobile"] == "+919876543210"
 
 
+def test_platform_can_delete_owner_account_and_scoped_data(logged_in_client):
+    client, _ = logged_in_client
+    platform_csrf = login_platform(client)
+    encrypted_document = save_encrypted_document(b"dummy resident document")
+    now = datetime.now(timezone.utc).isoformat()
+    with database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO staff "
+            "(id, owner_id, username, password_hash, role, owner_referral_code, created_at) "
+            "VALUES (?, ?, ?, ?, 'admin', ?, ?)",
+            (
+                "delete-owner",
+                "delete-owner",
+                "delete-owner",
+                hash_password("Delete-owner-password1!"),
+                "HAVEN-DELETEOWNER",
+                now,
+            ),
+        )
+        connection.execute(
+            "INSERT INTO hostels (id, owner_id, name, created_by, created_at) VALUES (?, ?, ?, ?, ?)",
+            ("delete-hostel", "delete-owner", "Delete Hostel", "delete-owner", now),
+        )
+        connection.execute(
+            "INSERT INTO floors (id, hostel_id, floor_number, created_at) VALUES (?, ?, 1, ?)",
+            ("delete-floor", "delete-hostel", now),
+        )
+        connection.execute(
+            "INSERT INTO rooms (id, floor_id, room_number, share_count, created_at) VALUES (?, ?, '101', 2, ?)",
+            ("delete-room", "delete-floor", now),
+        )
+        connection.execute(
+            "INSERT INTO residents "
+            "(id, owner_id, name_ciphertext, mobile_ciphertext, room_id, bed_number, joining_date, "
+            "payment_due_date, payment_status, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 1, ?, ?, 'unpaid', ?, ?)",
+            (
+                "delete-resident",
+                "delete-owner",
+                encrypt_text("Delete Resident"),
+                encrypt_text("+919876543211"),
+                "delete-room",
+                date.today().isoformat(),
+                date.today().isoformat(),
+                "delete-owner",
+                now,
+            ),
+        )
+        connection.execute(
+            "INSERT INTO documents (id, resident_id, kind, encrypted_path, media_type, created_at) "
+            "VALUES (?, ?, 'person_photo', ?, 'image/png', ?)",
+            ("delete-document", "delete-resident", encrypted_document, now),
+        )
+        connection.execute(
+            "INSERT INTO bookings "
+            "(id, owner_id, hostel_id, phone, phone_hash, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, '9876543211', ?, 'enquiry', ?, ?)",
+            ("delete-booking", "delete-owner", "delete-hostel", hash_address("9876543211"), now, now),
+        )
+
+    subscription = client.post(
+        "/api/platform/subscriptions",
+        json={
+            "owner_id": "delete-owner",
+            "billing_period": "2026-11",
+            "amount": 5000,
+            "due_date": "2026-11-10",
+        },
+        headers={"X-CSRF-Token": platform_csrf},
+    )
+    assert subscription.status_code == 201
+
+    deleted = client.delete(
+        "/api/platform/owners/delete-owner",
+        headers={"X-CSRF-Token": platform_csrf},
+    )
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted"] == {"hostels": 1, "residents": 1, "staff": 1}
+    assert client.delete(
+        "/api/platform/owners/delete-owner",
+        headers={"X-CSRF-Token": platform_csrf},
+    ).status_code == 404
+
+    with database.read_connection() as connection:
+        for table in (
+            "staff",
+            "hostels",
+            "floors",
+            "rooms",
+            "residents",
+            "documents",
+            "bookings",
+            "subscription_payments",
+        ):
+            assert connection.execute(
+                "SELECT 1 FROM " + table + " WHERE "
+                + ("id = ?" if table != "subscription_payments" else "owner_id = ?"),
+                ("delete-owner" if table == "staff" else "delete-hostel" if table == "hostels"
+                 else "delete-floor" if table == "floors" else "delete-room" if table == "rooms"
+                 else "delete-resident" if table == "residents" else "delete-document"
+                 if table == "documents" else "delete-booking" if table == "bookings"
+                 else "delete-owner",),
+            ).fetchone() is None
+        assert connection.execute("SELECT 1 FROM staff WHERE id = 'admin-id'").fetchone()
+        assert connection.execute("SELECT 1 FROM hostels WHERE id = 'test-hostel'").fetchone()
+    assert not (config.DOCUMENTS_DIR / encrypted_document).exists()
+
+
 def test_platform_subscription_payment_moves_from_pending_to_received(logged_in_client):
     client, _ = logged_in_client
     platform_csrf = login_platform(client)
@@ -4381,6 +4489,8 @@ def test_owner_self_signup_requires_email_code_and_creates_first_hostel(
             json={
                 "owner_name": "Asha Rao",
                 "hostel_name": "Green Haven",
+                "hostel_address": "12 Palm Street, Central District",
+                "location": "Near Central Park",
                 "mobile": "9876543210",
                 "email": "Asha.Owner@example.com",
                 "password": "Owner-Strong1!",
@@ -4393,6 +4503,8 @@ def test_owner_self_signup_requires_email_code_and_creates_first_hostel(
             json={
                 "owner_name": "Asha Rao",
                 "hostel_name": "Green Haven",
+                "hostel_address": "12 Palm Street, Central District",
+                "location": "Near Central Park",
                 "mobile": "9876543210",
                 "email": "Asha.Owner@example.com",
                 "password": "Owner-Strong1!",
@@ -4430,6 +4542,8 @@ def test_owner_self_signup_requires_email_code_and_creates_first_hostel(
         dashboard = client.get("/api/dashboard")
         assert dashboard.status_code == 200
         assert dashboard.json()["hostels"][0]["name"] == "Green Haven"
+        assert dashboard.json()["hostels"][0]["address"] == "12 Palm Street, Central District"
+        assert dashboard.json()["hostels"][0]["location"] == "Near Central Park"
         assert dashboard.json()["hostels"][0]["owner_mobile"] == "+919876543210"
         referral_code = dashboard.json()["user"]["owner_referral_code"]
         assert referral_code.startswith("HAVEN-")
@@ -4440,6 +4554,9 @@ def test_owner_self_signup_requires_email_code_and_creates_first_hostel(
                 "SELECT client_name_ciphertext, email_ciphertext, email_hash, referral_code, "
                 "owner_referral_code, referred_by_owner_id, active, email_verified_at, password_reset_required "
                 "FROM staff WHERE email_hash IS NOT NULL"
+            ).fetchone()
+            hostel_private = connection.execute(
+                "SELECT address_ciphertext, location_ciphertext FROM hostels WHERE name = 'Green Haven'"
             ).fetchone()
             hostel = connection.execute(
                 "SELECT owner_mobile_ciphertext FROM hostels WHERE name = ?",
@@ -4453,6 +4570,8 @@ def test_owner_self_signup_requires_email_code_and_creates_first_hostel(
         assert owner["referred_by_owner_id"] == "referring-owner"
         assert "Asha Rao" not in owner["client_name_ciphertext"]
         assert "asha.owner@example.com" not in owner["email_ciphertext"]
+        assert "12 Palm Street" not in hostel_private["address_ciphertext"]
+        assert "Central Park" not in hostel_private["location_ciphertext"]
         assert "9876543210" not in hostel["owner_mobile_ciphertext"]
 
     with TestClient(app) as returning_owner:
@@ -4507,6 +4626,8 @@ def test_marketing_referral_code_is_attributed_to_owner_signup(
             json={
                 "owner_name": "Nisha Owner",
                 "hostel_name": "Influencer Hostel",
+                "hostel_address": "8 Campus Road",
+                "location": "University Area",
                 "mobile": "9876543211",
                 "email": "nisha.owner@example.com",
                 "password": "Owner-Strong2!",

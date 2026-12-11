@@ -187,6 +187,8 @@
         body: JSON.stringify({
           owner_name: $('#signup-owner-name').value.trim(),
           hostel_name: $('#signup-hostel-name').value.trim(),
+          hostel_address: $('#signup-hostel-address').value.trim(),
+          location: $('#signup-location').value.trim(),
           mobile: $('#signup-mobile').value.trim(),
           email: $('#signup-email').value.trim(),
           password: $('#signup-password').value,
