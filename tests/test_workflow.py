@@ -2356,7 +2356,8 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     assert 'name="purpose_of_stay" required' in registration_page.text
     assert 'name="office_address" maxlength="300" autocomplete="street-address" placeholder="Workplace or college address" required' in registration_page.text
     assert 'name="aadhaar_photo" type="file" accept="image/jpeg,image/png,image/webp" required' in registration_page.text
-    assert 'src="/static/registration.js?v=20261213-registration-upload-size"' in registration_page.text
+    assert registration_page.text.count("up to 10 MB.") == 2
+    assert 'src="/static/registration.js?v=20261213-registration-upload-10mb"' in registration_page.text
     assert "Encrypted backups may retain older copies." in registration_page.text
     assert "<details class=" in registration_page.text
     assert 'id="registration-terms-content"' in registration_page.text

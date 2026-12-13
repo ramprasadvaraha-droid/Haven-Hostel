@@ -63,8 +63,8 @@
         <div class="field"><label for="guest-purpose-of-stay">Purpose of stay <span class="help">(required)</span></label><select id="guest-purpose-of-stay" name="purpose_of_stay" required><option value="">Choose purpose of stay</option><option value="Work">Work</option><option value="Studies">Studies</option><option value="Other">Other</option></select></div>
         <div class="field" id="purpose-other-field" hidden><label for="guest-purpose-other">Please describe <span class="help">(required for Other)</span></label><input id="guest-purpose-other" name="purpose_other" maxlength="120" placeholder="Briefly describe your purpose"></div>
         <div class="field full"><label for="guest-office-address">Workplace/college address <span class="help">(required)</span></label><input id="guest-office-address" name="office_address" maxlength="300" autocomplete="street-address" placeholder="Workplace or college address" required></div>
-        <div class="field"><label for="guest-photo">Person photo</label><input id="guest-photo" name="person_photo" type="file" accept="image/jpeg,image/png,image/webp" required><span class="help">Required. JPEG, PNG, or WebP; up to 5 MB.</span><div class="photo-preview" data-photo-preview-for="guest-photo" hidden><img alt="Selected person photo preview"><span>Check that this is the correct photo before submitting.</span></div></div>
-        <div class="field"><label for="aadhaar-photo">Aadhaar photo <span class="help">(required)</span></label><input id="aadhaar-photo" name="aadhaar_photo" type="file" accept="image/jpeg,image/png,image/webp" required><span class="help">JPEG, PNG, or WebP; up to 5 MB.</span><div class="photo-preview" data-photo-preview-for="aadhaar-photo" hidden><img alt="Selected Aadhaar photo preview"><span>Check that this is the correct image before submitting.</span></div></div>
+        <div class="field"><label for="guest-photo">Person photo</label><input id="guest-photo" name="person_photo" type="file" accept="image/jpeg,image/png,image/webp" required><span class="help">Required. JPEG, PNG, or WebP; up to 10 MB.</span><div class="photo-preview" data-photo-preview-for="guest-photo" hidden><img alt="Selected person photo preview"><span>Check that this is the correct photo before submitting.</span></div></div>
+        <div class="field"><label for="aadhaar-photo">Aadhaar photo <span class="help">(required)</span></label><input id="aadhaar-photo" name="aadhaar_photo" type="file" accept="image/jpeg,image/png,image/webp" required><span class="help">JPEG, PNG, or WebP; up to 10 MB.</span><div class="photo-preview" data-photo-preview-for="aadhaar-photo" hidden><img alt="Selected Aadhaar photo preview"><span>Check that this is the correct image before submitting.</span></div></div>
         <details class="terms-section field full" aria-labelledby="registration-terms-title" open>
           <summary id="registration-terms-title">Hostel rules &amp; regulations</summary>
           <div class="terms-content terms-copy" id="registration-terms-content" aria-live="polite">Loading hostel rules…</div>
@@ -82,6 +82,6 @@
       <div class="submit-row"><button type="submit">Submit registration</button></div>
     </form>
   </main>
-  <script src="/static/registration.js?v=20261213-registration-upload-size" defer></script>
+  <script src="/static/registration.js?v=20261213-registration-upload-10mb" defer></script>
 </body>
 </html>

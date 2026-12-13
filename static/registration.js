@@ -9,7 +9,7 @@
   const purpose = form.querySelector('[name="purpose_of_stay"]');
   const purposeOther = form.querySelector('[name="purpose_other"]');
   const purposeOtherField = form.querySelector('#purpose-other-field');
-  const maxPhotoBytes = 5 * 1024 * 1024;
+  const maxPhotoBytes = 10 * 1024 * 1024;
   const targetPhotoBytes = 1_700_000;
 
   async function compressPhoto(file) {
@@ -134,7 +134,7 @@
     const photoInputs = [...form.querySelectorAll('input[type="file"]')];
     for (const input of photoInputs) {
       if (input.files[0]?.size > maxPhotoBytes) {
-        showMessage(`${input.labels[0].textContent} must be 5 MB or smaller.`, true);
+        showMessage(`${input.labels[0].textContent} must be 10 MB or smaller.`, true);
         return;
       }
     }
