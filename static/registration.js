@@ -9,6 +9,48 @@
   const purpose = form.querySelector('[name="purpose_of_stay"]');
   const purposeOther = form.querySelector('[name="purpose_other"]');
   const purposeOtherField = form.querySelector('#purpose-other-field');
+  const maxPhotoBytes = 5 * 1024 * 1024;
+  const targetPhotoBytes = 1_700_000;
+
+  async function compressPhoto(file) {
+    if (file.size <= targetPhotoBytes) return file;
+
+    let bitmap;
+    try {
+      bitmap = await createImageBitmap(file);
+    } catch {
+      throw new Error(`Could not prepare ${file.name} for upload. Please choose a different photo.`);
+    }
+
+    try {
+      let maxDimension = 2200;
+      for (let resizePass = 0; resizePass < 4; resizePass += 1) {
+        const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+        const context = canvas.getContext('2d');
+        if (!context) throw new Error('Photo processing is unavailable in this browser.');
+
+        context.fillStyle = '#fff';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+
+        for (const quality of [0.88, 0.82, 0.76, 0.7, 0.64]) {
+          const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
+          if (blob?.size <= targetPhotoBytes) {
+            const name = `${file.name.replace(/\.[^.]+$/, '')}.jpg`;
+            return new File([blob], name, { type: 'image/jpeg', lastModified: file.lastModified });
+          }
+        }
+        maxDimension = Math.floor(maxDimension * 0.8);
+      }
+    } finally {
+      bitmap.close();
+    }
+
+    throw new Error(`Could not reduce ${file.name} enough to upload. Please choose a smaller photo.`);
+  }
 
   function updateConditionalFields() {
     const hasEmergencyContact = Boolean(emergencyContact.value.trim());
@@ -66,6 +108,9 @@
   }
 
   async function responseError(response) {
+    if (response.status === 413) {
+      return 'The selected photos are too large to upload together. Please choose smaller photos and try again.';
+    }
     const payload = await response.json().catch(() => null);
     return payload?.detail || 'The request could not be completed.';
   }
@@ -86,17 +131,32 @@
 
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    for (const input of form.querySelectorAll('input[type="file"]')) {
-      if (input.files[0]?.size > 5 * 1024 * 1024) {
+    const photoInputs = [...form.querySelectorAll('input[type="file"]')];
+    for (const input of photoInputs) {
+      if (input.files[0]?.size > maxPhotoBytes) {
         showMessage(`${input.labels[0].textContent} must be 5 MB or smaller.`, true);
         return;
       }
     }
     submit.disabled = true;
+    const submitLabel = submit.textContent;
     message.hidden = true;
-    const body = new FormData(form);
-    body.set('consent', 'true');
     try {
+      showMessage('Preparing photos for upload…');
+      const preparedPhotos = await Promise.all(photoInputs.map(async input => {
+        const file = input.files[0];
+        return file ? [input, await compressPhoto(file)] : null;
+      }));
+      const body = new FormData(form);
+      for (const preparedPhoto of preparedPhotos) {
+        if (preparedPhoto) {
+          const [input, file] = preparedPhoto;
+          body.set(input.name, file, file.name);
+        }
+      }
+      body.set('consent', 'true');
+      showMessage('Submitting your registration…');
+      submit.textContent = 'Submitting…';
       const response = await fetch(`/api/join/${encodeURIComponent(token)}`, { method: 'POST', body });
       if (!response.ok) throw new Error(await responseError(response));
       form.reset();
@@ -105,8 +165,9 @@
       form.hidden = true;
       showMessage('Your registration was submitted. The hostel owner will review it and arrange your room and check-in if approved. Contact the hostel owner directly if you need an update; no fixed response time is promised.');
     } catch (error) {
-      showMessage(error.message, true);
+      showMessage(error instanceof Error ? error.message : 'The request could not be completed.', true);
     } finally {
+      submit.textContent = submitLabel;
       submit.disabled = false;
     }
   });
