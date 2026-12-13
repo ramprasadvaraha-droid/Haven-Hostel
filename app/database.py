@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS staff (
     owner_referral_code TEXT,
     referred_by_owner_id TEXT REFERENCES staff(id),
     password_reset_required INTEGER NOT NULL DEFAULT 0 CHECK (password_reset_required IN (0, 1)),
+    subscription_required INTEGER NOT NULL DEFAULT 0 CHECK (subscription_required IN (0, 1)),
+    trial_started_at TEXT,
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('admin', 'warden')),
     active INTEGER NOT NULL DEFAULT 1,
@@ -115,6 +117,11 @@ CREATE TABLE IF NOT EXISTS hostels (
     owner_id TEXT REFERENCES staff(id),
     name TEXT NOT NULL COLLATE NOCASE UNIQUE,
     active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    terms_text TEXT,
+    terms_version INTEGER NOT NULL DEFAULT 1,
+    public_listing INTEGER NOT NULL DEFAULT 0 CHECK (public_listing IN (0, 1)),
+    latitude REAL,
+    longitude REAL,
     ac_type TEXT NOT NULL DEFAULT 'mixed' CHECK (ac_type IN ('ac', 'mixed')),
     address_ciphertext TEXT,
     location_ciphertext TEXT,
@@ -154,6 +161,8 @@ CREATE TABLE IF NOT EXISTS residents (
     owner_id TEXT REFERENCES staff(id),
     name_ciphertext TEXT NOT NULL,
     mobile_ciphertext TEXT NOT NULL,
+    resident_email_ciphertext TEXT,
+    resident_email_hash TEXT,
     emergency_contact_ciphertext TEXT,
     emergency_contact_relationship_ciphertext TEXT,
     aadhaar_ciphertext TEXT,
@@ -206,6 +215,86 @@ CREATE INDEX IF NOT EXISTS resident_account_resident_date
 ON resident_account_entries(resident_ref, effective_date);
 CREATE INDEX IF NOT EXISTS resident_account_created_at
 ON resident_account_entries(created_at);
+CREATE TABLE IF NOT EXISTS resident_login_challenges (
+    id TEXT PRIMARY KEY,
+    resident_id TEXT NOT NULL REFERENCES residents(id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 5),
+    expires_at TEXT NOT NULL,
+    consumed_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS resident_login_challenge_expiry
+ON resident_login_challenges(expires_at);
+CREATE TABLE IF NOT EXISTS resident_login_sessions (
+    token_hash TEXT PRIMARY KEY,
+    resident_id TEXT NOT NULL REFERENCES residents(id) ON DELETE CASCADE,
+    csrf_token TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS resident_login_session_expiry
+ON resident_login_sessions(expires_at);
+CREATE TABLE IF NOT EXISTS resident_login_rate_limits (
+    scope TEXT NOT NULL CHECK (scope IN ('ip', 'email')),
+    subject_hash TEXT NOT NULL,
+    window_start TEXT NOT NULL,
+    request_count INTEGER NOT NULL CHECK (request_count > 0),
+    PRIMARY KEY (scope, subject_hash, window_start)
+);
+CREATE INDEX IF NOT EXISTS resident_login_rate_limit_window
+ON resident_login_rate_limits(window_start);
+CREATE TABLE IF NOT EXISTS resident_service_posts (
+    id TEXT PRIMARY KEY,
+    hostel_id TEXT NOT NULL REFERENCES hostels(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('menu', 'announcement')),
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    service_date TEXT,
+    created_by TEXT NOT NULL REFERENCES staff(id),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS resident_service_post_lookup
+ON resident_service_posts(hostel_id, kind, service_date, created_at DESC);
+CREATE TABLE IF NOT EXISTS resident_complaints (
+    id TEXT PRIMARY KEY,
+    resident_id TEXT NOT NULL REFERENCES residents(id) ON DELETE CASCADE,
+    hostel_id TEXT NOT NULL REFERENCES hostels(id) ON DELETE CASCADE,
+    subject_ciphertext TEXT NOT NULL,
+    description_ciphertext TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'in_progress', 'resolved')),
+    owner_note_ciphertext TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS resident_complaint_hostel_status
+ON resident_complaints(hostel_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS resident_complaint_resident
+ON resident_complaints(resident_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS resident_complaint_photos (
+    id TEXT PRIMARY KEY,
+    complaint_id TEXT NOT NULL UNIQUE REFERENCES resident_complaints(id) ON DELETE CASCADE,
+    encrypted_path TEXT NOT NULL UNIQUE,
+    media_type TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS resident_vacate_requests (
+    id TEXT PRIMARY KEY,
+    resident_id TEXT NOT NULL REFERENCES residents(id) ON DELETE CASCADE,
+    hostel_id TEXT NOT NULL REFERENCES hostels(id) ON DELETE CASCADE,
+    planned_checkout_date TEXT NOT NULL,
+    reason_ciphertext TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')),
+    owner_response_ciphertext TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_pending_vacate_request_per_resident
+ON resident_vacate_requests(resident_id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS resident_vacate_hostel_status
+ON resident_vacate_requests(hostel_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS resident_vacate_resident
+ON resident_vacate_requests(resident_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS monthly_report_settings (
     hostel_id TEXT PRIMARY KEY REFERENCES hostels(id) ON DELETE CASCADE,
     email_recipients_ciphertext TEXT NOT NULL,
@@ -267,6 +356,7 @@ CREATE TABLE IF NOT EXISTS registration_applications (
     whatsapp_opt_in INTEGER NOT NULL DEFAULT 0 CHECK (whatsapp_opt_in IN (0, 1)),
     terms_accepted_at TEXT,
     terms_version TEXT,
+    terms_accepted_text TEXT,
     person_photo_path TEXT,
     person_photo_media_type TEXT,
     aadhaar_photo_path TEXT,
@@ -496,6 +586,24 @@ def _backfill_staff_email_hashes(connection: Any) -> None:
             )
 
 
+def _ensure_postgres_staff_auth_columns(connection: Any) -> None:
+    for column, definition in (
+        ("owner_id", "TEXT REFERENCES staff(id)"),
+        ("client_name_ciphertext", "TEXT"),
+        ("email_ciphertext", "TEXT"),
+        ("email_hash", "TEXT"),
+        ("email_verified_at", "TEXT"),
+        ("referral_code", "TEXT"),
+        ("owner_referral_code", "TEXT"),
+        ("referred_by_owner_id", "TEXT REFERENCES staff(id)"),
+        ("password_reset_required", "INTEGER NOT NULL DEFAULT 0 CHECK (password_reset_required IN (0, 1))"),
+        ("marketing_referral_code_id", "TEXT REFERENCES marketing_referral_codes(id)"),
+        ("subscription_required", "INTEGER NOT NULL DEFAULT 0 CHECK (subscription_required IN (0, 1))"),
+        ("trial_started_at", "TEXT"),
+    ):
+        connection.execute(f"ALTER TABLE staff ADD COLUMN IF NOT EXISTS {column} {definition}")
+
+
 def new_owner_referral_code(connection: Any) -> str:
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     for _ in range(25):
@@ -663,9 +771,17 @@ def initialize_database() -> None:
         with transaction() as connection:
             now = datetime.now(timezone.utc).isoformat()
             connection.execute("ALTER TABLE platform_accounts ADD COLUMN IF NOT EXISTS recovery_email TEXT")
-            connection.execute("ALTER TABLE staff ADD COLUMN IF NOT EXISTS owner_id TEXT REFERENCES staff(id)")
-            connection.execute("ALTER TABLE staff ADD COLUMN IF NOT EXISTS client_name_ciphertext TEXT")
+            _ensure_postgres_staff_auth_columns(connection)
             connection.execute("ALTER TABLE hostels ADD COLUMN IF NOT EXISTS owner_id TEXT REFERENCES staff(id)")
+            connection.execute(
+                "ALTER TABLE hostels ADD COLUMN IF NOT EXISTS public_listing INTEGER NOT NULL DEFAULT 0 "
+                "CHECK (public_listing IN (0, 1))"
+            )
+            connection.execute("ALTER TABLE hostels ADD COLUMN IF NOT EXISTS latitude REAL")
+            connection.execute("ALTER TABLE hostels ADD COLUMN IF NOT EXISTS longitude REAL")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS public_hostel_listing ON hostels(public_listing, active, name)"
+            )
             connection.execute(
                 "UPDATE staff SET owner_id = (SELECT id FROM staff WHERE role = 'admin' ORDER BY created_at LIMIT 1) "
                 "WHERE owner_id IS NULL"
@@ -1035,6 +1151,69 @@ def initialize_database() -> None:
                 )
                 connection.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (30, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            migration_thirty_one = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 31"
+            ).fetchone()
+            if not migration_thirty_one:
+                connection.execute(
+                    "ALTER TABLE staff ADD COLUMN IF NOT EXISTS subscription_required "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK (subscription_required IN (0, 1))"
+                )
+                connection.execute("ALTER TABLE staff ADD COLUMN IF NOT EXISTS trial_started_at TEXT")
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (31, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            connection.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (32, ?) ON CONFLICT DO NOTHING",
+                (now,),
+            )
+            connection.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (33, ?) ON CONFLICT DO NOTHING",
+                (now,),
+            )
+            migration_thirty_four = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 34"
+            ).fetchone()
+            if not migration_thirty_four:
+                connection.execute("ALTER TABLE residents ADD COLUMN IF NOT EXISTS resident_email_ciphertext TEXT")
+                connection.execute("ALTER TABLE residents ADD COLUMN IF NOT EXISTS resident_email_hash TEXT")
+                connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS active_resident_email_hash "
+                    "ON residents(resident_email_hash) "
+                    "WHERE checked_out_at IS NULL AND resident_email_hash IS NOT NULL"
+                )
+                connection.execute("DELETE FROM resident_login_rate_limits WHERE scope = 'phone'")
+                connection.execute(
+                    "ALTER TABLE resident_login_rate_limits "
+                    "DROP CONSTRAINT IF EXISTS resident_login_rate_limits_scope_check"
+                )
+                connection.execute(
+                    "ALTER TABLE resident_login_rate_limits "
+                    "ADD CONSTRAINT resident_login_rate_limits_scope_check CHECK (scope IN ('ip', 'email'))"
+                )
+                connection.execute(
+                    "UPDATE resident_login_challenges SET consumed_at = ? WHERE consumed_at IS NULL",
+                    (now,),
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (34, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 35"
+            ).fetchone():
+                connection.execute("ALTER TABLE hostels ADD COLUMN IF NOT EXISTS terms_text TEXT")
+                connection.execute(
+                    "ALTER TABLE hostels ADD COLUMN IF NOT EXISTS terms_version INTEGER NOT NULL DEFAULT 1"
+                )
+                connection.execute(
+                    "ALTER TABLE registration_applications ADD COLUMN IF NOT EXISTS terms_accepted_text TEXT"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (35, ?) ON CONFLICT DO NOTHING",
                     (now,),
                 )
         return
@@ -1736,6 +1915,108 @@ def initialize_database() -> None:
                     connection.execute("ALTER TABLE residents ADD COLUMN planned_checkout_date TEXT")
                 connection.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (30, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            migration_thirty_one = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 31"
+            ).fetchone()
+            if not migration_thirty_one:
+                staff_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(staff)").fetchall()
+                }
+                if "subscription_required" not in staff_columns:
+                    connection.execute(
+                        "ALTER TABLE staff ADD COLUMN subscription_required INTEGER NOT NULL DEFAULT 0 "
+                        "CHECK (subscription_required IN (0, 1))"
+                    )
+                if "trial_started_at" not in staff_columns:
+                    connection.execute("ALTER TABLE staff ADD COLUMN trial_started_at TEXT")
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (31, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            migration_thirty_two = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 32"
+            ).fetchone()
+            if not migration_thirty_two:
+                hostel_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(hostels)").fetchall()
+                }
+                for column, definition in (
+                    ("public_listing", "INTEGER NOT NULL DEFAULT 0 CHECK (public_listing IN (0, 1))"),
+                    ("latitude", "REAL"),
+                    ("longitude", "REAL"),
+                ):
+                    if column not in hostel_columns:
+                        connection.execute(f"ALTER TABLE hostels ADD COLUMN {column} {definition}")
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS public_hostel_listing ON hostels(public_listing, active, name)"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (32, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 33"
+            ).fetchone():
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (33, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 34"
+            ).fetchone():
+                resident_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(residents)").fetchall()
+                }
+                for column in ("resident_email_ciphertext", "resident_email_hash"):
+                    if column not in resident_columns:
+                        connection.execute(f"ALTER TABLE residents ADD COLUMN {column} TEXT")
+                connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS active_resident_email_hash "
+                    "ON residents(resident_email_hash) "
+                    "WHERE checked_out_at IS NULL AND resident_email_hash IS NOT NULL"
+                )
+                connection.execute("DROP TABLE IF EXISTS resident_login_rate_limits")
+                connection.execute(
+                    "CREATE TABLE resident_login_rate_limits ("
+                    "scope TEXT NOT NULL CHECK (scope IN ('ip', 'email')), "
+                    "subject_hash TEXT NOT NULL, window_start TEXT NOT NULL, "
+                    "request_count INTEGER NOT NULL CHECK (request_count > 0), "
+                    "PRIMARY KEY (scope, subject_hash, window_start))"
+                )
+                connection.execute(
+                    "CREATE INDEX resident_login_rate_limit_window "
+                    "ON resident_login_rate_limits(window_start)"
+                )
+                connection.execute(
+                    "UPDATE resident_login_challenges SET consumed_at = ? WHERE consumed_at IS NULL",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (34, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 35"
+            ).fetchone():
+                hostel_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(hostels)").fetchall()
+                }
+                if "terms_text" not in hostel_columns:
+                    connection.execute("ALTER TABLE hostels ADD COLUMN terms_text TEXT")
+                if "terms_version" not in hostel_columns:
+                    connection.execute(
+                        "ALTER TABLE hostels ADD COLUMN terms_version INTEGER NOT NULL DEFAULT 1"
+                    )
+                application_columns = {
+                    row[1]
+                    for row in connection.execute("PRAGMA table_info(registration_applications)").fetchall()
+                }
+                if "terms_accepted_text" not in application_columns:
+                    connection.execute("ALTER TABLE registration_applications ADD COLUMN terms_accepted_text TEXT")
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (35, ?)",
                     (datetime.now(timezone.utc).isoformat(),),
                 )
             connection.execute(

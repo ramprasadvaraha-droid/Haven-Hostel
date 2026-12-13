@@ -126,6 +126,12 @@ def create_postgres_backup() -> str:
             archive.writestr(archive_path, read_encrypted_object(location))
             document_manifest[location] = archive_path
             document_files.add(archive_path)
+        for photo in snapshot["resident_complaint_photos"]:
+            location = str(photo["encrypted_path"])
+            archive_path = f"complaint-photos/{photo['id']}.enc"
+            archive.writestr(archive_path, read_encrypted_object(location))
+            document_manifest[location] = archive_path
+            document_files.add(archive_path)
         for application in snapshot["registration_applications"]:
             for kind, column in (
                 ("person_photo", "person_photo_path"),

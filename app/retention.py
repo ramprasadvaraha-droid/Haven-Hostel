@@ -48,6 +48,15 @@ def _resident_paths(connection, resident_id: str) -> list[str]:
             (resident_id,),
         ).fetchall()
     ]
+    paths.extend(
+        row["encrypted_path"]
+        for row in connection.execute(
+            "SELECT photo.encrypted_path FROM resident_complaint_photos photo "
+            "JOIN resident_complaints complaint ON complaint.id = photo.complaint_id "
+            "WHERE complaint.resident_id = ?",
+            (resident_id,),
+        ).fetchall()
+    )
     applications = connection.execute(
         "SELECT person_photo_path, aadhaar_photo_path FROM registration_applications WHERE resident_id = ?",
         (resident_id,),
@@ -190,6 +199,18 @@ def purge_expired_records(now: datetime | None = None) -> dict[str, int | str]:
         connection.execute(
             "DELETE FROM booking_rate_limits WHERE window_start < ?",
             (rate_limit_cutoff,),
+        )
+        connection.execute(
+            "DELETE FROM resident_login_rate_limits WHERE window_start < ?",
+            (rate_limit_cutoff,),
+        )
+        connection.execute(
+            "DELETE FROM resident_login_challenges WHERE expires_at <= ?",
+            (current.isoformat(),),
+        )
+        connection.execute(
+            "DELETE FROM resident_login_sessions WHERE expires_at <= ?",
+            (current.isoformat(),),
         )
         report_entries_deleted = connection.execute(
             "DELETE FROM resident_account_entries WHERE created_at < ?",

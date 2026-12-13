@@ -30,6 +30,7 @@
     .terms-section { padding: 16px; border: 1px solid #e6e8e1; border-radius: 6px; background: #fafbf8; }
     .terms-section summary { color: #2e604a; font-size: 17px; font-weight: 700; cursor: pointer; }
     .terms-content { display: grid; gap: 12px; padding-top: 12px; }
+    .terms-copy { white-space: pre-wrap; color: #4f5951; font-size: 12px; line-height: 1.55; }
     .terms-section h2 { margin: 0; color: #2e604a; font-size: 17px; }
     .terms-section h3 { margin: 0; font-size: 13px; letter-spacing: .5px; }
     .terms-list { margin: 0; padding-left: 20px; color: #4f5951; font-size: 12px; line-height: 1.55; }
@@ -66,32 +67,9 @@
         <div class="field"><label for="aadhaar-photo">Aadhaar photo <span class="help">(required)</span></label><input id="aadhaar-photo" name="aadhaar_photo" type="file" accept="image/jpeg,image/png,image/webp" required><span class="help">JPEG, PNG, or WebP; up to 5 MB.</span><div class="photo-preview" data-photo-preview-for="aadhaar-photo" hidden><img alt="Selected Aadhaar photo preview"><span>Check that this is the correct image before submitting.</span></div></div>
         <details class="terms-section field full" aria-labelledby="registration-terms-title" open>
           <summary id="registration-terms-title">Hostel rules &amp; regulations</summary>
-          <div class="terms-content">
-          <h3>JUST FEEL LIKE HOME</h3>
-          <ol class="terms-list">
-            <li>Please submit your photo ID and address proof when joining the PG.</li>
-            <li>Management is not responsible for residents' personal belongings. Keep valuables such as mobile phones, cash, gold, and laptops safely secured.</li>
-            <li>Give management at least 15 days' notice before leaving the hostel; otherwise, the advance will not be refunded.</li>
-            <li>Rent is due on or before the 5th of each calendar month. Late payment may attract a penalty based on the number of calendar days late.</li>
-            <li>All visitors must enter their name, address, and mobile number in the register. Visitors are not allowed after 12:00 a.m. Residents working night shifts must inform management in advance.</li>
-            <li>Token advance rent is non-refundable once paid.</li>
-            <li>Inform management in advance about guest arrivals. Guest accommodation costs INR 500 per day, with or without food.</li>
-            <li>Use dustbins and keep your surroundings neat and clean.</li>
-            <li>Liquor consumption and smoking are strictly prohibited inside rooms and the PG.</li>
-            <li>Iron boxes are not allowed inside the PG. Submit your iron box to management before joining and collect it when vacating.</li>
-            <li>Please avoid wasting electricity, food, and water.</li>
-            <li>Maintain silence in and around the PG, as families live nearby.</li>
-            <li>Management may inspect rooms through wardens or supervisors at any time.</li>
-            <li>If misconduct is observed, management may ask you to vacate the PG within five days.</li>
-            <li>A maintenance charge of INR 1,000 will be collected when vacating the PG.</li>
-            <li>CCTV cameras are used to monitor the PG premises.</li>
-            <li>Close the main gates and doors properly, especially when returning during night shifts.</li>
-            <li>Do not mistreat other residents. Management may take appropriate action if this rule is violated.</li>
-            <li>Return your room keys to the key board when leaving. Charges may apply for lost keys.</li>
-          </ol>
-          <input type="hidden" name="terms_version" value="hostel-rules-v1">
+          <div class="terms-content terms-copy" id="registration-terms-content" aria-live="polite">Loading hostel rules…</div>
+          <input type="hidden" name="terms_version" value="">
           <label class="consent terms-acceptance"><input name="terms_accepted" type="checkbox" value="true" required><span>I have read, understood, and agree to follow these rules and regulations.</span></label>
-          </div>
         </details>
         <div class="field full">
           <label class="consent"><input name="consent" type="checkbox" required><span>I agree to share these details and any uploaded photos with the hostel owner for registration review.</span></label>
@@ -104,6 +82,6 @@
       <div class="submit-row"><button type="submit">Submit registration</button></div>
     </form>
   </main>
-  <script src="/static/registration.js?v=20261210-registration-preview-data-uri" defer></script>
+  <script src="/static/registration.js?v=20261213-hostel-terms" defer></script>
 </body>
 </html>

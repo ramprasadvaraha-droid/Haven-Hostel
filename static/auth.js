@@ -11,7 +11,7 @@
     const token = platformRequest ? platformCsrfToken : ownerCsrfToken;
     if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && token) headers.set('X-CSRF-Token', token);
     if (options.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
-    const response = await fetch(path, { ...options, method, headers, credentials: 'same-origin', cache: 'no-store' });
+    const response = await fetch(path, { ...options, method, headers, credentials: 'include', cache: 'no-store' });
     const payload = await response.json().catch(() => null);
     if (!response.ok) {
       const error = new Error(payload?.detail || 'The request could not be completed.');
@@ -33,13 +33,20 @@
   }
 
   async function initializeOwnerSignIn() {
+    const password = $('#owner-password');
+    const passwordToggle = $('#toggle-owner-password');
+    passwordToggle.addEventListener('click', () => {
+      const visible = password.type === 'password';
+      password.type = visible ? 'text' : 'password';
+      passwordToggle.setAttribute('aria-pressed', String(visible));
+      passwordToggle.setAttribute('aria-label', visible ? 'Hide password' : 'Show password');
+      passwordToggle.title = visible ? 'Hide password' : 'Show password';
+    });
     try {
       const session = await request('/api/session');
       if (session.user.onboarding_required) {
-        window.location.replace('/owner/verify-email');
-        return;
+        $('#owner-sign-in-message').hidden = true;
       }
-      window.location.replace('/');
       return;
     } catch (error) {
       if (error.status !== 401) {
@@ -126,9 +133,9 @@
         }),
       });
       ownerCsrfToken = payload.csrf_token;
-      window.location.assign(payload.user.onboarding_required ? '/owner/verify-email' : '/');
+      window.location.assign(payload.user.onboarding_required ? '/owner/verify-email' : '/owner/app');
     } catch (error) {
-      showMessage(message, error.message);
+      showMessage(message, error.status === 401 ? 'Incorrect username or password.' : error.message);
     } finally {
       setBusy(form, false);
     }
@@ -151,7 +158,7 @@
         body: JSON.stringify({ username: $('#setup-username').value.trim(), password }),
       });
       ownerCsrfToken = payload.csrf_token;
-      window.location.assign('/');
+      window.location.assign('/owner/app');
     } catch (error) {
       showMessage(message, error.message);
     } finally {
@@ -224,7 +231,7 @@
       });
       ownerCsrfToken = payload.csrf_token;
       sessionStorage.removeItem('owner-signup-email');
-      window.location.assign('/');
+      window.location.assign('/owner/app');
     } catch (error) {
       showMessage(message, error.message);
     } finally {
@@ -356,7 +363,7 @@
       ownerCsrfToken = session.csrf_token;
       sessionStorage.setItem('owner-onboarding-username', session.user.username);
       if (!session.user.onboarding_required) {
-        window.location.replace('/');
+        window.location.replace('/owner/app');
         return;
       }
       if (session.user.email_verified) {

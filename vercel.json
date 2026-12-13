@@ -2,17 +2,61 @@
   "version": 2,
   "functions": {
     "api/[...path].py": {
-      "includeFiles": "app/**,static/**,templates/**,manifest.webmanifest"
+      "includeFiles": "app/**,static/**,templates/**,manifest.webmanifest,guest.webmanifest,resident.webmanifest"
     }
   },
   "rewrites": [
+    {
+      "source": "/robots.txt",
+      "destination": "/api/robots.txt"
+    },
+    {
+      "source": "/sitemap.xml",
+      "destination": "/api/sitemap.xml"
+    },
     {
       "source": "/",
       "destination": "/api/index"
     },
     {
+      "source": "/owner/app",
+      "destination": "/api/pages/owner/app"
+    },
+    {
       "source": "/manifest.webmanifest",
       "destination": "/api/pages/manifest.webmanifest"
+    },
+    {
+      "source": "/guest/manifest.webmanifest",
+      "destination": "/api/pages/guest/manifest.webmanifest"
+    },
+    {
+      "source": "/guest/service-worker.js",
+      "destination": "/api/pages/guest/service-worker.js"
+    },
+    {
+      "source": "/guest/",
+      "destination": "/api/pages/guest"
+    },
+    {
+      "source": "/guest",
+      "destination": "/api/pages/guest"
+    },
+    {
+      "source": "/resident/manifest.webmanifest",
+      "destination": "/api/pages/resident/manifest.webmanifest"
+    },
+    {
+      "source": "/resident/service-worker.js",
+      "destination": "/api/pages/resident/service-worker.js"
+    },
+    {
+      "source": "/resident/",
+      "destination": "/api/pages/resident"
+    },
+    {
+      "source": "/resident",
+      "destination": "/api/pages/resident"
     },
     {
       "source": "/privacy-policy",

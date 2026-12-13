@@ -36,7 +36,7 @@
     }),
   };
   const optionalResidentDetails = $('#join-optional-details');
-  const state = { user: null, summary: null, rooms: [], residents: [], residentPagination: { limit: 50, offset: 0, total: 0 }, exitedResidents: [], exitedResidentPagination: { limit: 50, offset: 0, total: 0 }, activity: [], bookings: null, newBookingIds: new Set(), platform: null, roomTypeCharges: [], roomChargeExtraShareCounts: {}, registrations: null, whatsappBroadcastStatus: null, monthlyReportSettings: null };
+  const state = { user: null, summary: null, rooms: [], residents: [], residentPagination: { limit: 50, offset: 0, total: 0 }, exitedResidents: [], exitedResidentPagination: { limit: 50, offset: 0, total: 0 }, activity: [], activityType: 'join', activityPagination: { limit: 5, offset: 0, total: 0 }, bookings: null, newBookingIds: new Set(), platform: null, roomTypeCharges: [], roomChargeExtraShareCounts: {}, registrations: null, whatsappBroadcastStatus: null, monthlyReportSettings: null, residentServices: null };
   let rosterImportRows = [];
   let tesseractScriptPromise;
   let csrfToken = '';
@@ -133,14 +133,15 @@
       if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
     });
     const toolsMenu = $('#nav-tools');
-    toolsMenu.open = ['qr', 'room-charges', 'whatsapp', 'reports'].includes(destination);
-    const viewLabels = { whatsapp: 'Announcements', reports: 'Monthly reports', registrations: 'Registration', bookings: 'Visit requests', qr: 'Vacancy QR' };
+    toolsMenu.open = ['qr', 'room-charges', 'whatsapp', 'resident-services', 'terms', 'reports'].includes(destination);
+    const viewLabels = { whatsapp: 'Announcements', 'resident-services': 'Resident services', terms: 'Terms and conditions', reports: 'Monthly reports', registrations: 'Registration', bookings: 'Visit requests', qr: 'Vacancy QR' };
     $('#crumb-view').textContent = viewLabels[destination] || destination.charAt(0).toUpperCase() + destination.slice(1);
   }
 
   function showDashboard(user) {
     state.user = user;
     landingScreen.hidden = true;
+    $('#guest-listing-section').hidden = user.role !== 'admin';
     $('#staff-identity').textContent = `${user.username} · ${user.role}`;
     $('#owner-referral-card').hidden = user.role !== 'admin';
     $('#owner-referral-code').textContent = user.owner_referral_code || '';
@@ -164,6 +165,27 @@
     if (layoutLocked) setActiveView('rooms');
     platformApp.hidden = true;
     hostelApp.hidden = false;
+    renderSubscriptionStatus();
+  }
+
+  function renderSubscriptionStatus() {
+    const subscription = state.summary?.subscription;
+    const card = $('#owner-subscription-card');
+    const locked = Boolean(subscription && !subscription.active);
+    hostelApp.classList.toggle('subscription-locked', locked);
+    card.hidden = !subscription || subscription.status === 'grandfathered';
+    if (card.hidden) return;
+    card.classList.toggle('subscription-expired', locked);
+    $('#owner-subscription-title').textContent = locked
+      ? 'Subscription required'
+      : subscription.status === 'trial'
+        ? 'Free trial active'
+        : 'Subscription active';
+    $('#owner-subscription-message').textContent = locked
+      ? `Your 15-day free trial ended on ${formatDate(subscription.trial_ends_at.slice(0, 10))}. Ask the platform administrator to record a ₹500 payment for the current or a future month.`
+      : subscription.status === 'trial'
+        ? `${subscription.days_remaining} day${subscription.days_remaining === 1 ? '' : 's'} remaining. After the trial, a ₹500 monthly payment is required.`
+        : 'Your ₹500 monthly subscription is active.';
   }
 
   function showPlatformDashboard(user) {
@@ -509,6 +531,7 @@
     const details = [
       ['Full name', resident.name],
       ['Mobile number', resident.mobile],
+      ['Resident portal email', resident.email || 'Not set'],
       ['Emergency contact', emergencyContact],
       ['Aadhaar number', resident.aadhaar_is_partial
         ? `Last four digits only: ${resident.aadhaar_last4}`
@@ -541,6 +564,7 @@
       : `<form class="resident-profile-form" data-resident-profile data-resident-id="${escapeHTML(resident.id)}">
           <div class="resident-profile-heading"><h3>Complete optional details</h3><span>Save now or come back later.</span></div>
           <div class="form-grid">
+            <div class="field full"><label for="profile-resident-email">Resident email for portal sign-in</label><input id="profile-resident-email" name="email" type="email" autocomplete="email" maxlength="254" value="${escapeHTML(resident.email || '')}" placeholder="resident@example.com"><div class="field-help">Sign-in codes go to this email. Leave blank to disable resident portal access.</div></div>
             <div class="field"><label for="profile-emergency-contact">Emergency contact number</label><input id="profile-emergency-contact" name="emergency_contact" type="tel" inputmode="tel" minlength="10" maxlength="20" value="${escapeHTML(resident.emergency_contact || '')}" placeholder="Optional"></div>
             <div class="field"><label for="profile-emergency-relationship">Relationship to emergency contact</label><input id="profile-emergency-relationship" name="emergency_contact_relationship" maxlength="80" value="${escapeHTML(resident.emergency_contact_relationship || '')}" placeholder="e.g. Parent, spouse, friend"></div>
             ${aadhaarField}
@@ -976,13 +1000,69 @@
     $('#download-annual-report').disabled = !hostels.length;
   }
 
+  let savedHostelTerms = '';
+  let loadedHostelTermsId = '';
+
+  function renderHostelTerms() {
+    const select = $('#hostel-terms-hostel');
+    const previousHostel = select.value;
+    select.innerHTML = state.hostels.length
+      ? state.hostels.map(hostel => `<option value="${escapeHTML(hostel.id)}">${escapeHTML(hostel.name)}</option>`).join('')
+      : '<option value="">No active hostels</option>';
+    if (state.hostels.some(hostel => hostel.id === previousHostel)) select.value = previousHostel;
+    select.disabled = !state.hostels.length;
+    $('#hostel-terms-text').disabled = !state.hostels.length;
+    $('#save-hostel-terms').disabled = !state.hostels.length;
+    if (!state.hostels.length) {
+      $('#hostel-terms-text').value = '';
+      $('#hostel-terms-status').textContent = 'Add an active hostel before editing its rules.';
+      savedHostelTerms = '';
+    }
+  }
+
+  async function loadHostelTerms(hostelId) {
+    const textarea = $('#hostel-terms-text');
+    const status = $('#hostel-terms-status');
+    if (!hostelId) return;
+    textarea.disabled = true;
+    $('#save-hostel-terms').disabled = true;
+    status.textContent = 'Loading rules…';
+    try {
+      const terms = await apiRequest(`/api/hostels/${encodeURIComponent(hostelId)}/terms`);
+      textarea.value = terms.terms_text;
+      savedHostelTerms = terms.terms_text;
+      loadedHostelTermsId = hostelId;
+      status.textContent = `Current version: ${terms.terms_version}. Changes apply to future registration submissions.`;
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      textarea.disabled = false;
+      $('#save-hostel-terms').disabled = false;
+    }
+  }
+
   function renderActivity() {
-    const icon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 5v14M5 12h14" stroke-linecap="round"/></svg>';
-    const activityMarkup = (items, type) => items.length
-      ? items.map(item => `<div class="activity"><div class="activity-icon ${type === 'exit' ? 'exit' : ''}">${type === 'exit' ? icon.replace('M12 5v14M5 12h14', 'M5 12h14') : icon}</div><div><div class="activity-text"><strong>${escapeHTML(item.name)}</strong> ${type === 'exit' ? 'checked out of' : 'checked in to'} <strong>${escapeHTML(item.hostel_name ? `${item.hostel_name} · ${floorLabel(item.floor_number)} · ` : '')}Room ${escapeHTML(item.room)}${item.bed_number ? ` · Bed ${item.bed_number}` : ''}</strong></div><div class="activity-time">${escapeHTML(new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(item.time)))}</div></div></div>`).join('')
-      : `<div class="empty-activity">No ${type === 'exit' ? 'check-outs' : 'check-ins'} yet.</div>`;
-    $('#checkin-activity-list').innerHTML = activityMarkup(state.activity.filter(item => item.type === 'join').slice(0, 5), 'join');
-    $('#checkout-activity-list').innerHTML = activityMarkup(state.activity.filter(item => item.type === 'exit').slice(0, 5), 'exit');
+    const isExit = state.activityType === 'exit';
+    const icon = isExit
+      ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12h14" stroke-linecap="round"/></svg>'
+      : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 5v14M5 12h14" stroke-linecap="round"/></svg>';
+    const items = state.activity.filter(item => item.type === state.activityType);
+    const pagination = state.activityPagination;
+    const pageStart = pagination.total ? pagination.offset + 1 : 0;
+    const pageEnd = Math.min(pagination.offset + items.length, pagination.total);
+    document.querySelectorAll('[data-activity-type]').forEach(button => {
+      const active = button.dataset.activityType === state.activityType;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-selected', String(active));
+    });
+    $('#activity-list').innerHTML = items.length
+      ? items.map(item => `<article class="activity"><div class="activity-icon ${isExit ? 'exit' : ''}">${icon}</div><div><div class="activity-text"><strong>${escapeHTML(item.name)}</strong> ${isExit ? 'checked out of' : 'checked in to'} <strong>${escapeHTML(item.hostel_name ? `${item.hostel_name} · ${floorLabel(item.floor_number)} · ` : '')}Room ${escapeHTML(item.room)}${item.bed_number ? ` · Bed ${item.bed_number}` : ''}</strong></div><div class="activity-time">${escapeHTML(new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(item.time)))}</div></div></article>`).join('')
+      : `<div class="empty-activity">No ${isExit ? 'check-outs' : 'check-ins'} yet.</div>`;
+    $('#activity-pagination-summary').textContent = pagination.total
+      ? `Showing ${pageStart}-${pageEnd} of ${pagination.total}`
+      : 'No activity';
+    $('#activity-prev').disabled = !pagination.has_previous;
+    $('#activity-next').disabled = !pagination.has_next;
   }
 
   function renderOverviewInsights() {
@@ -1210,6 +1290,14 @@
     $(target).innerHTML = `<article class="hostel-card"><header class="hostel-card-head"><div><h2 class="hostel-card-title">Hostel setup</h2><div class="hostel-card-meta">${escapeHTML(hostel.name)}</div>${hostelDetailsMarkup(hostel)}</div></header><div class="layout-wizard">${stepNavigation}<section class="layout-wizard-panel"><h3>${steps[platformSetupDraft.step - 1]}</h3>${stepContent}</section></div></article>`;
   }
 
+  function renderPublicHostelListings() {
+    const container = $('#public-hostel-listings');
+    if (!container) return;
+    container.innerHTML = (state.hostels || []).length
+      ? state.hostels.map(hostel => `<form class="guest-listing-form" data-public-listing-form data-hostel-id="${escapeHTML(hostel.id)}"><div class="guest-listing-head"><div><h3>${escapeHTML(hostel.name)}</h3><p class="field-help">Guests see the area, availability, listed prices, and this contact number. Your exact address and resident details stay private.</p></div><label class="guest-listing-toggle"><input name="public_listing" type="checkbox" ${hostel.public_listing ? 'checked' : ''}> Publish in guest search</label></div><div class="guest-listing-fields"><label>Area, city, or pincode<input name="location" maxlength="160" value="${escapeHTML(hostel.location || '')}" placeholder="e.g. Madhapur, Hyderabad"></label><label>Guest contact phone<input name="contact_phone" type="tel" inputmode="tel" maxlength="20" value="${escapeHTML(hostel.owner_mobile || '')}" placeholder="10-digit number"></label><label>Latitude<input name="latitude" type="number" step="any" min="-90" max="90" value="${hostel.latitude ?? ''}" placeholder="e.g. 17.4483"></label><label>Longitude<input name="longitude" type="number" step="any" min="-180" max="180" value="${hostel.longitude ?? ''}" placeholder="e.g. 78.3915"></label></div><div class="guest-listing-actions"><button class="secondary-button" type="button" data-listing-use-location>Use this device location</button><button class="primary-button" type="submit">Save guest listing</button><span class="field-help" data-listing-status role="status"></span></div></form>`).join('')
+      : '<div class="table-empty">Add a hostel to configure its guest listing.</div>';
+  }
+
   function renderPlatformDashboard() {
     const { summary, clients, hostels } = state.platform;
     const clientFilter = $('#platform-client-filter').value || 'active';
@@ -1229,11 +1317,16 @@
       button.disabled = clients.length === 0;
     });
     $('#platform-client-list').innerHTML = visibleClients.length
-      ? `<table><thead><tr><th>Client name</th><th>Email address</th><th>Hostel name</th><th>Mobile number</th><th>Location</th><th>Registered on</th><th title="Y.M notation: 0.1 is 1 month; 0.12 is 12 months; 1.1 is 13 months.">Age (Y.M)</th><th>Action</th></tr></thead><tbody>${visibleClients.map(client => `<tr><td class="resident-name" data-label="Client name"><span class="platform-client-value">${escapeHTML(client.client_name || client.owner_username)}</span></td><td data-label="Email address"><span class="platform-client-value">${escapeHTML(client.owner_email || '—')}</span></td><td data-label="Hostel name"><span class="platform-client-value">${escapeHTML(client.hostel_name)}</span></td><td data-label="Mobile number"><span class="platform-client-value">${escapeHTML(client.owner_mobile || '—')}</span></td><td data-label="Location"><span class="platform-client-value">${escapeHTML(client.location || '—')}</span></td><td data-label="Registered on"><span class="platform-client-value">${escapeHTML(formatDate(client.registered_on))}</span></td><td data-label="Age (Y.M)"><span class="platform-client-value">${escapeHTML(client.age)}</span></td><td data-label="Action"><button class="delete-owner-button" type="button" data-delete-owner="${escapeHTML(client.owner_id)}" data-owner-name="${escapeHTML(client.client_name || client.owner_username)}">Delete account</button></td></tr>`).join('')}</tbody></table>`
+      ? `<table><thead><tr><th>Client name</th><th>Email address</th><th>Hostel name</th><th>Mobile number</th><th>Location</th><th>Registered on</th><th title="Y.M notation: 0.1 is 1 month; 0.12 is 12 months; 1.1 is 13 months.">Age (Y.M)</th><th>Subscription</th><th>Action</th></tr></thead><tbody>${visibleClients.map(client => `<tr><td class="resident-name" data-label="Client name"><span class="platform-client-value">${escapeHTML(client.client_name || client.owner_username)}</span></td><td data-label="Email address"><span class="platform-client-value">${escapeHTML(client.owner_email || '—')}</span></td><td data-label="Hostel name"><span class="platform-client-value">${escapeHTML(client.hostel_name)}</span></td><td data-label="Mobile number"><span class="platform-client-value">${escapeHTML(client.owner_mobile || '—')}</span></td><td data-label="Location"><span class="platform-client-value">${escapeHTML(client.location || '—')}</span></td><td data-label="Registered on"><span class="platform-client-value">${escapeHTML(formatDate(client.registered_on))}</span></td><td data-label="Age (Y.M)"><span class="platform-client-value">${escapeHTML(client.age)}</span></td><td data-label="Subscription"><span class="platform-client-value ${client.subscription_active ? 'payment-paid' : 'payment-unpaid'}">${client.subscription_status === 'trial' ? 'Free trial' : client.subscription_active ? 'Active' : 'Expired'}</span></td><td data-label="Action"><button class="delete-owner-button" type="button" data-delete-owner="${escapeHTML(client.owner_id)}" data-owner-name="${escapeHTML(client.client_name || client.owner_username)}">Delete account</button></td></tr>`).join('')}</tbody></table>`
       : `<div class="table-empty">${clientFilter === 'active' ? 'No active clients registered yet.' : 'No inactive clients. Clients move here after more than two months without a successful sign-in.'}</div>`;
     const referralCodes = state.platform.marketing_referral_codes || [];
     $('#marketing-referral-list').innerHTML = referralCodes.length
-      ? `<table><thead><tr><th>Influencer</th><th>Referral code</th><th>Owner signups</th><th>Status</th><th>Actions</th></tr></thead><tbody>${referralCodes.map(referral => `<tr><td data-label="Influencer"><span class="platform-client-value">${escapeHTML(referral.influencer_name)}</span></td><td data-label="Referral code"><span class="platform-client-value marketing-referral-code">${escapeHTML(referral.code)}</span></td><td data-label="Owner signups"><span class="platform-client-value">${referral.signup_count}</span></td><td data-label="Status"><span class="platform-client-value ${referral.active ? 'payment-paid' : 'payment-unpaid'}">${referral.active ? 'Active' : 'Inactive'}</span></td><td data-label="Actions"><div class="marketing-referral-actions"><button type="button" data-copy-referral="${escapeHTML(referral.id)}" data-code="${escapeHTML(referral.code)}">Copy</button>${referral.active ? `<button type="button" data-deactivate-referral="${escapeHTML(referral.id)}">Deactivate</button>` : ''}</div></td></tr>`).join('')}</tbody></table>`
+      ? `<table><thead><tr><th>Influencer name</th><th>Referral code</th><th>Total joinings</th><th>Status</th><th>Actions</th></tr></thead><tbody>${referralCodes.map(referral => {
+        const joiningDetails = referral.joinings.length
+          ? referral.joinings.map(joining => `<article class="referral-joining"><div class="referral-joining-head"><strong>${escapeHTML(joining.owner_name)}</strong><span>Joined ${escapeHTML(formatDate(joining.registered_on))}</span></div><div class="referral-joining-contact">${escapeHTML(joining.owner_email || 'Email not recorded')}</div>${joining.hostels.length ? joining.hostels.map(hostel => `<div class="referral-hostel"><strong>${escapeHTML(hostel.hostel_name)}</strong><span>${escapeHTML(hostel.address || 'Address not recorded')}</span><span>${escapeHTML(hostel.location || 'Location not recorded')} · ${escapeHTML(hostel.owner_mobile || 'Mobile not recorded')}</span></div>`).join('') : '<div class="field-help">No active hostel is linked to this owner.</div>'}</article>`).join('')
+          : '<div class="table-empty">No completed owner joinings yet.</div>';
+        return `<tr><td data-label="Influencer name"><span class="platform-client-value">${escapeHTML(referral.influencer_name)}</span></td><td data-label="Referral code"><span class="platform-client-value marketing-referral-code">${escapeHTML(referral.code)}</span></td><td data-label="Total joinings"><details class="referral-joining-details"><summary>${referral.signup_count} joining${referral.signup_count === 1 ? '' : 's'}</summary><div class="referral-joining-list">${joiningDetails}</div></details></td><td data-label="Status"><span class="platform-client-value ${referral.active ? 'payment-paid' : 'payment-unpaid'}">${referral.active ? 'Active' : 'Inactive'}</span></td><td data-label="Actions"><div class="marketing-referral-actions"><button type="button" data-copy-referral="${escapeHTML(referral.id)}" data-code="${escapeHTML(referral.code)}">Copy</button>${referral.active ? `<button type="button" data-deactivate-referral="${escapeHTML(referral.id)}">Deactivate</button>` : ''}</div></td></tr>`;
+      }).join('')}</tbody></table>`
       : '<div class="table-empty">No influencer codes created yet.</div>';
     $('#subscription-count').textContent = `${state.platform.subscriptions.length} subscription payment${state.platform.subscriptions.length === 1 ? '' : 's'}`;
     $('#platform-subscription-list').innerHTML = state.platform.subscriptions.length
@@ -1263,11 +1356,27 @@
       resident_limit: String(state.residentPagination.limit),
       resident_offset: String(state.residentPagination.offset),
       resident_search: residentSearch,
+      activity_type: state.activityType,
+      activity_limit: String(state.activityPagination.limit),
+      activity_offset: String(state.activityPagination.offset),
     });
-    const [dashboard, bookings] = await Promise.all([
-      apiRequest(`/api/dashboard?${params}`),
-      apiRequest('/api/bookings'),
-    ]);
+    const dashboard = await apiRequest(`/api/dashboard?${params}`);
+    state.summary = dashboard.summary;
+    state.hostels = dashboard.hostels;
+    renderPublicHostelListings();
+    state.roomTypeCharges = dashboard.room_type_charges || [];
+    state.rooms = dashboard.rooms;
+    state.residents = dashboard.residents;
+    state.residentPagination = dashboard.resident_pagination;
+    state.activity = dashboard.activity;
+    state.activityPagination = dashboard.activity_pagination;
+    state.bookings = dashboard.bookings;
+    showDashboard(dashboard.user);
+    if (!dashboard.summary.subscription?.active) {
+      renderOverviewInsights();
+      return;
+    }
+    const bookings = await apiRequest('/api/bookings');
     const [registrations, whatsappBroadcastStatus, monthlyReportSettings] = dashboard.user.role === 'admin'
       ? await Promise.all([
         apiRequest('/api/registration-workspace'),
@@ -1275,13 +1384,6 @@
         apiRequest('/api/monthly-reports/settings'),
       ])
       : [null, null, null];
-    state.summary = dashboard.summary;
-    state.hostels = dashboard.hostels;
-    state.roomTypeCharges = dashboard.room_type_charges || [];
-    state.rooms = dashboard.rooms;
-    state.residents = dashboard.residents;
-    state.residentPagination = dashboard.resident_pagination;
-    state.activity = dashboard.activity;
     const priorBookingIds = new Set((state.bookings || []).map(booking => booking.id));
     state.newBookingIds = new Set(bookings.filter(booking => !priorBookingIds.has(booking.id)).map(booking => booking.id));
     state.bookings = bookings;
@@ -1297,8 +1399,46 @@
     renderBookings();
     renderRegistrationWorkspace();
     renderQrHostels();
+    renderHostelTerms();
+    const termsHostelSelect = $('#hostel-terms-hostel');
+    if (dashboard.user.role === 'admin'
+      && termsHostelSelect.value
+      && loadedHostelTermsId !== termsHostelSelect.value) {
+      await loadHostelTerms(termsHostelSelect.value);
+    }
     renderMonthlyReportSettings();
     renderOverviewInsights();
+  }
+
+  function renderOwnerResidentServices(data) {
+    state.residentServices = data;
+    const hostelOptions = data.hostels.length
+      ? data.hostels.map(hostel => `<option value="${escapeHTML(hostel.id)}">${escapeHTML(hostel.name)}</option>`).join('')
+      : '<option value="">No active hostels</option>';
+    ['#resident-menu-hostel', '#resident-announcement-hostel'].forEach(selector => {
+      const select = $(selector);
+      const previous = select.value;
+      select.innerHTML = hostelOptions;
+      if (data.hostels.some(hostel => hostel.id === previous)) select.value = previous;
+      select.disabled = !data.hostels.length;
+    });
+
+    $('#resident-service-posts').innerHTML = data.posts.length
+      ? data.posts.map(post => `<article class="resident-service-card"><div><span class="resident-service-kind">${escapeHTML(post.kind)}${post.service_date ? ` · ${escapeHTML(post.service_date)}` : ''}</span><h3>${escapeHTML(post.title)} · ${escapeHTML(post.hostel_name)}</h3><p>${escapeHTML(post.body)}</p></div><button class="delete-room-button" type="button" data-delete-service-post="${escapeHTML(post.id)}">Delete</button></article>`).join('')
+      : '<div class="table-empty">No menus or announcements have been posted.</div>';
+
+    $('#resident-complaint-queue').innerHTML = data.complaints.length
+      ? data.complaints.map(complaint => `<article class="resident-service-card resident-service-card-wide"><div class="resident-service-details"><span class="resident-service-kind">${escapeHTML(complaint.hostel_name)} · Room ${escapeHTML(complaint.room)} / Bed ${escapeHTML(complaint.bed)} · ${escapeHTML(complaint.created_at)}</span><h3>${escapeHTML(complaint.subject)} — ${escapeHTML(complaint.resident_name)}</h3><p>${escapeHTML(complaint.description)}</p>${complaint.photo_url ? `<a href="${escapeHTML(complaint.photo_url)}" target="_blank" rel="noopener noreferrer">View photo</a>` : ''}</div><form class="resident-service-response" data-owner-complaint-form data-complaint-id="${escapeHTML(complaint.id)}"><label>Status<select name="status"><option value="open" ${complaint.status === 'open' ? 'selected' : ''}>Open</option><option value="in_progress" ${complaint.status === 'in_progress' ? 'selected' : ''}>In progress</option><option value="resolved" ${complaint.status === 'resolved' ? 'selected' : ''}>Resolved</option></select></label><label>Note for resident<textarea name="owner_note" maxlength="1000" rows="2">${escapeHTML(complaint.owner_note)}</textarea></label><button class="secondary-button" type="submit">Save update</button></form></article>`).join('')
+      : '<div class="table-empty">No resident complaints.</div>';
+
+    $('#resident-vacate-queue').innerHTML = data.vacate_requests.length
+      ? data.vacate_requests.map(request => `<article class="resident-service-card resident-service-card-wide"><div class="resident-service-details"><span class="resident-service-kind">${escapeHTML(request.hostel_name)} · Room ${escapeHTML(request.room)} / Bed ${escapeHTML(request.bed)} · ${escapeHTML(request.created_at)}</span><h3>${escapeHTML(request.resident_name)} · Planned vacate ${escapeHTML(request.planned_checkout_date)}</h3><p>${escapeHTML(request.reason || 'No note provided.')}</p><strong class="resident-request-status">${escapeHTML(request.status)}</strong>${request.owner_response ? `<p>Previous response: ${escapeHTML(request.owner_response)}</p>` : ''}</div>${request.status === 'pending' ? `<form class="resident-service-response" data-owner-vacate-form data-vacate-id="${escapeHTML(request.id)}"><label>Note for resident<textarea name="owner_response" maxlength="1000" rows="2"></textarea></label><div class="resident-service-actions"><button class="primary-button" type="button" data-vacate-action="approved" data-vacate-id="${escapeHTML(request.id)}">Approve</button><button class="secondary-button" type="button" data-vacate-action="rejected" data-vacate-id="${escapeHTML(request.id)}">Decline</button></div></form>` : ''}</article>`).join('')
+      : '<div class="table-empty">No vacate requests.</div>';
+  }
+
+  async function refreshResidentServices() {
+    const data = await apiRequest('/api/owner/resident-services');
+    renderOwnerResidentServices(data);
   }
 
   function activeResidentSearchValue() {
@@ -1428,6 +1568,34 @@
 
   document.addEventListener('submit', async event => {
     const form = event.target;
+    if (form.matches('[data-public-listing-form]')) {
+      event.preventDefault();
+      const submit = form.querySelector('button[type="submit"]');
+      const status = form.querySelector('[data-listing-status]');
+      const values = new FormData(form);
+      submit.disabled = true;
+      status.textContent = 'Saving listing…';
+      try {
+        await apiRequest(`/api/hostels/${encodeURIComponent(form.dataset.hostelId)}/public-listing`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            public_listing: values.get('public_listing') === 'on',
+            location: values.get('location'),
+            contact_phone: values.get('contact_phone'),
+            latitude: values.get('latitude') ? Number(values.get('latitude')) : null,
+            longitude: values.get('longitude') ? Number(values.get('longitude')) : null,
+          }),
+        });
+        await refreshDashboard();
+        showToast('Guest listing saved.');
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        if (submit.isConnected) submit.disabled = false;
+      }
+      return;
+    }
+
     if (form.matches('[data-room-number-edit-form]')) {
       event.preventDefault();
       const submit = form.querySelector('button[type="submit"]');
@@ -1977,6 +2145,43 @@
   });
   $('#whatsapp-broadcast-hostel').addEventListener('change', renderWhatsAppBroadcast);
   $('#whatsapp-broadcast-message').addEventListener('input', renderWhatsAppBroadcast);
+  $('#hostel-terms-hostel').addEventListener('change', async event => {
+    if ($('#hostel-terms-text').value.trim() !== savedHostelTerms
+      && !window.confirm('Discard unsaved changes to this hostel’s rules?')) {
+      event.currentTarget.value = loadedHostelTermsId;
+      return;
+    }
+    await loadHostelTerms(event.currentTarget.value);
+  });
+  $('#hostel-terms-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const hostelId = $('#hostel-terms-hostel').value;
+    const textarea = $('#hostel-terms-text');
+    const status = $('#hostel-terms-status');
+    const submit = $('#save-hostel-terms');
+    if (!hostelId) return;
+    if (textarea.value.trim() === savedHostelTerms) {
+      status.textContent = 'No changes to save.';
+      return;
+    }
+    submit.disabled = true;
+    status.textContent = 'Saving rules…';
+    try {
+      const terms = await apiRequest(`/api/hostels/${encodeURIComponent(hostelId)}/terms`, {
+        method: 'PUT',
+        body: JSON.stringify({ terms_text: textarea.value }),
+      });
+      textarea.value = terms.terms_text;
+      savedHostelTerms = terms.terms_text;
+      loadedHostelTermsId = hostelId;
+      status.textContent = `Saved as version ${terms.terms_version}. It will be shown on future registration submissions.`;
+      showToast('Hostel terms and conditions saved.');
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
   $('#monthly-report-hostel').addEventListener('change', renderMonthlyReportSettings);
   $('#monthly-report-settings-form').addEventListener('submit', async event => {
     event.preventDefault();
@@ -2176,6 +2381,53 @@
     }
   });
   document.addEventListener('click', async event => {
+    const listingLocationButton = event.target.closest('[data-listing-use-location]');
+    if (listingLocationButton) {
+      const listingForm = listingLocationButton.closest('[data-public-listing-form]');
+      const status = listingForm.querySelector('[data-listing-status]');
+      if (!navigator.geolocation) {
+        status.textContent = 'This device cannot share its location.';
+        return;
+      }
+      listingLocationButton.disabled = true;
+      status.textContent = 'Waiting for location permission…';
+      navigator.geolocation.getCurrentPosition(
+        position => {
+          listingForm.elements.namedItem('latitude').value = position.coords.latitude.toFixed(6);
+          listingForm.elements.namedItem('longitude').value = position.coords.longitude.toFixed(6);
+          status.textContent = 'Coordinates filled. Use this only when the device is at the hostel.';
+          listingLocationButton.disabled = false;
+        },
+        error => {
+          status.textContent = error.code === error.PERMISSION_DENIED
+            ? 'Location permission was declined.'
+            : 'Could not get this device location.';
+          listingLocationButton.disabled = false;
+        },
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 },
+      );
+      return;
+    }
+
+    const activityTypeButton = event.target.closest('[data-activity-type]');
+    if (activityTypeButton) {
+      state.activityType = activityTypeButton.dataset.activityType;
+      state.activityPagination.offset = 0;
+      await refreshDashboard();
+      return;
+    }
+
+    const activityPageButton = event.target.closest('#activity-prev, #activity-next');
+    if (activityPageButton) {
+      const direction = activityPageButton.id === 'activity-prev' ? -1 : 1;
+      state.activityPagination.offset = Math.max(
+        0,
+        state.activityPagination.offset + direction * state.activityPagination.limit,
+      );
+      await refreshDashboard();
+      return;
+    }
+
     const deleteOwnerButton = event.target.closest('[data-delete-owner]');
     if (deleteOwnerButton) {
       const ownerName = deleteOwnerButton.dataset.ownerName;
@@ -2493,6 +2745,16 @@
     const destination = navButton?.dataset.view || gotoButton?.dataset.goto;
     if (destination) {
       if (!ownerLayoutNeedsSetup() || destination === 'rooms') setActiveView(destination);
+      if (destination === 'resident-services') {
+        try {
+          await refreshResidentServices();
+        } catch (error) {
+          showToast(error.message);
+        }
+      }
+      if (destination === 'terms' && state.user?.role === 'admin') {
+        await loadHostelTerms($('#hostel-terms-hostel').value);
+      }
     }
 
     const confirmBookingButton = event.target.closest('[data-confirm-booking]');
@@ -2815,6 +3077,114 @@
     if (!residentDetailsModal.hidden) closeResidentDetailsModal();
     else if (!roomChargesModal.hidden) closeRoomChargesModal();
     else if (!joinModal.hidden) closeJoinModal();
+  });
+
+  const residentMenuDate = $('#resident-menu-date');
+  if (residentMenuDate) {
+    const localDate = new Date(Date.now() - new Date().getTimezoneOffset() * 60000);
+    residentMenuDate.value = localDate.toISOString().slice(0, 10);
+  }
+
+  async function submitResidentServicePost(form, kind) {
+    const values = Object.fromEntries(new FormData(form).entries());
+    values.kind = kind;
+    values.service_date = kind === 'menu' ? values.service_date : null;
+    try {
+      await apiRequest('/api/owner/resident-service-posts', {
+        method: 'POST',
+        body: JSON.stringify(values),
+      });
+      form.reset();
+      if (kind === 'menu' && residentMenuDate) {
+        const localDate = new Date(Date.now() - new Date().getTimezoneOffset() * 60000);
+        residentMenuDate.value = localDate.toISOString().slice(0, 10);
+        $('#resident-menu-title').value = 'Today’s menu';
+      }
+      await refreshResidentServices();
+      showToast(kind === 'menu' ? 'Food menu published.' : 'Announcement published.');
+    } catch (error) {
+      showToast(error.message);
+    }
+  }
+
+  $('#resident-menu-form').addEventListener('submit', event => {
+    event.preventDefault();
+    submitResidentServicePost(event.currentTarget, 'menu');
+  });
+  $('#resident-announcement-form').addEventListener('submit', event => {
+    event.preventDefault();
+    submitResidentServicePost(event.currentTarget, 'announcement');
+  });
+
+  document.addEventListener('submit', async event => {
+    const form = event.target.closest('[data-owner-complaint-form]');
+    if (!form) return;
+    event.preventDefault();
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    try {
+      await apiRequest(`/api/owner/resident-complaints/${encodeURIComponent(form.dataset.complaintId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          status: form.elements.status.value,
+          owner_note: form.elements.owner_note.value,
+        }),
+      });
+      await refreshResidentServices();
+      showToast('Complaint updated.');
+    } catch (error) {
+      showToast(error.message);
+      button.disabled = false;
+    }
+  });
+
+  document.addEventListener('click', async event => {
+    if (event.target.closest('#refresh-resident-services')) {
+      try {
+        await refreshResidentServices();
+      } catch (error) {
+        showToast(error.message);
+      }
+      return;
+    }
+    const deletePost = event.target.closest('[data-delete-service-post]');
+    if (deletePost) {
+      if (!window.confirm('Delete this resident menu or announcement?')) return;
+      deletePost.disabled = true;
+      try {
+        await apiRequest(`/api/owner/resident-service-posts/${encodeURIComponent(deletePost.dataset.deleteServicePost)}`, {
+          method: 'DELETE',
+        });
+        await refreshResidentServices();
+        showToast('Resident post deleted.');
+      } catch (error) {
+        showToast(error.message);
+        deletePost.disabled = false;
+      }
+      return;
+    }
+    const vacateAction = event.target.closest('[data-vacate-action]');
+    if (vacateAction) {
+      const form = vacateAction.closest('[data-owner-vacate-form]');
+      if (!form) return;
+      if (vacateAction.dataset.vacateAction === 'approved'
+        && !window.confirm('Approve this vacate request and record the planned checkout date?')) return;
+      vacateAction.disabled = true;
+      try {
+        await apiRequest(`/api/owner/resident-vacate-requests/${encodeURIComponent(vacateAction.dataset.vacateId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            status: vacateAction.dataset.vacateAction,
+            owner_response: form.elements.owner_response.value,
+          }),
+        });
+        await refreshResidentServices();
+        showToast(vacateAction.dataset.vacateAction === 'approved' ? 'Vacate request approved.' : 'Vacate request declined.');
+      } catch (error) {
+        showToast(error.message);
+        vacateAction.disabled = false;
+      }
+    }
   });
 
   async function initialize() {

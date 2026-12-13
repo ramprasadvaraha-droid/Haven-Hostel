@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f4ee">
+  <meta name="description" content="View your hostel rent, room, notices, and resident services.">
+  <link rel="manifest" href="/resident/manifest.webmanifest">
+  <link rel="stylesheet" href="/static/resident.css">
+  <script src="/static/resident.js" defer></script>
+  <title>Resident portal | Haven Hostel</title>
+</head>
+<body>
+  <header class="resident-header">
+    <a class="brand" href="/resident/" aria-label="Haven Hostel resident portal">
+      <span class="brand-mark" aria-hidden="true">H</span>
+      <span><strong>Haven Hostel</strong><small>Resident portal</small></span>
+    </a>
+    <nav aria-label="Main navigation">
+      <a href="/guest/">Find a hostel</a>
+      <a href="/owner/sign-in">Owner sign in</a>
+      <button id="install-resident-app" type="button" hidden>Install app</button>
+    </nav>
+  </header>
+  <main class="resident-main">
+    <section class="login-panel" id="login-panel" aria-labelledby="login-title">
+      <p class="eyebrow">Your stay, in one place</p>
+      <h1 id="login-title">Resident sign in</h1>
+      <p>Use the email address your hostel owner added to your resident record. We’ll send a one-time sign-in code to that email.</p>
+      <form id="email-form">
+        <label for="resident-email">Registered email address</label>
+        <input id="resident-email" name="email" type="email" autocomplete="email" required maxlength="254" placeholder="you@example.com">
+        <button class="primary-button" type="submit">Send email code</button>
+      </form>
+      <form id="otp-form" hidden>
+        <label for="resident-otp">6-digit verification code</label>
+        <input id="resident-otp" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required>
+        <button class="primary-button" type="submit">Verify and sign in</button>
+        <button class="text-button" id="change-email" type="button">Use a different email</button>
+      </form>
+      <p class="form-status" id="login-status" role="status" aria-live="polite"></p>
+      <p class="privacy-note">Your rent, room, and payment details are visible only after your email is verified.</p>
+    </section>
+
+    <section class="portal" id="resident-portal" hidden>
+      <div class="portal-heading">
+        <div><p class="eyebrow" id="resident-hostel"></p><h1>Welcome, <span id="resident-name"></span></h1></div>
+        <button class="text-button" id="resident-logout" type="button">Sign out</button>
+      </div>
+      <p class="form-status" id="portal-status" role="status" aria-live="polite"></p>
+      <section class="overview-grid" aria-label="Rent and room overview">
+        <article class="card rent-card">
+          <p class="eyebrow">This month’s rent</p>
+          <strong class="big-amount" id="rent-amount">—</strong>
+          <p id="rent-status"></p>
+          <p class="muted" id="rent-due"></p>
+        </article>
+        <article class="card">
+          <p class="eyebrow">My room</p>
+          <h2 id="room-name">—</h2>
+          <p id="room-bed"></p>
+          <p id="room-address" class="muted"></p>
+          <a id="owner-call" class="text-link">Call owner</a>
+        </article>
+      </section>
+
+      <section class="card" aria-labelledby="payments-title">
+        <div class="section-heading"><div><p class="eyebrow">Your account</p><h2 id="payments-title">Payment history</h2></div></div>
+        <div id="payment-list" class="stack-list"></div>
+      </section>
+
+      <div class="two-column">
+        <section class="card" aria-labelledby="menu-title">
+          <p class="eyebrow">Today’s mess</p><h2 id="menu-title">Food menu</h2>
+          <div id="today-menu" class="empty-state">No menu has been posted for today.</div>
+        </section>
+        <section class="card" aria-labelledby="announcements-title">
+          <p class="eyebrow">From your owner</p><h2 id="announcements-title">Announcements</h2>
+          <div id="announcement-list" class="stack-list"></div>
+        </section>
+      </div>
+
+      <section class="card" aria-labelledby="complaint-title">
+        <div class="section-heading"><div><p class="eyebrow">Need help?</p><h2 id="complaint-title">Report a problem</h2></div></div>
+        <form id="complaint-form" class="portal-form">
+          <label>What needs attention?
+            <input name="subject" required minlength="3" maxlength="120" placeholder="e.g. Fan is not working">
+          </label>
+          <label>Tell us more
+            <textarea name="description" required minlength="5" maxlength="2000" rows="3" placeholder="Add details so the owner can help."></textarea>
+          </label>
+          <label>Photo (optional)
+            <input name="photo" type="file" accept="image/jpeg,image/png,image/webp">
+          </label>
+          <button class="primary-button" type="submit">Send complaint</button>
+        </form>
+        <h3 class="subheading">Your requests</h3>
+        <div id="complaint-list" class="stack-list"></div>
+      </section>
+
+      <section class="card" aria-labelledby="vacate-title">
+        <p class="eyebrow">Planning to leave?</p><h2 id="vacate-title">Request to vacate</h2>
+        <p class="muted">Choose your planned last day. The owner will review and respond to your request.</p>
+        <form id="vacate-form" class="portal-form inline-form">
+          <label>Planned vacate date<input name="planned_checkout_date" type="date" required></label>
+          <label>Note (optional)<input name="reason" maxlength="500" placeholder="Anything the owner should know"></label>
+          <button class="primary-button" type="submit">Send vacate request</button>
+        </form>
+        <div id="vacate-list" class="stack-list"></div>
+      </section>
+    </section>
+  </main>
+  <footer class="resident-footer"><span>Haven Hostel Resident Portal</span><a href="/privacy-policy">Privacy policy</a></footer>
+</body>
+</html>

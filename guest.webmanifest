@@ -1,0 +1,25 @@
+{
+  "id": "/guest/",
+  "name": "Haven Hostel Finder",
+  "short_name": "Find Haven",
+  "description": "Find available hostels near you",
+  "start_url": "/guest/",
+  "scope": "/guest/",
+  "display": "standalone",
+  "background_color": "#f4f4ef",
+  "theme_color": "#f4f4ef",
+  "icons": [
+    {
+      "src": "/static/app-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/static/app-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

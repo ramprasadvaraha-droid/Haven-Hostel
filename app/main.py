@@ -2,8 +2,10 @@ import asyncio
 import json
 import hashlib
 import hmac
+import html
 import ipaddress
 import logging
+import math
 import os
 import re
 import secrets
@@ -25,7 +27,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -61,6 +63,27 @@ from app.retention import purge_expired_records
 
 IMAGE_FORMATS = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}
 REGISTRATION_TERMS_VERSION = "hostel-rules-v1"
+DEFAULT_REGISTRATION_TERMS = """JUST FEEL LIKE HOME
+
+1. Please submit your photo ID and address proof when joining the PG.
+2. Management is not responsible for residents' personal belongings. Keep valuables such as mobile phones, cash, gold, and laptops safely secured.
+3. Give management at least 15 days' notice before leaving the hostel; otherwise, the advance will not be refunded.
+4. Rent is due on or before the 5th of each calendar month. Late payment may attract a penalty based on the number of calendar days late.
+5. All visitors must enter their name, address, and mobile number in the register. Visitors are not allowed after 12:00 a.m. Residents working night shifts must inform management in advance.
+6. Token advance rent is non-refundable once paid.
+7. Inform management in advance about guest arrivals. Guest accommodation costs INR 500 per day, with or without food.
+8. Use dustbins and keep your surroundings neat and clean.
+9. Liquor consumption and smoking are strictly prohibited inside rooms and the PG.
+10. Iron boxes are not allowed inside the PG. Submit your iron box to management before joining and collect it when vacating.
+11. Please avoid wasting electricity, food, and water.
+12. Maintain silence in and around the PG, as families live nearby.
+13. Management may inspect rooms through wardens or supervisors at any time.
+14. If misconduct is observed, management may ask you to vacate the PG within five days.
+15. A maintenance charge of INR 1,000 will be collected when vacating the PG.
+16. CCTV cameras are used to monitor the PG premises.
+17. Close the main gates and doors properly, especially when returning during night shifts.
+18. Do not mistreat other residents. Management may take appropriate action if this rule is violated.
+19. Return your room keys to the key board when leaving. Charges may apply for lost keys."""
 RESIDENT_PAGE_SIZE = 50
 RESIDENT_PAGE_MAX = 100
 PUBLIC_BOOKING_RATE_WINDOW = timedelta(minutes=15)
@@ -70,17 +93,69 @@ PUBLIC_BOOKING_MAX_ACTIVE_PER_IP = 5
 PUBLIC_BOOKING_MAX_ACTIVE_PER_PHONE = 1
 PUBLIC_VACANCY_RATE_WINDOW = timedelta(minutes=1)
 PUBLIC_VACANCY_RATE_LIMIT = 60
+PUBLIC_GUEST_DIRECTORY_RATE_LIMIT = 30
 PUBLIC_REGISTRATION_VIEW_RATE_WINDOW = timedelta(minutes=1)
 PUBLIC_REGISTRATION_VIEW_RATE_LIMIT = 60
 PUBLIC_REGISTRATION_SUBMIT_RATE_WINDOW = timedelta(minutes=15)
 PUBLIC_REGISTRATION_SUBMIT_RATE_LIMIT = 10
 MAX_WHATSAPP_WEBHOOK_BYTES = 1024 * 1024
 MAX_IMAGE_PIXELS = 12_000_000
+SUBSCRIPTION_TRIAL_DAYS = 15
+SUBSCRIPTION_MONTHLY_PRICE_PAISE = 50_000
 
 
 class LoginRequest(BaseModel):
     username: str = Field(min_length=3, max_length=254)
     password: str = Field(min_length=1, max_length=200)
+
+
+class ResidentOtpRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email_address(cls, email: str) -> str:
+        return _normalize_owner_email(email)
+
+
+class ResidentOtpVerifyRequest(BaseModel):
+    challenge_id: str = Field(min_length=36, max_length=36, pattern=r"^[0-9a-fA-F-]{36}$")
+    code: str = Field(min_length=6, max_length=6, pattern=r"^[0-9]{6}$")
+
+
+class ResidentComplaintRequest(BaseModel):
+    subject: str = Field(min_length=3, max_length=120)
+    description: str = Field(min_length=5, max_length=2000)
+
+
+class ResidentVacateRequest(BaseModel):
+    planned_checkout_date: date
+    reason: str = Field(default="", max_length=500)
+
+
+class ResidentServicePostRequest(BaseModel):
+    hostel_id: str = Field(min_length=1, max_length=64)
+    kind: Literal["menu", "announcement"]
+    title: str = Field(min_length=2, max_length=120)
+    body: str = Field(min_length=1, max_length=4000)
+    service_date: date | None = None
+
+    @field_validator("service_date")
+    @classmethod
+    def menu_requires_date(cls, service_date: date | None, info) -> date | None:
+        if info.data.get("kind") == "menu" and service_date is None:
+            raise ValueError("Choose a date for the food menu.")
+        return service_date
+
+
+class ResidentComplaintStatusRequest(BaseModel):
+    status: Literal["open", "in_progress", "resolved"]
+    owner_note: str = Field(default="", max_length=1000)
+
+
+class ResidentVacateStatusRequest(BaseModel):
+    status: Literal["approved", "rejected"]
+    owner_response: str = Field(default="", max_length=1000)
 
 
 class StrongPasswordRequest(BaseModel):
@@ -336,9 +411,31 @@ class BookingCreateRequest(BaseModel):
     hostel_id: str | None = None
 
 
+class PublicListingUpdateRequest(BaseModel):
+    public_listing: bool
+    location: str = Field(default="", max_length=160)
+    contact_phone: str = Field(default="", max_length=20)
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+
+
 class RegistrationInviteRequest(BaseModel):
     hostel_id: str = Field(min_length=1, max_length=64)
     expires_in_days: int = Field(default=7, ge=1, le=30)
+
+
+class HostelTermsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    terms_text: str = Field(min_length=1, max_length=10000)
+
+    @field_validator("terms_text")
+    @classmethod
+    def clean_terms_text(cls, terms_text: str) -> str:
+        normalized = terms_text.strip()
+        if not normalized:
+            raise ValueError("Enter at least one hostel rule.")
+        return normalized
 
 
 class RegistrationApprovalRequest(BaseModel):
@@ -386,12 +483,18 @@ class PaymentBalanceRequest(BaseModel):
 class ResidentProfileRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    email: str = Field(default="", max_length=254)
     emergency_contact: str = Field(max_length=20)
     emergency_contact_relationship: str = Field(max_length=80)
     aadhaar: str | None = Field(default=None, max_length=14)
     purpose_of_stay: str = Field(max_length=120)
     purpose_other: str = Field(default="", max_length=120)
     office_address: str = Field(max_length=300)
+
+    @field_validator("email")
+    @classmethod
+    def validate_resident_email(cls, email: str) -> str:
+        return _normalize_owner_email(email) if email.strip() else ""
 
 
 class ResidentPlannedCheckoutRequest(BaseModel):
@@ -504,9 +607,52 @@ def _main_page_response(request: Request) -> HTMLResponse:
     return templates.TemplateResponse(request=request, name="index.html", context={})
 
 
+PUBLIC_SITE_URL = "https://havenhostels.arvzen.com"
+
+
+@app.get("/robots.txt")
+@app.get("/api/robots.txt", include_in_schema=False)
+def robots_txt() -> PlainTextResponse:
+    return PlainTextResponse(
+        f"User-agent: *\nDisallow: /api/\n"
+        "Allow: /api/guest/hostels\n"
+        f"Sitemap: {PUBLIC_SITE_URL}/sitemap.xml\n",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.get("/sitemap.xml")
+@app.get("/api/sitemap.xml", include_in_schema=False)
+def sitemap_xml() -> Response:
+    public_paths = ("/", "/privacy-policy")
+    urls = "".join(
+        f"  <url><loc>{html.escape(PUBLIC_SITE_URL + path)}</loc></url>\n"
+        for path in public_paths
+    )
+    sitemap = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        f"{urls}</urlset>\n"
+    )
+    return Response(
+        content=sitemap,
+        media_type="application/xml",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
 @app.get("/")
 def index(request: Request) -> HTMLResponse:
     return _main_page_response(request)
+
+
+@app.get("/owner/app")
+@app.get("/api/pages/owner/app", include_in_schema=False)
+def owner_app(request: Request) -> HTMLResponse:
+    response = _main_page_response(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Robots-Tag"] = "noindex, nofollow"
+    return response
 
 
 @app.get("/manifest.webmanifest")
@@ -516,6 +662,68 @@ def web_app_manifest() -> FileResponse:
         config.ROOT_DIR / "manifest.webmanifest",
         media_type="application/manifest+json",
         headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.get("/guest")
+@app.get("/guest/")
+@app.get("/api/pages/guest", include_in_schema=False)
+def guest_page() -> FileResponse:
+    return FileResponse(
+        config.ROOT_DIR / "static" / "guest.html",
+        media_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/guest/manifest.webmanifest")
+@app.get("/api/pages/guest/manifest.webmanifest", include_in_schema=False)
+def guest_web_app_manifest() -> FileResponse:
+    return FileResponse(
+        config.ROOT_DIR / "guest.webmanifest",
+        media_type="application/manifest+json",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.get("/guest/service-worker.js")
+@app.get("/api/pages/guest/service-worker.js", include_in_schema=False)
+def guest_service_worker() -> FileResponse:
+    return FileResponse(
+        config.ROOT_DIR / "static" / "guest-service-worker.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/guest/"},
+    )
+
+
+@app.get("/resident")
+@app.get("/resident/")
+@app.get("/api/pages/resident", include_in_schema=False)
+def resident_page() -> FileResponse:
+    return FileResponse(
+        config.ROOT_DIR / "static" / "resident.html",
+        media_type="text/html",
+        headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"},
+    )
+
+
+@app.get("/resident/manifest.webmanifest")
+@app.get("/api/pages/resident/manifest.webmanifest", include_in_schema=False)
+def resident_web_app_manifest() -> FileResponse:
+    return FileResponse(
+        config.ROOT_DIR / "resident.webmanifest",
+        media_type="application/manifest+json",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.get("/resident/service-worker.js")
+@app.get("/api/pages/resident/service-worker.js", include_in_schema=False)
+def resident_service_worker() -> FileResponse:
+    return FileResponse(
+        config.ROOT_DIR / "static" / "resident-service-worker.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/resident/"},
     )
 
 
@@ -533,7 +741,7 @@ def _auth_page(filename: str) -> FileResponse:
     return FileResponse(
         config.ROOT_DIR / "static" / filename,
         media_type="text/html",
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"},
     )
 
 
@@ -609,7 +817,7 @@ def registration_page(token: str) -> FileResponse:
     return FileResponse(
         config.ROOT_DIR / "static" / "registration.html",
         media_type="text/html",
-        headers={"Cache-Control": "no-store"},
+        headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"},
     )
 
 
@@ -823,10 +1031,62 @@ def setup_admin(payload: InitialAdminRequest, request: Request, response: Respon
         max_age=config.SESSION_HOURS * 60 * 60,
         httponly=True,
         secure=config.COOKIE_SECURE,
-        samesite="strict",
+        samesite="lax",
         path="/",
     )
     return {"user": {"username": payload.username, "role": "admin"}, "csrf_token": csrf_token}
+
+
+def _subscription_status(
+    owner_id: str,
+    subscription_required: bool,
+    trial_started_at: str | None,
+) -> dict[str, object]:
+    if not subscription_required:
+        return {
+            "required": False,
+            "active": True,
+            "status": "grandfathered",
+            "trial_ends_at": None,
+            "days_remaining": None,
+        }
+    now = datetime.now(timezone.utc)
+    trial_started = datetime.fromisoformat(trial_started_at.replace("Z", "+00:00")) if trial_started_at else now
+    if trial_started.tzinfo is None:
+        trial_started = trial_started.replace(tzinfo=timezone.utc)
+    trial_ends_at = trial_started + timedelta(days=SUBSCRIPTION_TRIAL_DAYS)
+    if now < trial_ends_at:
+        seconds_remaining = max(0, (trial_ends_at - now).total_seconds())
+        return {
+            "required": True,
+            "active": True,
+            "status": "trial",
+            "trial_ends_at": trial_ends_at.isoformat(),
+            "days_remaining": max(1, int((seconds_remaining + 86399) // 86400)),
+        }
+    current_period = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m")
+    with database.read_connection() as connection:
+        payment = connection.execute(
+            "SELECT 1 FROM subscription_payments "
+            "WHERE owner_id = ? AND status = 'received' AND amount_paise = ? "
+            "AND billing_period >= ? LIMIT 1",
+            (owner_id, SUBSCRIPTION_MONTHLY_PRICE_PAISE, current_period),
+        ).fetchone()
+    if payment:
+        return {
+            "required": True,
+            "active": True,
+            "status": "active",
+            "trial_ends_at": trial_ends_at.isoformat(),
+            "days_remaining": 0,
+        }
+    return {
+        "required": True,
+        "active": False,
+        "status": "expired",
+        "trial_ends_at": trial_ends_at.isoformat(),
+        "days_remaining": 0,
+    }
 
 
 def current_staff(request: Request) -> dict[str, str]:
@@ -838,8 +1098,10 @@ def current_staff(request: Request) -> dict[str, str]:
     with database.read_connection() as connection:
         row = connection.execute(
             "SELECT s.id, s.owner_id, s.username, s.role, s.active, s.email_verified_at, "
-            "s.email_ciphertext, s.password_reset_required, ss.csrf_token, ss.expires_at "
-            "FROM sessions ss JOIN staff s ON s.id = ss.staff_id WHERE ss.token_hash = ?",
+            "s.email_ciphertext, s.password_reset_required, owner.subscription_required, "
+            "owner.trial_started_at, ss.csrf_token, ss.expires_at "
+            "FROM sessions ss JOIN staff s ON s.id = ss.staff_id "
+            "JOIN staff owner ON owner.id = s.owner_id WHERE ss.token_hash = ?",
             (token_hash,),
         ).fetchone()
     if not row or not row["active"] or row["expires_at"] <= now:
@@ -857,6 +1119,24 @@ def current_staff(request: Request) -> dict[str, str]:
         raise HTTPException(
             status_code=403,
             detail="Verify your email and reset your temporary password to continue.",
+        )
+    subscription = _subscription_status(
+        row["owner_id"],
+        bool(row["subscription_required"]),
+        row["trial_started_at"],
+    )
+    request.state.subscription = subscription
+    allowed_subscription_paths = {
+        "/api/dashboard",
+        "/api/session",
+        "/api/session/logout",
+        "/api/session/email/verification/request",
+        "/api/session/email/verification/confirm",
+    }
+    if not subscription["active"] and request.url.path not in allowed_subscription_paths:
+        raise HTTPException(
+            status_code=402,
+            detail="Your free trial has ended. A ₹500 monthly subscription is required to continue.",
         )
     csrf_token, needs_encryption = decrypt_csrf_token(row["csrf_token"])
     if needs_encryption:
@@ -880,6 +1160,84 @@ def require_write(request: Request, staff: dict[str, str] = Depends(current_staf
     if not provided or not secrets.compare_digest(provided, request.state.csrf_token):
         raise HTTPException(status_code=403, detail="Refresh your session before making changes.")
     return staff
+
+
+def current_resident(request: Request) -> dict[str, str]:
+    raw_token = request.cookies.get("resident_session", "")
+    if not raw_token:
+        raise HTTPException(status_code=401, detail="Sign in to continue.")
+    token_hash = hash_session_token(raw_token)
+    now = datetime.now(timezone.utc).isoformat()
+    with database.read_connection() as connection:
+        row = connection.execute(
+            "SELECT resident.id, resident.owner_id, resident.name_ciphertext, "
+            "hostel.id AS hostel_id, hostel.name AS hostel_name, session.csrf_token, session.expires_at "
+            "FROM resident_login_sessions session "
+            "JOIN residents resident ON resident.id = session.resident_id "
+            "JOIN rooms room ON room.id = resident.room_id "
+            "JOIN floors floor ON floor.id = room.floor_id "
+            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE session.token_hash = ? AND resident.checked_out_at IS NULL "
+            "AND resident.retention_purging_at IS NULL AND hostel.active = 1",
+            (token_hash,),
+        ).fetchone()
+    if not row or row["expires_at"] <= now:
+        raise HTTPException(status_code=401, detail="Your session has expired. Sign in again.")
+    request.state.resident_csrf_token = decrypt_csrf_token(row["csrf_token"])[0]
+    return {
+        "id": row["id"],
+        "owner_id": row["owner_id"],
+        "hostel_id": row["hostel_id"],
+        "hostel_name": row["hostel_name"],
+        "name": decrypt_text(row["name_ciphertext"]),
+    }
+
+
+def require_resident_write(
+    request: Request,
+    resident: dict[str, str] = Depends(current_resident),
+) -> dict[str, str]:
+    provided = request.headers.get("x-csrf-token", "")
+    if not provided or not secrets.compare_digest(provided, request.state.resident_csrf_token):
+        raise HTTPException(status_code=403, detail="Refresh your session before making changes.")
+    return resident
+
+
+def _consume_resident_login_rate_limit(
+    scope: Literal["ip", "email"],
+    subject_hash: str,
+    limit: int,
+    now: datetime,
+) -> None:
+    window_seconds = 15 * 60
+    window_epoch = int(now.timestamp()) // window_seconds * window_seconds
+    window_start = datetime.fromtimestamp(window_epoch, timezone.utc).isoformat()
+    with database.transaction() as connection:
+        connection.execute(
+            "DELETE FROM resident_login_rate_limits WHERE window_start < ?",
+            ((now - timedelta(days=1)).isoformat(),),
+        )
+        connection.execute(
+            "INSERT INTO resident_login_rate_limits (scope, subject_hash, window_start, request_count) "
+            "VALUES (?, ?, ?, 1) ON CONFLICT(scope, subject_hash, window_start) "
+            "DO UPDATE SET request_count = resident_login_rate_limits.request_count + 1",
+            (scope, subject_hash, window_start),
+        )
+        row = connection.execute(
+            "SELECT request_count FROM resident_login_rate_limits "
+            "WHERE scope = ? AND subject_hash = ? AND window_start = ?",
+            (scope, subject_hash, window_start),
+        ).fetchone()
+    if row["request_count"] > limit:
+        retry_after = max(
+            1,
+            int((datetime.fromisoformat(window_start) + timedelta(seconds=window_seconds) - now).total_seconds()) + 1,
+        )
+        raise HTTPException(
+            status_code=429,
+            detail="Too many sign-in requests. Try again after the rate limit resets.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
 def require_admin(staff: dict[str, str] = Depends(require_write)) -> dict[str, str]:
@@ -1193,6 +1551,30 @@ def send_platform_password_reset_code(email_address: str, code: str) -> None:
         smtp.send_message(message)
 
 
+def send_resident_login_code(email_address: str, code: str) -> None:
+    if not config.HOSTEL_SMTP_HOST or not config.HOSTEL_SMTP_FROM:
+        raise RuntimeError("Resident email sign-in is not configured.")
+    message = EmailMessage()
+    message["Subject"] = "Your Haven Hostel resident sign-in code"
+    message["From"] = config.HOSTEL_SMTP_FROM
+    message["To"] = email_address
+    message.set_content(
+        f"Your Haven Hostel resident sign-in code is {code}. "
+        "It expires in 5 minutes. If you did not request this code, you can ignore this email."
+    )
+    smtp_class = smtplib.SMTP_SSL if config.HOSTEL_SMTP_USE_SSL else smtplib.SMTP
+    smtp_options = {"timeout": 10}
+    if config.HOSTEL_SMTP_USE_SSL:
+        smtp_options["context"] = ssl.create_default_context()
+    with smtp_class(config.HOSTEL_SMTP_HOST, config.HOSTEL_SMTP_PORT, **smtp_options) as smtp:
+        if not config.HOSTEL_SMTP_USE_SSL:
+            smtp.ehlo()
+            smtp.starttls(context=ssl.create_default_context())
+            smtp.ehlo()
+        _authenticate_smtp(smtp)
+        smtp.send_message(message)
+
+
 def _google_smtp_access_token() -> str:
     oauth_values = (
         config.HOSTEL_SMTP_OAUTH_CLIENT_ID,
@@ -1285,6 +1667,10 @@ def send_owner_account_code(
 
 def _owner_email_hash(email: str) -> str:
     return hash_address(f"owner-email:{email.strip().casefold()}")
+
+
+def _resident_email_hash(email: str) -> str:
+    return hash_address(f"resident-email:{email.strip().casefold()}")
 
 
 def _new_marketing_referral_code(connection: Any) -> str:
@@ -1561,8 +1947,7 @@ async def run_scheduled_monthly_reports(request: Request) -> dict[str, int | str
     return result
 
 
-@app.post("/api/session")
-def login(payload: LoginRequest, request: Request, response: Response) -> dict[str, object]:
+def _authenticate_owner(payload: LoginRequest, request: Request, response: Response) -> dict[str, object]:
     address = request.client.host if request.client else "unknown"
     address_hash = hash_address(address)
     identity_hash = _owner_email_hash(payload.username)
@@ -1614,7 +1999,7 @@ def login(payload: LoginRequest, request: Request, response: Response) -> dict[s
         max_age=config.SESSION_HOURS * 60 * 60,
         httponly=True,
         secure=config.COOKIE_SECURE,
-        samesite="strict",
+        samesite="lax",
         path="/",
     )
     return {
@@ -1716,8 +2101,8 @@ def owner_sign_up(payload: OwnerSignupRequest, request: Request) -> dict[str, st
                 "INSERT INTO staff "
                 "(id, owner_id, username, client_name_ciphertext, email_ciphertext, email_hash, referral_code, "
                 "owner_referral_code, referred_by_owner_id, marketing_referral_code_id, password_reset_required, "
-                "password_hash, role, active, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'admin', 0, ?)",
+                "subscription_required, trial_started_at, password_hash, role, active, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, 'admin', 0, ?)",
                 (
                     owner_id,
                     owner_id,
@@ -1729,6 +2114,7 @@ def owner_sign_up(payload: OwnerSignupRequest, request: Request) -> dict[str, st
                     owner_referral_code,
                     referred_by_owner_id,
                     marketing_referral_code_id,
+                    now_text,
                     hash_password(payload.password),
                     now_text,
                 ),
@@ -1901,13 +2287,33 @@ def confirm_owner_signup(
         max_age=config.SESSION_HOURS * 60 * 60,
         httponly=True,
         secure=config.COOKIE_SECURE,
-        samesite="strict",
+        samesite="lax",
         path="/",
     )
     return {
         "user": {"username": owner_username, "role": "admin", "onboarding_required": False, "email_verified": True},
         "csrf_token": csrf_token,
     }
+
+
+@app.post("/api/session")
+def login(payload: LoginRequest, request: Request, response: Response) -> dict[str, object]:
+    return _authenticate_owner(payload, request, response)
+
+
+@app.post("/api/session/form")
+def login_form(
+    request: Request,
+    response: Response,
+    username: str = Form(min_length=3, max_length=254),
+    password: str = Form(min_length=1, max_length=200),
+) -> RedirectResponse:
+    result = _authenticate_owner(LoginRequest(username=username, password=password), request, response)
+    destination = "/owner/verify-email" if result["user"]["onboarding_required"] else "/owner/app"
+    redirect_response = RedirectResponse(destination, status_code=303)
+    if set_cookie := response.headers.get("set-cookie"):
+        redirect_response.headers["set-cookie"] = set_cookie
+    return redirect_response
 
 
 @app.get("/api/session")
@@ -1919,6 +2325,7 @@ def session_info(request: Request, staff: dict[str, str] = Depends(current_staff
             "onboarding_required": request.state.owner_onboarding_required,
             "email_verified": request.state.owner_email_verified,
             "email": staff["email"],
+            "subscription": request.state.subscription,
         },
         "csrf_token": request.state.csrf_token,
     }
@@ -1930,7 +2337,7 @@ def logout(request: Request, response: Response, staff: dict[str, str] = Depends
     with database.transaction() as connection:
         connection.execute("DELETE FROM sessions WHERE token_hash = ?", (hash_session_token(raw_token),))
         database.write_audit(connection, staff["id"], "auth.logout", "staff", staff["id"])
-    response.delete_cookie(config.COOKIE_NAME, path="/", httponly=True, secure=config.COOKIE_SECURE, samesite="strict")
+    response.delete_cookie(config.COOKIE_NAME, path="/", httponly=True, secure=config.COOKIE_SECURE, samesite="lax")
     return {"ok": True}
 
 
@@ -2462,11 +2869,46 @@ def _resident_page(
 
 @app.get("/api/dashboard")
 def dashboard(
+    request: Request,
     resident_limit: int = Query(default=RESIDENT_PAGE_SIZE, ge=1, le=RESIDENT_PAGE_MAX),
     resident_offset: int = Query(default=0, ge=0),
     resident_search: str = Query(default="", max_length=100),
+    activity_type: Literal["join", "exit"] = Query(default="join"),
+    activity_limit: int = Query(default=5, ge=1, le=50),
+    activity_offset: int = Query(default=0, ge=0),
     staff: dict[str, str] = Depends(current_staff),
 ) -> dict[str, object]:
+    subscription = request.state.subscription if hasattr(request.state, "subscription") else None
+    if subscription and not subscription["active"]:
+        return {
+            "user": {
+                "username": staff["username"],
+                "role": staff["role"],
+                "owner_referral_code": None,
+            },
+            "summary": {"subscription": subscription},
+            "resident_pagination": {
+                "limit": resident_limit,
+                "offset": 0,
+                "total": 0,
+                "has_previous": False,
+                "has_next": False,
+            },
+            "hostels": [],
+            "room_type_charges": [],
+            "rooms": [],
+            "residents": [],
+            "activity": [],
+            "activity_pagination": {
+                "type": activity_type,
+                "limit": activity_limit,
+                "offset": 0,
+                "total": 0,
+                "has_previous": False,
+                "has_next": False,
+            },
+            "bookings": [],
+        }
     owner_referral_code = None
     if staff["role"] == "admin":
         with database.transaction() as connection:
@@ -2534,7 +2976,8 @@ def dashboard(
         )
         hostel_rows = connection.execute(
             "SELECT hostel.id, hostel.name, hostel.ac_type, hostel.address_ciphertext, "
-            "hostel.location_ciphertext, hostel.owner_mobile_ciphertext, "
+            "hostel.location_ciphertext, hostel.owner_mobile_ciphertext, hostel.public_listing, "
+            "hostel.latitude, hostel.longitude, "
             "roster.imported_at AS roster_imported_at, COALESCE(roster.import_batch_count, 0) AS roster_import_count "
             "FROM hostels hostel LEFT JOIN ("
             "SELECT hostel_id, MAX(imported_at) AS imported_at, COUNT(*) AS import_batch_count "
@@ -2579,19 +3022,21 @@ def dashboard(
             "ORDER BY booking.visit_time, booking.created_at",
             (staff["owner_id"], now_text),
         ).fetchall()
-        activity_rows = []
-        for action in ("resident.checkin", "resident.checkout"):
-            activity_rows.extend(
-                connection.execute(
-                    "SELECT a.action, a.entity_id, a.details_json, a.created_at, resident.name_ciphertext "
-                    "FROM audit_log a LEFT JOIN residents resident ON resident.id = a.entity_id "
-                    "JOIN staff actor ON actor.id = a.staff_id "
-                    "WHERE a.action = ? AND actor.owner_id = ? "
-                    "ORDER BY a.created_at DESC LIMIT 5",
-                    (action, staff["owner_id"]),
-                ).fetchall()
-            )
-        activity_rows.sort(key=lambda row: row["created_at"], reverse=True)
+        activity_action = "resident.checkout" if activity_type == "exit" else "resident.checkin"
+        activity_count = connection.execute(
+            "SELECT COUNT(*) FROM audit_log a JOIN staff actor ON actor.id = a.staff_id "
+            "WHERE a.action = ? AND actor.owner_id = ?",
+            (activity_action, staff["owner_id"]),
+        ).fetchone()[0]
+        activity_offset = min(activity_offset, max(0, ((activity_count - 1) // activity_limit) * activity_limit))
+        activity_rows = connection.execute(
+            "SELECT a.action, a.entity_id, a.details_json, a.created_at, resident.name_ciphertext "
+            "FROM audit_log a LEFT JOIN residents resident ON resident.id = a.entity_id "
+            "JOIN staff actor ON actor.id = a.staff_id "
+            "WHERE a.action = ? AND actor.owner_id = ? "
+            "ORDER BY a.created_at DESC LIMIT ? OFFSET ?",
+            (activity_action, staff["owner_id"], activity_limit, activity_offset),
+        ).fetchall()
 
     hostels_by_id: dict[str, dict[str, object]] = {
         row["id"]: {
@@ -2601,6 +3046,9 @@ def dashboard(
             "address": decrypt_text(row["address_ciphertext"]) if row["address_ciphertext"] else "",
             "location": decrypt_text(row["location_ciphertext"]) if row["location_ciphertext"] else "",
             "owner_mobile": decrypt_text(row["owner_mobile_ciphertext"]) if row["owner_mobile_ciphertext"] else "",
+            "public_listing": bool(row["public_listing"]),
+            "latitude": row["latitude"],
+            "longitude": row["longitude"],
             "roster_imported_at": row["roster_imported_at"] or "",
             "roster_import_count": row["roster_import_count"],
             "floors": [],
@@ -2738,6 +3186,7 @@ def dashboard(
             "unpaid_count": resident_totals["unpaid_count"],
             "reminder_eligible_count": resident_totals["reminder_eligible_count"],
             "whatsapp_opt_in_by_hostel": whatsapp_opt_in_by_hostel,
+            "subscription": subscription,
         },
         "resident_pagination": resident_pagination,
         "hostels": list(hostels_by_id.values()),
@@ -2745,6 +3194,14 @@ def dashboard(
         "rooms": rooms,
         "residents": resident_data,
         "activity": activity,
+        "activity_pagination": {
+            "type": activity_type,
+            "limit": activity_limit,
+            "offset": activity_offset,
+            "total": activity_count,
+            "has_previous": activity_offset > 0,
+            "has_next": activity_offset + len(activity_rows) < activity_count,
+        },
         "bookings": booking_data,
     }
 
@@ -2878,6 +3335,7 @@ def resident_details(
         for document in document_rows
     ]
     details = serialize_resident(row, documents)
+    details["email"] = decrypt_text(row["resident_email_ciphertext"]) if row["resident_email_ciphertext"] else ""
     details["aadhaar"] = (
         decrypt_text(row["aadhaar_ciphertext"])
         if row["aadhaar_ciphertext"] and not row["aadhaar_last4_only"]
@@ -2922,6 +3380,13 @@ def update_resident_profile(
         "purpose_of_stay",
         "office_address",
     ]
+    resident_email_hash = None
+    if "email" in payload.model_fields_set:
+        resident_email = payload.email.strip()
+        resident_email_hash = _resident_email_hash(resident_email) if resident_email else None
+        updates["resident_email_ciphertext"] = encrypt_text(resident_email) if resident_email else None
+        updates["resident_email_hash"] = resident_email_hash
+        updated_fields.append("resident_email")
     if "aadhaar" in payload.model_fields_set:
         normalized_aadhaar = re.sub(r"\s", "", payload.aadhaar or "")
         if normalized_aadhaar and not re.fullmatch(r"[0-9]{12}", normalized_aadhaar):
@@ -2932,7 +3397,7 @@ def update_resident_profile(
 
     with database.transaction() as connection:
         resident = connection.execute(
-            "SELECT resident.id FROM residents resident "
+            "SELECT resident.id, resident.resident_email_hash FROM residents resident "
             "JOIN rooms room ON room.id = resident.room_id JOIN floors floor ON floor.id = room.floor_id "
             "JOIN hostels hostel ON hostel.id = floor.hostel_id "
             "WHERE resident.id = ? AND resident.checked_out_at IS NULL AND hostel.owner_id = ?",
@@ -2940,11 +3405,23 @@ def update_resident_profile(
         ).fetchone()
         if not resident:
             raise HTTPException(status_code=404, detail="Active resident not found.")
+        if "email" in payload.model_fields_set and resident["resident_email_hash"] != resident_email_hash:
+            connection.execute(
+                "UPDATE resident_login_challenges SET consumed_at = ? "
+                "WHERE resident_id = ? AND consumed_at IS NULL",
+                (datetime.now(timezone.utc).isoformat(), resident_id),
+            )
         assignments = ", ".join(f"{column} = ?" for column in updates)
-        connection.execute(
-            f"UPDATE residents SET {assignments} WHERE id = ?",
-            (*updates.values(), resident_id),
-        )
+        try:
+            connection.execute(
+                f"UPDATE residents SET {assignments} WHERE id = ?",
+                (*updates.values(), resident_id),
+            )
+        except sqlite3.IntegrityError as error:
+            raise HTTPException(
+                status_code=409,
+                detail="That email address is already linked to another active resident.",
+            ) from error
         database.write_audit(
             connection,
             staff["id"],
@@ -3179,6 +3656,16 @@ def delete_platform_owner(
                 (owner_id,),
             ).fetchall()
         ]
+        document_paths.extend(
+            row["encrypted_path"]
+            for row in connection.execute(
+                "SELECT photo.encrypted_path FROM resident_complaint_photos photo "
+                "JOIN resident_complaints complaint ON complaint.id = photo.complaint_id "
+                "JOIN hostels hostel ON hostel.id = complaint.hostel_id "
+                "WHERE hostel.owner_id = ?",
+                (owner_id,),
+            ).fetchall()
+        )
         resident_ids = [
             row["id"]
             for row in connection.execute(
@@ -3293,6 +3780,7 @@ def platform_dashboard(account: dict[str, str] = Depends(current_platform_user))
         client_rows = connection.execute(
             "SELECT owner.id AS owner_id, owner.username AS owner_username, "
             "owner.client_name_ciphertext, owner.email_ciphertext, owner.created_at AS registered_at, "
+            "owner.subscription_required, owner.trial_started_at, "
             "recent_login.last_login_at, hostel.id AS hostel_id, "
             "hostel.name AS hostel_name, hostel.location_ciphertext, hostel.owner_mobile_ciphertext "
             "FROM hostels hostel JOIN staff owner ON owner.id = hostel.owner_id "
@@ -3335,11 +3823,20 @@ def platform_dashboard(account: dict[str, str] = Depends(current_platform_user))
         ).fetchall()
         marketing_referral_rows = connection.execute(
             "SELECT referral.id, referral.code, referral.influencer_name, referral.active, "
-            "referral.created_at, COUNT(staff.id) AS signup_count "
+            "referral.created_at "
             "FROM marketing_referral_codes referral "
-            "LEFT JOIN staff staff ON staff.marketing_referral_code_id = referral.id "
-            "GROUP BY referral.id, referral.code, referral.influencer_name, referral.active, referral.created_at "
             "ORDER BY referral.active DESC, referral.created_at DESC"
+        ).fetchall()
+        marketing_referral_join_rows = connection.execute(
+            "SELECT referral.id AS referral_id, owner.id AS owner_id, "
+            "owner.username AS owner_username, owner.client_name_ciphertext, owner.email_ciphertext, "
+            "owner.created_at AS registered_at, hostel.id AS hostel_id, hostel.name AS hostel_name, "
+            "hostel.address_ciphertext, hostel.location_ciphertext, hostel.owner_mobile_ciphertext "
+            "FROM marketing_referral_codes referral "
+            "JOIN staff owner ON owner.marketing_referral_code_id = referral.id "
+            "LEFT JOIN hostels hostel ON hostel.owner_id = owner.id AND hostel.active = 1 "
+            "WHERE owner.role = 'admin' AND owner.active = 1 AND owner.email_verified_at IS NOT NULL "
+            "ORDER BY owner.created_at DESC, hostel.name COLLATE NOCASE"
         ).fetchall()
 
     hostels_by_id: dict[str, dict[str, object]] = {}
@@ -3387,6 +3884,11 @@ def platform_dashboard(account: dict[str, str] = Depends(current_platform_user))
     for row in client_rows:
         registered_on = _timestamp_local_date(row["registered_at"])
         last_used_on = _timestamp_local_date(row["last_login_at"]) if row["last_login_at"] else registered_on
+        subscription = _subscription_status(
+            row["owner_id"],
+            bool(row["subscription_required"]),
+            row["trial_started_at"],
+        )
         clients.append(
             {
                 "owner_id": row["owner_id"],
@@ -3404,8 +3906,53 @@ def platform_dashboard(account: dict[str, str] = Depends(current_platform_user))
                 "registered_on": registered_on.isoformat(),
                 "age": _client_tenure_label(registered_on, today),
                 "status": "inactive" if last_used_on < inactive_before else "active",
+                "subscription_status": subscription["status"],
+                "subscription_active": subscription["active"],
+                "trial_ends_at": subscription["trial_ends_at"],
             }
         )
+    referral_joinings: dict[str, dict[str, object]] = {}
+    for row in marketing_referral_join_rows:
+        owner = referral_joinings.setdefault(
+            row["referral_id"],
+            {
+                "owner_id": row["owner_id"],
+                "owner_name": decrypt_text(row["client_name_ciphertext"])
+                if row["client_name_ciphertext"]
+                else row["owner_username"],
+                "owner_email": decrypt_text(row["email_ciphertext"]) if row["email_ciphertext"] else "",
+                "registered_on": _timestamp_local_date(row["registered_at"]).isoformat(),
+                "hostels": [],
+            },
+        )
+        if row["hostel_id"]:
+            owner["hostels"].append(
+                {
+                    "hostel_id": row["hostel_id"],
+                    "hostel_name": row["hostel_name"],
+                    "address": decrypt_text(row["address_ciphertext"])
+                    if row["address_ciphertext"]
+                    else "",
+                    "location": decrypt_text(row["location_ciphertext"])
+                    if row["location_ciphertext"]
+                    else "",
+                    "owner_mobile": decrypt_text(row["owner_mobile_ciphertext"])
+                    if row["owner_mobile_ciphertext"]
+                    else "",
+                }
+            )
+
+    referral_joinings_by_code: dict[str, list[dict[str, object]]] = {}
+    for row in marketing_referral_join_rows:
+        referral_joinings_by_code.setdefault(row["referral_id"], [])
+        if not any(
+            joining["owner_id"] == row["owner_id"]
+            for joining in referral_joinings_by_code[row["referral_id"]]
+        ):
+            referral_joinings_by_code[row["referral_id"]].append(
+                referral_joinings[row["referral_id"]]
+            )
+
     return {
         "user": account,
         "summary": dict(summary),
@@ -3435,7 +3982,8 @@ def platform_dashboard(account: dict[str, str] = Depends(current_platform_user))
                 "code": row["code"],
                 "influencer_name": row["influencer_name"],
                 "active": bool(row["active"]),
-                "signup_count": row["signup_count"],
+                "signup_count": len(referral_joinings_by_code.get(row["id"], [])),
+                "joinings": referral_joinings_by_code.get(row["id"], []),
                 "created_at": row["created_at"],
             }
             for row in marketing_referral_rows
@@ -3452,6 +4000,8 @@ def create_subscription_payment(
 ) -> dict[str, object]:
     owner_id = payload.owner_id.strip()
     amount_paise = amount_to_paise(str(payload.amount))
+    if amount_paise != SUBSCRIPTION_MONTHLY_PRICE_PAISE:
+        raise HTTPException(status_code=422, detail="The monthly subscription amount must be ₹500.")
     subscription_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat()
     with database.transaction() as connection:
@@ -3557,8 +4107,9 @@ def create_platform_client(
             connection.execute(
                 "INSERT INTO staff "
                 "(id, owner_id, username, client_name_ciphertext, email_ciphertext, email_hash, "
-                "owner_referral_code, password_reset_required, password_hash, role, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 'admin', ?)",
+                "owner_referral_code, password_reset_required, subscription_required, trial_started_at, "
+                "password_hash, role, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, 'admin', ?)",
                 (
                     owner_id,
                     owner_id,
@@ -3567,6 +4118,7 @@ def create_platform_client(
                     encrypt_text(owner_email),
                     _owner_email_hash(owner_email),
                     owner_referral_code,
+                    now,
                     hash_password(payload.password),
                     now,
                 ),
@@ -3952,6 +4504,61 @@ def delete_hostel(hostel_id: str, staff: dict[str, str] = Depends(require_platfo
             {"name": hostel["name"], "history_retained": True, "deleted_by": staff["username"]},
         )
     return {"status": "deleted", "name": hostel["name"]}
+
+
+@app.put("/api/hostels/{hostel_id}/public-listing")
+def update_owner_public_listing(
+    hostel_id: str,
+    payload: PublicListingUpdateRequest,
+    staff: dict[str, str] = Depends(require_admin),
+) -> dict[str, object]:
+    location = payload.location.strip()
+    contact_phone = payload.contact_phone.strip()
+    if (payload.latitude is None) != (payload.longitude is None):
+        raise HTTPException(status_code=422, detail="Enter both map coordinates.")
+    if payload.public_listing:
+        if not location:
+            raise HTTPException(status_code=422, detail="Add an area or city before publishing this hostel.")
+        if payload.latitude is None or payload.longitude is None:
+            raise HTTPException(status_code=422, detail="Add the hostel's map coordinates before publishing.")
+        if not contact_phone:
+            raise HTTPException(status_code=422, detail="Add a contact phone number before publishing.")
+    normalized_phone = _normalize_phone(contact_phone) if contact_phone else ""
+    now = datetime.now(timezone.utc).isoformat()
+    with database.transaction() as connection:
+        hostel = connection.execute(
+            "SELECT id FROM hostels WHERE id = ? AND owner_id = ? AND active = 1",
+            (hostel_id, staff["owner_id"]),
+        ).fetchone()
+        if not hostel:
+            raise HTTPException(status_code=404, detail="Active hostel not found.")
+        connection.execute(
+            "UPDATE hostels SET public_listing = ?, location_ciphertext = ?, owner_mobile_ciphertext = ?, "
+            "latitude = ?, longitude = ? WHERE id = ?",
+            (
+                int(payload.public_listing),
+                encrypt_text(location) if location else None,
+                encrypt_text(normalized_phone) if normalized_phone else None,
+                payload.latitude,
+                payload.longitude,
+                hostel_id,
+            ),
+        )
+        database.write_audit(
+            connection,
+            staff["id"],
+            "hostel.public_listing_update",
+            "hostel",
+            hostel_id,
+            {"public_listing": payload.public_listing},
+        )
+    return {
+        "hostel_id": hostel_id,
+        "public_listing": payload.public_listing,
+        "location": location,
+        "latitude": payload.latitude,
+        "longitude": payload.longitude,
+    }
 
 
 @app.post("/api/hostels/{hostel_id}/floors", status_code=201)
@@ -4444,8 +5051,12 @@ def _normalize_phone(phone: str) -> str:
 def _public_endpoint_rate_limit(
     request: Request,
 ) -> tuple[str, timedelta, int] | None:
+    if request.method == "POST" and request.url.path == "/api/resident/login/verify":
+        return "resident-login-verify", PUBLIC_VACANCY_RATE_WINDOW, 60
     if request.method == "GET" and request.url.path == "/api/vacancy/live":
         return "vacancy-live", PUBLIC_VACANCY_RATE_WINDOW, PUBLIC_VACANCY_RATE_LIMIT
+    if request.method == "GET" and request.url.path == "/api/guest/hostels":
+        return "guest-directory", PUBLIC_VACANCY_RATE_WINDOW, PUBLIC_GUEST_DIRECTORY_RATE_LIMIT
     if re.fullmatch(r"/api/join/[a-f0-9]{64}", request.url.path):
         if request.method == "GET":
             return (
@@ -4803,6 +5414,805 @@ def live_vacancy(hostel_id: str | None = None) -> dict[str, object]:
         return _vacancy_payload(connection, hostel_id)
 
 
+@app.get("/api/guest/hostels")
+def guest_hostel_directory(
+    q: str = Query(default="", max_length=120),
+    latitude: float | None = Query(default=None, ge=-90, le=90),
+    longitude: float | None = Query(default=None, ge=-180, le=180),
+    radius_km: float = Query(default=30, gt=0, le=100),
+    max_rent: Decimal | None = Query(default=None, gt=0, le=1000000),
+    sharing: int | None = Query(default=None, ge=1, le=20),
+) -> dict[str, object]:
+    if (latitude is None) != (longitude is None):
+        raise HTTPException(status_code=422, detail="Provide both latitude and longitude.")
+    query = q.strip().casefold()
+    listings: list[dict[str, object]] = []
+    with database.read_connection() as connection:
+        hostels = connection.execute(
+            "SELECT id, name, location_ciphertext, address_ciphertext, owner_mobile_ciphertext, "
+            "latitude, longitude FROM hostels WHERE active = 1 AND public_listing = 1 "
+            "ORDER BY name COLLATE NOCASE LIMIT 100"
+        ).fetchall()
+        for hostel in hostels:
+            area = decrypt_text(hostel["location_ciphertext"]) if hostel["location_ciphertext"] else ""
+            address = decrypt_text(hostel["address_ciphertext"]) if hostel["address_ciphertext"] else ""
+            if query and query not in f"{hostel['name']} {area} {address}".casefold():
+                continue
+            distance_km = None
+            if latitude is not None and longitude is not None:
+                if hostel["latitude"] is None or hostel["longitude"] is None:
+                    continue
+                lat_delta = math.radians(hostel["latitude"] - latitude)
+                lon_delta = math.radians(hostel["longitude"] - longitude)
+                haversine = (
+                    math.sin(lat_delta / 2) ** 2
+                    + math.cos(math.radians(latitude))
+                    * math.cos(math.radians(hostel["latitude"]))
+                    * math.sin(lon_delta / 2) ** 2
+                )
+                distance_km = 6371 * 2 * math.asin(math.sqrt(min(1, haversine)))
+                if distance_km > radius_km:
+                    continue
+
+            room_rows = _room_vacancy_rows(connection, hostel_id=hostel["id"])
+            options: dict[tuple[int, int | None], int] = {}
+            for room in room_rows:
+                if room["occupied"] >= room["share_count"] or room["reserved_count"]:
+                    continue
+                if sharing is not None and room["share_count"] != sharing:
+                    continue
+                rent_paise = room["monthly_rent_paise"] or None
+                if max_rent is not None and (
+                    rent_paise is None or Decimal(rent_paise) / 100 > max_rent
+                ):
+                    continue
+                key = (room["share_count"], rent_paise)
+                options[key] = options.get(key, 0) + room["share_count"] - room["occupied"]
+            if not options:
+                continue
+            contact_phone = (
+                decrypt_text(hostel["owner_mobile_ciphertext"])
+                if hostel["owner_mobile_ciphertext"]
+                else ""
+            )
+            listings.append(
+                {
+                    "id": hostel["id"],
+                    "name": hostel["name"],
+                    "area": area,
+                    "distance_km": round(distance_km, 1) if distance_km is not None else None,
+                    "available_beds": sum(options.values()),
+                    "room_options": [
+                        {
+                            "sharing": share_count,
+                            "rent": rent_paise / 100 if rent_paise else None,
+                            "available_beds": beds,
+                        }
+                        for (share_count, rent_paise), beds in sorted(
+                            options.items(),
+                            key=lambda option: (
+                                option[0][0],
+                                option[0][1] if option[0][1] is not None else 0,
+                            ),
+                        )
+                    ],
+                    "contact_phone": contact_phone,
+                }
+            )
+    listings.sort(
+        key=lambda listing: (
+            listing["distance_km"] is None,
+            listing["distance_km"] if listing["distance_km"] is not None else 0,
+            str(listing["name"]).casefold(),
+        )
+    )
+    return {"hostels": listings}
+
+
+@app.post("/api/resident/login/request")
+def request_resident_login_code(
+    payload: ResidentOtpRequest,
+    request: Request,
+) -> dict[str, str]:
+    if not config.HOSTEL_SMTP_HOST or not config.HOSTEL_SMTP_FROM:
+        raise HTTPException(
+            status_code=503,
+            detail="Resident email sign-in is unavailable until email delivery is configured.",
+        )
+    email = payload.email
+    email_hash = _resident_email_hash(email)
+    now = datetime.now(timezone.utc)
+    _consume_resident_login_rate_limit("email", email_hash, 5, now)
+    _consume_resident_login_rate_limit(
+        "ip",
+        _public_request_ip_hash(request, "resident-auth-ip"),
+        20,
+        now,
+    )
+
+    resident_id = None
+    with database.read_connection() as connection:
+        row = connection.execute(
+            "SELECT resident.id FROM residents resident "
+            "JOIN rooms room ON room.id = resident.room_id "
+            "JOIN floors floor ON floor.id = room.floor_id "
+            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE resident.checked_out_at IS NULL AND resident.retention_purging_at IS NULL "
+            "AND hostel.active = 1 AND resident.resident_email_hash = ?",
+            (email_hash,),
+        ).fetchone()
+        if row:
+            resident_id = row["id"]
+
+    challenge_id = str(uuid.uuid4())
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    if resident_id:
+        now_text = now.isoformat()
+        with database.transaction() as connection:
+            connection.execute(
+                "UPDATE resident_login_challenges SET consumed_at = ? "
+                "WHERE resident_id = ? AND consumed_at IS NULL",
+                (now_text, resident_id),
+            )
+            connection.execute(
+                "INSERT INTO resident_login_challenges "
+                "(id, resident_id, code_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    challenge_id,
+                    resident_id,
+                    hash_address(f"resident-login-otp:{challenge_id}:{code}"),
+                    (now + timedelta(minutes=5)).isoformat(),
+                    now_text,
+                ),
+            )
+        try:
+            send_resident_login_code(email, code)
+        except (OSError, smtplib.SMTPException, RuntimeError) as error:
+            with database.transaction() as connection:
+                connection.execute(
+                    "UPDATE resident_login_challenges SET consumed_at = ? WHERE id = ?",
+                    (datetime.now(timezone.utc).isoformat(), challenge_id),
+                )
+            logger.exception("Could not deliver a resident email sign-in code.")
+            raise HTTPException(
+                status_code=503,
+                detail="Could not send the sign-in code to that email. Try again later.",
+            ) from error
+    return {
+        "challenge_id": challenge_id,
+        "message": "If this email matches an active resident, a sign-in code has been sent.",
+    }
+
+
+@app.post("/api/resident/login/verify")
+def verify_resident_login_code(
+    payload: ResidentOtpVerifyRequest,
+    response: Response,
+) -> dict[str, object]:
+    now = datetime.now(timezone.utc)
+    now_text = now.isoformat()
+    session_token = None
+    csrf_token = None
+    resident_name = ""
+    with database.transaction() as connection:
+        challenge = connection.execute(
+            "SELECT resident_id, code_hash, attempts, expires_at, consumed_at "
+            "FROM resident_login_challenges WHERE id = ?",
+            (payload.challenge_id,),
+        ).fetchone()
+        if (
+            challenge
+            and challenge["consumed_at"] is None
+            and challenge["attempts"] < 5
+            and challenge["expires_at"] > now_text
+        ):
+            expected_hash = hash_address(
+                f"resident-login-otp:{payload.challenge_id}:{payload.code}"
+            )
+            if secrets.compare_digest(challenge["code_hash"], expected_hash):
+                resident = connection.execute(
+                    "SELECT resident.name_ciphertext FROM residents resident "
+                    "JOIN rooms room ON room.id = resident.room_id "
+                    "JOIN floors floor ON floor.id = room.floor_id "
+                    "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+                    "WHERE resident.id = ? AND resident.checked_out_at IS NULL "
+                    "AND resident.retention_purging_at IS NULL AND hostel.active = 1",
+                    (challenge["resident_id"],),
+                ).fetchone()
+                consumed = connection.execute(
+                    "UPDATE resident_login_challenges SET consumed_at = ? "
+                    "WHERE id = ? AND consumed_at IS NULL AND attempts < 5 AND expires_at > ?",
+                    (now_text, payload.challenge_id, now_text),
+                )
+                if resident and consumed.rowcount == 1:
+                    session_token = new_token()
+                    csrf_token = new_token()
+                    connection.execute(
+                        "INSERT INTO resident_login_sessions "
+                        "(token_hash, resident_id, csrf_token, expires_at, created_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (
+                            hash_session_token(session_token),
+                            challenge["resident_id"],
+                            encrypt_csrf_token(csrf_token),
+                            (now + timedelta(hours=config.SESSION_HOURS)).isoformat(),
+                            now_text,
+                        ),
+                    )
+                    resident_name = decrypt_text(resident["name_ciphertext"])
+            else:
+                attempts = challenge["attempts"] + 1
+                connection.execute(
+                    "UPDATE resident_login_challenges SET attempts = ?, "
+                    "consumed_at = CASE WHEN ? >= 5 THEN ? ELSE consumed_at END "
+                    "WHERE id = ? AND consumed_at IS NULL",
+                    (attempts, attempts, now_text, payload.challenge_id),
+                )
+    if not session_token or not csrf_token:
+        raise HTTPException(status_code=401, detail="The sign-in code is invalid or has expired.")
+    response.set_cookie(
+        "resident_session",
+        session_token,
+        max_age=config.SESSION_HOURS * 60 * 60,
+        httponly=True,
+        secure=config.COOKIE_SECURE,
+        samesite="lax",
+        path="/",
+    )
+    return {"resident": {"name": resident_name}, "csrf_token": csrf_token}
+
+
+@app.get("/api/resident/session")
+def resident_session(
+    request: Request,
+    resident: dict[str, str] = Depends(current_resident),
+) -> dict[str, object]:
+    return {
+        "resident": {"name": resident["name"], "hostel_name": resident["hostel_name"]},
+        "csrf_token": request.state.resident_csrf_token,
+    }
+
+
+@app.post("/api/resident/session/logout")
+def resident_logout(
+    request: Request,
+    response: Response,
+    resident: dict[str, str] = Depends(require_resident_write),
+) -> dict[str, bool]:
+    raw_token = request.cookies.get("resident_session", "")
+    with database.transaction() as connection:
+        connection.execute(
+            "DELETE FROM resident_login_sessions WHERE token_hash = ?",
+            (hash_session_token(raw_token),),
+        )
+    response.delete_cookie(
+        "resident_session",
+        path="/",
+        httponly=True,
+        secure=config.COOKIE_SECURE,
+        samesite="lax",
+    )
+    return {"ok": True}
+
+
+@app.get("/api/resident/dashboard")
+def resident_dashboard(
+    resident: dict[str, str] = Depends(current_resident),
+) -> dict[str, object]:
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
+    with database.read_connection() as connection:
+        row = connection.execute(
+            "SELECT resident.amount_due_paise, resident.payment_due_date, "
+            "COALESCE(resident.monthly_rent_paise, room.monthly_rent_paise) AS monthly_rent_paise, "
+            "resident.joining_date, resident.bed_number, room.room_number, floor.floor_number, "
+            "hostel.name AS hostel_name, hostel.address_ciphertext, hostel.owner_mobile_ciphertext "
+            "FROM residents resident JOIN rooms room ON room.id = resident.room_id "
+            "JOIN floors floor ON floor.id = room.floor_id "
+            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE resident.id = ? AND resident.checked_out_at IS NULL "
+            "AND resident.retention_purging_at IS NULL AND hostel.active = 1",
+            (resident["id"],),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=401, detail="Your resident account is no longer active.")
+        payments = connection.execute(
+            "SELECT id, amount_paise, effective_date, billing_period, description "
+            "FROM resident_account_entries WHERE resident_ref = ? AND entry_type = 'payment' "
+            "ORDER BY effective_date DESC, created_at DESC LIMIT 50",
+            (resident["id"],),
+        ).fetchall()
+        menu_rows = connection.execute(
+            "SELECT id, title, body, service_date, created_at FROM resident_service_posts "
+            "WHERE hostel_id = ? AND kind = 'menu' AND service_date = ? "
+            "ORDER BY created_at DESC LIMIT 1",
+            (resident["hostel_id"], today),
+        ).fetchall()
+        announcement_rows = connection.execute(
+            "SELECT id, title, body, created_at FROM resident_service_posts "
+            "WHERE hostel_id = ? AND kind = 'announcement' "
+            "ORDER BY created_at DESC LIMIT 20",
+            (resident["hostel_id"],),
+        ).fetchall()
+        complaint_rows = connection.execute(
+            "SELECT complaint.id, complaint.subject_ciphertext, complaint.description_ciphertext, "
+            "complaint.status, complaint.owner_note_ciphertext, complaint.created_at, complaint.updated_at, "
+            "photo.id AS photo_id FROM resident_complaints complaint "
+            "LEFT JOIN resident_complaint_photos photo ON photo.complaint_id = complaint.id "
+            "WHERE complaint.resident_id = ? ORDER BY complaint.created_at DESC LIMIT 50",
+            (resident["id"],),
+        ).fetchall()
+        vacate_rows = connection.execute(
+            "SELECT id, planned_checkout_date, reason_ciphertext, status, owner_response_ciphertext, "
+            "created_at, updated_at "
+            "FROM resident_vacate_requests WHERE resident_id = ? "
+            "ORDER BY created_at DESC LIMIT 20",
+            (resident["id"],),
+        ).fetchall()
+    payments_data = [
+        {
+            "id": item["id"],
+            "amount_paise": item["amount_paise"],
+            "effective_date": item["effective_date"],
+            "billing_period": item["billing_period"],
+            "description": item["description"],
+            "receipt_url": f"/api/resident/receipts/{item['id']}",
+        }
+        for item in payments
+    ]
+    return {
+        "resident": resident["name"],
+        "hostel": row["hostel_name"],
+        "room": row["room_number"],
+        "floor": row["floor_number"],
+        "bed": row["bed_number"],
+        "joining_date": row["joining_date"],
+        "address": decrypt_text(row["address_ciphertext"]) if row["address_ciphertext"] else "",
+        "owner_phone": decrypt_text(row["owner_mobile_ciphertext"]) if row["owner_mobile_ciphertext"] else "",
+        "monthly_rent_paise": row["monthly_rent_paise"],
+        "balance_paise": row["amount_due_paise"],
+        "rent_status": "paid" if row["amount_due_paise"] == 0 else "pending",
+        "due_date": row["payment_due_date"],
+        "payments": payments_data,
+        "menu": [
+            {"id": item["id"], "title": item["title"], "body": item["body"], "service_date": item["service_date"]}
+            for item in menu_rows
+        ],
+        "announcements": [
+            {"id": item["id"], "title": item["title"], "body": item["body"], "created_at": item["created_at"]}
+            for item in announcement_rows
+        ],
+        "complaints": [
+            {
+                "id": item["id"],
+                "subject": decrypt_text(item["subject_ciphertext"]),
+                "description": decrypt_text(item["description_ciphertext"]),
+                "status": item["status"],
+                "owner_note": decrypt_text(item["owner_note_ciphertext"]),
+                "created_at": item["created_at"],
+                "updated_at": item["updated_at"],
+                "photo_url": f"/api/resident/complaints/{item['id']}/photo" if item["photo_id"] else None,
+            }
+            for item in complaint_rows
+        ],
+        "vacate_requests": [
+            {
+                "id": item["id"],
+                "planned_checkout_date": item["planned_checkout_date"],
+                "reason": decrypt_text(item["reason_ciphertext"]),
+                "status": item["status"],
+                "owner_response": decrypt_text(item["owner_response_ciphertext"]),
+                "created_at": item["created_at"],
+                "updated_at": item["updated_at"],
+            }
+            for item in vacate_rows
+        ],
+    }
+
+
+@app.get("/api/resident/receipts/{entry_id}")
+def download_resident_receipt(
+    entry_id: str,
+    resident: dict[str, str] = Depends(current_resident),
+) -> Response:
+    with database.read_connection() as connection:
+        entry = connection.execute(
+            "SELECT entry.amount_paise, entry.effective_date, entry.billing_period, entry.description, "
+            "entry.resident_name_ciphertext, entry.floor_number, entry.room_number, entry.bed_number, "
+            "hostel.name AS hostel_name FROM resident_account_entries entry "
+            "JOIN hostels hostel ON hostel.id = entry.hostel_id "
+            "WHERE entry.id = ? AND entry.resident_ref = ? AND entry.entry_type = 'payment'",
+            (entry_id, resident["id"]),
+        ).fetchone()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Payment receipt not found.")
+    receipt = (
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width\"><title>Rent receipt</title>"
+        "<style>body{font:16px system-ui;max-width:640px;margin:40px auto;padding:24px;color:#17231d}"
+        "main{border:1px solid #ccd4ce;border-radius:16px;padding:28px}h1{margin-top:0}"
+        "strong{float:right}small{color:#59645e}</style><main><small>HAVEN HOSTEL · PAYMENT RECEIPT</small>"
+        "<h1>Rent payment received</h1>"
+        f"<p>Resident<strong>{html.escape(decrypt_text(entry['resident_name_ciphertext']))}</strong></p>"
+        f"<p>Hostel<strong>{html.escape(entry['hostel_name'])}</strong></p>"
+        f"<p>Room / bed<strong>{html.escape(str(entry['room_number']))} / {entry['bed_number']}</strong></p>"
+        f"<p>Floor<strong>{entry['floor_number']}</strong></p>"
+        f"<p>Billing period<strong>{html.escape(entry['billing_period'])}</strong></p>"
+        f"<p>Payment date<strong>{html.escape(entry['effective_date'])}</strong></p>"
+        f"<p>Description<strong>{html.escape(entry['description'])}</strong></p>"
+        f"<hr><p>Amount received<strong>₹{entry['amount_paise'] / 100:,.2f}</strong></p>"
+        "<small>Keep this receipt for your records.</small></main></html>"
+    )
+    return Response(
+        content=receipt,
+        media_type="text/html; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="rent-receipt-{entry_id}.html"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.post("/api/resident/complaints", status_code=201)
+async def create_resident_complaint(
+    subject: str = Form(min_length=3, max_length=120),
+    description: str = Form(min_length=5, max_length=2000),
+    photo: UploadFile | None = File(default=None),
+    resident: dict[str, str] = Depends(require_resident_write),
+) -> dict[str, str]:
+    image = await read_optional_image(photo, "Complaint photo")
+    encrypted_path = await asyncio.to_thread(save_encrypted_document, image[0]) if image else None
+    complaint_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        with database.transaction() as connection:
+            connection.execute(
+                "INSERT INTO resident_complaints "
+                "(id, resident_id, hostel_id, subject_ciphertext, description_ciphertext, "
+                "owner_note_ciphertext, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    complaint_id,
+                    resident["id"],
+                    resident["hostel_id"],
+                    encrypt_text(subject.strip()),
+                    encrypt_text(description.strip()),
+                    encrypt_text(""),
+                    now,
+                    now,
+                ),
+            )
+            if encrypted_path and image:
+                connection.execute(
+                    "INSERT INTO resident_complaint_photos "
+                    "(id, complaint_id, encrypted_path, media_type, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (str(uuid.uuid4()), complaint_id, encrypted_path, image[1], now),
+                )
+    except Exception:
+        if encrypted_path:
+            try:
+                await asyncio.to_thread(remove_encrypted_document, encrypted_path)
+            except Exception:
+                logger.exception("Could not remove an unreferenced resident complaint photo.")
+        raise
+    return {"id": complaint_id, "status": "open"}
+
+
+@app.get("/api/resident/complaints/{complaint_id}/photo")
+def resident_complaint_photo(
+    complaint_id: str,
+    resident: dict[str, str] = Depends(current_resident),
+) -> Response:
+    with database.read_connection() as connection:
+        photo = connection.execute(
+            "SELECT photo.encrypted_path, photo.media_type FROM resident_complaint_photos photo "
+            "JOIN resident_complaints complaint ON complaint.id = photo.complaint_id "
+            "WHERE complaint.id = ? AND complaint.resident_id = ?",
+            (complaint_id, resident["id"]),
+        ).fetchone()
+    if not photo:
+        raise HTTPException(status_code=404, detail="Complaint photo not found.")
+    return Response(
+        content=read_document(photo["encrypted_path"]),
+        media_type=photo["media_type"],
+        headers={
+            "Content-Disposition": 'inline; filename="complaint-photo"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.post("/api/resident/vacate-requests", status_code=201)
+def create_resident_vacate_request(
+    payload: ResidentVacateRequest,
+    resident: dict[str, str] = Depends(require_resident_write),
+) -> dict[str, str]:
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    if payload.planned_checkout_date <= today:
+        raise HTTPException(status_code=422, detail="Choose a future vacate date.")
+    now = datetime.now(timezone.utc).isoformat()
+    request_id = str(uuid.uuid4())
+    try:
+        with database.transaction() as connection:
+            connection.execute(
+                "INSERT INTO resident_vacate_requests "
+                "(id, resident_id, hostel_id, planned_checkout_date, reason_ciphertext, "
+                "owner_response_ciphertext, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    request_id,
+                    resident["id"],
+                    resident["hostel_id"],
+                    payload.planned_checkout_date.isoformat(),
+                    encrypt_text(payload.reason.strip()),
+                    encrypt_text(""),
+                    now,
+                    now,
+                ),
+            )
+    except sqlite3.IntegrityError as error:
+        raise HTTPException(
+            status_code=409,
+            detail="You already have a pending vacate request. Wait for the owner to respond.",
+        ) from error
+    return {"id": request_id, "status": "pending"}
+
+
+@app.get("/api/owner/resident-services")
+def owner_resident_services(
+    staff: dict[str, str] = Depends(require_admin_read),
+) -> dict[str, object]:
+    with database.read_connection() as connection:
+        hostels = connection.execute(
+            "SELECT id, name FROM hostels WHERE owner_id = ? AND active = 1 ORDER BY name",
+            (staff["owner_id"],),
+        ).fetchall()
+        posts = connection.execute(
+            "SELECT post.id, post.hostel_id, hostel.name AS hostel_name, post.kind, post.title, "
+            "post.body, post.service_date, post.created_at FROM resident_service_posts post "
+            "JOIN hostels hostel ON hostel.id = post.hostel_id "
+            "WHERE hostel.owner_id = ? AND hostel.active = 1 "
+            "ORDER BY post.created_at DESC LIMIT 100",
+            (staff["owner_id"],),
+        ).fetchall()
+        complaints = connection.execute(
+            "SELECT complaint.id, complaint.hostel_id, hostel.name AS hostel_name, "
+            "resident.name_ciphertext, room.room_number, resident.bed_number, "
+            "complaint.subject_ciphertext, complaint.description_ciphertext, complaint.status, "
+            "complaint.owner_note_ciphertext, complaint.created_at, "
+            "complaint.updated_at, photo.id AS photo_id FROM resident_complaints complaint "
+            "JOIN hostels hostel ON hostel.id = complaint.hostel_id "
+            "JOIN residents resident ON resident.id = complaint.resident_id "
+            "JOIN rooms room ON room.id = resident.room_id "
+            "LEFT JOIN resident_complaint_photos photo ON photo.complaint_id = complaint.id "
+            "WHERE hostel.owner_id = ? AND hostel.active = 1 "
+            "ORDER BY CASE complaint.status WHEN 'open' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END, "
+            "complaint.created_at DESC LIMIT 100",
+            (staff["owner_id"],),
+        ).fetchall()
+        vacate_requests = connection.execute(
+            "SELECT request.id, request.hostel_id, hostel.name AS hostel_name, "
+            "resident.name_ciphertext, room.room_number, resident.bed_number, "
+            "request.planned_checkout_date, request.reason_ciphertext, request.status, "
+            "request.owner_response_ciphertext, "
+            "request.created_at, request.updated_at FROM resident_vacate_requests request "
+            "JOIN hostels hostel ON hostel.id = request.hostel_id "
+            "JOIN residents resident ON resident.id = request.resident_id "
+            "JOIN rooms room ON room.id = resident.room_id "
+            "WHERE hostel.owner_id = ? AND hostel.active = 1 "
+            "ORDER BY CASE request.status WHEN 'pending' THEN 0 ELSE 1 END, request.created_at DESC LIMIT 100",
+            (staff["owner_id"],),
+        ).fetchall()
+    return {
+        "hostels": [{"id": item["id"], "name": item["name"]} for item in hostels],
+        "posts": [dict(item) for item in posts],
+        "complaints": [
+            {
+                "id": item["id"],
+                "hostel_id": item["hostel_id"],
+                "hostel_name": item["hostel_name"],
+                "resident_name": decrypt_text(item["name_ciphertext"]),
+                "room": item["room_number"],
+                "bed": item["bed_number"],
+                "subject": decrypt_text(item["subject_ciphertext"]),
+                "description": decrypt_text(item["description_ciphertext"]),
+                "status": item["status"],
+                "owner_note": decrypt_text(item["owner_note_ciphertext"]),
+                "created_at": item["created_at"],
+                "updated_at": item["updated_at"],
+                "photo_url": f"/api/owner/resident-complaints/{item['id']}/photo" if item["photo_id"] else None,
+            }
+            for item in complaints
+        ],
+        "vacate_requests": [
+            {
+                "id": item["id"],
+                "hostel_id": item["hostel_id"],
+                "hostel_name": item["hostel_name"],
+                "resident_name": decrypt_text(item["name_ciphertext"]),
+                "room": item["room_number"],
+                "bed": item["bed_number"],
+                "planned_checkout_date": item["planned_checkout_date"],
+                "reason": decrypt_text(item["reason_ciphertext"]),
+                "status": item["status"],
+                "owner_response": decrypt_text(item["owner_response_ciphertext"]),
+                "created_at": item["created_at"],
+                "updated_at": item["updated_at"],
+            }
+            for item in vacate_requests
+        ],
+    }
+
+
+@app.post("/api/owner/resident-service-posts", status_code=201)
+def create_resident_service_post(
+    payload: ResidentServicePostRequest,
+    staff: dict[str, str] = Depends(require_admin),
+) -> dict[str, str]:
+    if payload.kind == "announcement" and payload.service_date is not None:
+        raise HTTPException(status_code=422, detail="Announcements do not use a menu date.")
+    now = datetime.now(timezone.utc).isoformat()
+    post_id = str(uuid.uuid4())
+    with database.transaction() as connection:
+        hostel = connection.execute(
+            "SELECT id FROM hostels WHERE id = ? AND owner_id = ? AND active = 1",
+            (payload.hostel_id, staff["owner_id"]),
+        ).fetchone()
+        if not hostel:
+            raise HTTPException(status_code=404, detail="Active hostel not found.")
+        connection.execute(
+            "INSERT INTO resident_service_posts "
+            "(id, hostel_id, kind, title, body, service_date, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                post_id,
+                payload.hostel_id,
+                payload.kind,
+                payload.title.strip(),
+                payload.body.strip(),
+                payload.service_date.isoformat() if payload.service_date else None,
+                staff["id"],
+                now,
+            ),
+        )
+        database.write_audit(
+            connection,
+            staff["id"],
+            f"resident_service.{payload.kind}.create",
+            "resident_service_post",
+            post_id,
+            {"hostel_id": payload.hostel_id},
+        )
+    return {"id": post_id}
+
+
+@app.delete("/api/owner/resident-service-posts/{post_id}")
+def delete_resident_service_post(
+    post_id: str,
+    staff: dict[str, str] = Depends(require_admin),
+) -> dict[str, bool]:
+    with database.transaction() as connection:
+        row = connection.execute(
+            "SELECT post.id FROM resident_service_posts post "
+            "JOIN hostels hostel ON hostel.id = post.hostel_id "
+            "WHERE post.id = ? AND hostel.owner_id = ?",
+            (post_id, staff["owner_id"]),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Resident service post not found.")
+        connection.execute("DELETE FROM resident_service_posts WHERE id = ?", (post_id,))
+        database.write_audit(
+            connection,
+            staff["id"],
+            "resident_service_post.delete",
+            "resident_service_post",
+            post_id,
+            {},
+        )
+    return {"ok": True}
+
+
+@app.patch("/api/owner/resident-complaints/{complaint_id}")
+def update_resident_complaint(
+    complaint_id: str,
+    payload: ResidentComplaintStatusRequest,
+    staff: dict[str, str] = Depends(require_admin),
+) -> dict[str, str]:
+    now = datetime.now(timezone.utc).isoformat()
+    with database.transaction() as connection:
+        row = connection.execute(
+            "SELECT complaint.status FROM resident_complaints complaint "
+            "JOIN hostels hostel ON hostel.id = complaint.hostel_id "
+            "WHERE complaint.id = ? AND hostel.owner_id = ? AND hostel.active = 1",
+            (complaint_id, staff["owner_id"]),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Resident complaint not found.")
+        connection.execute(
+            "UPDATE resident_complaints SET status = ?, owner_note_ciphertext = ?, updated_at = ? WHERE id = ?",
+            (payload.status, encrypt_text(payload.owner_note.strip()), now, complaint_id),
+        )
+        database.write_audit(
+            connection,
+            staff["id"],
+            "resident_complaint.update",
+            "resident_complaint",
+            complaint_id,
+            {"status": payload.status},
+        )
+    return {"id": complaint_id, "status": payload.status}
+
+
+@app.get("/api/owner/resident-complaints/{complaint_id}/photo")
+def owner_resident_complaint_photo(
+    complaint_id: str,
+    staff: dict[str, str] = Depends(current_staff),
+) -> Response:
+    with database.read_connection() as connection:
+        photo = connection.execute(
+            "SELECT photo.encrypted_path, photo.media_type FROM resident_complaint_photos photo "
+            "JOIN resident_complaints complaint ON complaint.id = photo.complaint_id "
+            "JOIN hostels hostel ON hostel.id = complaint.hostel_id "
+            "WHERE complaint.id = ? AND hostel.owner_id = ?",
+            (complaint_id, staff["owner_id"]),
+        ).fetchone()
+    if not photo:
+        raise HTTPException(status_code=404, detail="Complaint photo not found.")
+    return Response(
+        content=read_document(photo["encrypted_path"]),
+        media_type=photo["media_type"],
+        headers={
+            "Content-Disposition": 'inline; filename="complaint-photo"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.patch("/api/owner/resident-vacate-requests/{request_id}")
+def update_resident_vacate_request(
+    request_id: str,
+    payload: ResidentVacateStatusRequest,
+    staff: dict[str, str] = Depends(require_admin),
+) -> dict[str, str]:
+    now = datetime.now(timezone.utc).isoformat()
+    with database.transaction() as connection:
+        row = connection.execute(
+            "SELECT request.resident_id, request.planned_checkout_date, request.status "
+            "FROM resident_vacate_requests request "
+            "JOIN hostels hostel ON hostel.id = request.hostel_id "
+            "WHERE request.id = ? AND hostel.owner_id = ? AND hostel.active = 1",
+            (request_id, staff["owner_id"]),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Vacate request not found.")
+        if row["status"] != "pending":
+            raise HTTPException(status_code=409, detail="This vacate request has already been handled.")
+        resident = connection.execute(
+            "SELECT checked_out_at FROM residents WHERE id = ?",
+            (row["resident_id"],),
+        ).fetchone()
+        if not resident or resident["checked_out_at"] is not None:
+            raise HTTPException(status_code=409, detail="The resident is no longer active.")
+        connection.execute(
+            "UPDATE resident_vacate_requests SET status = ?, owner_response_ciphertext = ?, updated_at = ? WHERE id = ?",
+            (payload.status, encrypt_text(payload.owner_response.strip()), now, request_id),
+        )
+        if payload.status == "approved":
+            connection.execute(
+                "UPDATE residents SET planned_checkout_date = ? WHERE id = ? AND checked_out_at IS NULL",
+                (row["planned_checkout_date"], row["resident_id"]),
+            )
+        database.write_audit(
+            connection,
+            staff["id"],
+            "resident_vacate_request.update",
+            "resident_vacate_request",
+            request_id,
+            {"status": payload.status},
+        )
+    return {"id": request_id, "status": payload.status}
+
+
 @app.post("/api/bookings/create", status_code=201)
 def create_booking(payload: BookingCreateRequest, request: Request) -> dict[str, object]:
     return _reserve_booking(
@@ -4876,6 +6286,58 @@ def get_monthly_report_settings(
             and config.WHATSAPP_MONTHLY_REPORT_TEMPLATE
         ),
     }
+
+
+def current_hostel_terms(hostel: sqlite3.Row) -> dict[str, object]:
+    version_number = int(hostel["terms_version"] or 1)
+    return {
+        "terms_text": hostel["terms_text"] or DEFAULT_REGISTRATION_TERMS,
+        "terms_version": f"hostel-rules-v{version_number}",
+        "terms_revision": version_number,
+    }
+
+
+@app.get("/api/hostels/{hostel_id}/terms")
+def get_hostel_terms(
+    hostel_id: str,
+    staff: dict[str, str] = Depends(require_admin_read),
+) -> dict[str, object]:
+    with database.read_connection() as connection:
+        hostel = connection.execute(
+            "SELECT id, terms_text, terms_version FROM hostels "
+            "WHERE id = ? AND owner_id = ? AND active = 1",
+            (hostel_id, staff["owner_id"]),
+        ).fetchone()
+    if not hostel:
+        raise HTTPException(status_code=404, detail="Active hostel not found.")
+    return current_hostel_terms(hostel)
+
+
+@app.put("/api/hostels/{hostel_id}/terms")
+def save_hostel_terms(
+    hostel_id: str,
+    payload: HostelTermsRequest,
+    staff: dict[str, str] = Depends(require_admin),
+) -> dict[str, object]:
+    now = datetime.now(timezone.utc).isoformat()
+    with database.transaction() as connection:
+        hostel = connection.execute(
+            "UPDATE hostels SET terms_text = ?, terms_version = terms_version + 1 "
+            "WHERE id = ? AND owner_id = ? AND active = 1 "
+            "RETURNING id, terms_text, terms_version",
+            (payload.terms_text, hostel_id, staff["owner_id"]),
+        ).fetchone()
+        if not hostel:
+            raise HTTPException(status_code=404, detail="Active hostel not found.")
+        database.write_audit(
+            connection,
+            staff["id"],
+            "hostel.terms.updated",
+            "hostel",
+            hostel_id,
+            {"terms_revision": hostel["terms_version"], "character_count": len(payload.terms_text)},
+        )
+    return {"status": "saved", **current_hostel_terms(hostel)}
 
 
 @app.put("/api/hostels/{hostel_id}/monthly-report-settings")
@@ -5439,6 +6901,45 @@ async def _send_whatsapp_template_message(
         response.raise_for_status()
 
 
+async def _send_whatsapp_authentication_code(
+    to: str,
+    template_name: str,
+    language: str,
+    code: str,
+) -> None:
+    if not config.WHATSAPP_ACCESS_TOKEN or not config.WHATSAPP_PHONE_NUMBER_ID:
+        raise HTTPException(status_code=503, detail="WhatsApp Cloud API credentials are not configured.")
+    url = f"https://graph.facebook.com/{config.WHATSAPP_API_VERSION}/{config.WHATSAPP_PHONE_NUMBER_ID}/messages"
+    code_parameter = {"type": "text", "text": code}
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.post(
+            url,
+            headers={"Authorization": f"Bearer {config.WHATSAPP_ACCESS_TOKEN}"},
+            json={
+                "messaging_product": "whatsapp",
+                "to": to,
+                "type": "template",
+                "template": {
+                    "name": template_name,
+                    "language": {"code": language},
+                    "components": [
+                        {
+                            "type": "body",
+                            "parameters": [code_parameter],
+                        },
+                        {
+                            "type": "button",
+                            "sub_type": "url",
+                            "index": "0",
+                            "parameters": [code_parameter],
+                        },
+                    ],
+                },
+            },
+        )
+        response.raise_for_status()
+
+
 def _payment_reminder_template_parameters(recipient: sqlite3.Row) -> list[str]:
     due_date = date.fromisoformat(recipient["payment_due_date"])
     amount = Decimal(recipient["amount_due_paise"]) / 100
@@ -5866,7 +7367,8 @@ def active_registration_invite(token: str) -> sqlite3.Row:
     now = datetime.now(timezone.utc).isoformat()
     with database.read_connection() as connection:
         invite = connection.execute(
-            "SELECT invite.id, invite.hostel_id, hostel.name AS hostel_name FROM registration_invites invite "
+            "SELECT invite.id, invite.hostel_id, hostel.name AS hostel_name, "
+            "hostel.terms_text, hostel.terms_version FROM registration_invites invite "
             "JOIN hostels hostel ON hostel.id = invite.hostel_id "
             "WHERE invite.token_hash = ? AND invite.used_at IS NULL AND invite.revoked_at IS NULL "
             "AND invite.expires_at > ? AND hostel.active = 1",
@@ -5878,9 +7380,9 @@ def active_registration_invite(token: str) -> sqlite3.Row:
 
 
 @app.get("/api/join/{token}")
-def get_join_registration(token: str) -> dict[str, str]:
+def get_join_registration(token: str) -> dict[str, object]:
     invite = active_registration_invite(token)
-    return {"hostel_name": invite["hostel_name"]}
+    return {"hostel_name": invite["hostel_name"], **current_hostel_terms(invite)}
 
 
 @app.post("/api/join/{token}", status_code=201)
@@ -5928,7 +7430,8 @@ async def submit_join_registration(
         raise HTTPException(status_code=422, detail="Consent is required to submit this registration.")
     if terms_accepted.lower() not in {"true", "on", "yes", "1"}:
         raise HTTPException(status_code=422, detail="You must accept the hostel rules and regulations.")
-    if terms_version != REGISTRATION_TERMS_VERSION:
+    current_terms = current_hostel_terms(invite)
+    if terms_version != current_terms["terms_version"]:
         raise HTTPException(status_code=409, detail="The hostel rules have changed. Refresh this page and review them.")
 
     person_image = await read_optional_image(person_photo, "Person photo")
@@ -5960,9 +7463,9 @@ async def submit_join_registration(
                 "(id, invite_id, hostel_id, name_ciphertext, mobile_ciphertext, emergency_contact_ciphertext, "
                 "emergency_contact_relationship_ciphertext, "
                 "aadhaar_ciphertext, purpose_of_stay_ciphertext, office_address_ciphertext, whatsapp_opt_in, "
-                "terms_accepted_at, terms_version, "
+                "terms_accepted_at, terms_version, terms_accepted_text, "
                 "person_photo_path, person_photo_media_type, aadhaar_photo_path, aadhaar_photo_media_type, submitted_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     application_id,
                     invite["id"],
@@ -5976,7 +7479,8 @@ async def submit_join_registration(
                     encrypt_text(office_address) if office_address else None,
                     int(whatsapp_opt_in),
                     now,
-                    REGISTRATION_TERMS_VERSION,
+                    current_terms["terms_version"],
+                    current_terms["terms_text"],
                     stored_documents.get("person_photo", (None, None))[0],
                     stored_documents.get("person_photo", (None, None))[1],
                     stored_documents.get("aadhaar_photo", (None, None))[0],
@@ -5992,7 +7496,7 @@ async def submit_join_registration(
                 application_id,
                 {
                     "hostel_id": invite["hostel_id"],
-                    "terms_version": REGISTRATION_TERMS_VERSION,
+                    "terms_version": current_terms["terms_version"],
                     "terms_accepted_at": now,
                 },
             )

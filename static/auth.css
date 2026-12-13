@@ -98,6 +98,37 @@ body {
   border-color: var(--auth-green);
   outline: 2px solid #2e604a24;
 }
+.auth-password-input { position: relative; }
+.auth-password-input input { padding-right: 44px; }
+.auth-password-toggle {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  width: 36px;
+  height: 36px;
+  padding: 8px;
+  display: grid;
+  place-items: center;
+  transform: translateY(-50%);
+  border: 0;
+  border-radius: 4px;
+  color: var(--auth-muted);
+  background: transparent;
+  cursor: pointer;
+}
+.auth-password-toggle:hover { color: var(--auth-green-dark); background: #f2f4ef; }
+.auth-password-toggle:focus-visible { outline: 2px solid var(--auth-green); }
+.auth-password-toggle svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.8;
+}
+.auth-password-slash { display: none; }
+.auth-password-toggle[aria-pressed="true"] .auth-password-slash { display: block; }
 .auth-help {
   margin: 7px 0 0;
   color: var(--auth-muted);

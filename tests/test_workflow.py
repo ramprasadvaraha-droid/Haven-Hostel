@@ -192,10 +192,15 @@ def test_pwa_manifest_and_icons_are_served(logged_in_client):
     assert manifest_response.status_code == 200
     assert manifest_response.headers["content-type"].startswith("application/manifest+json")
     manifest = manifest_response.json()
-    assert manifest["name"] == "Haven Hostel"
-    assert manifest["start_url"] == "/"
-    assert manifest["scope"] == "/"
+    assert manifest["name"] == "Haven Hostel Owner"
+    assert manifest["short_name"] == "Haven Owner"
+    assert manifest["start_url"] == "/owner/app"
+    assert manifest["scope"] == "/owner/"
     assert manifest["display"] == "standalone"
+    owner_app = client.get("/owner/app")
+    assert owner_app.status_code == 200
+    assert owner_app.headers["cache-control"] == "no-store"
+    assert 'id="hostel-app"' in owner_app.text
     for path, size in (
         ("/static/app-icon-192.png", (192, 192)),
         ("/static/app-icon-512.png", (512, 512)),
@@ -220,15 +225,517 @@ def test_privacy_policy_is_available_on_public_and_vercel_routes(logged_in_clien
         assert "WhatsApp" in response.text
 
 
+def test_guest_pwa_has_its_own_manifest_and_service_worker(logged_in_client):
+    client, _ = logged_in_client
+
+    page = client.get("/guest/")
+    manifest_response = client.get("/guest/manifest.webmanifest")
+    worker = client.get("/guest/service-worker.js")
+
+    assert page.status_code == 200
+    assert 'rel="manifest" href="/guest/manifest.webmanifest"' in page.text
+    assert "Use my location" in page.text
+    assert "Search hostels" in page.text
+    assert manifest_response.status_code == 200
+    assert manifest_response.headers["content-type"].startswith("application/manifest+json")
+    manifest = manifest_response.json()
+    assert manifest["name"] == "Haven Hostel Finder"
+    assert manifest["start_url"] == "/guest/"
+    assert manifest["scope"] == "/guest/"
+    assert manifest["scope"] != client.get("/manifest.webmanifest").json()["scope"]
+    assert worker.status_code == 200
+    assert worker.headers["service-worker-allowed"] == "/guest/"
+    assert "api/" in worker.text
+
+
+def test_resident_pwa_is_separate_and_requires_a_verified_session(logged_in_client):
+    client, _ = logged_in_client
+
+    page = client.get("/resident/")
+    manifest_response = client.get("/resident/manifest.webmanifest")
+    worker = client.get("/resident/service-worker.js")
+
+    assert page.status_code == 200
+    assert 'rel="manifest" href="/resident/manifest.webmanifest"' in page.text
+    assert "Send email code" in page.text
+    assert "Payment history" in page.text
+    assert manifest_response.status_code == 200
+    manifest = manifest_response.json()
+    assert manifest["name"] == "Haven Hostel Resident Portal"
+    assert manifest["scope"] == "/resident/"
+    assert manifest["scope"] != client.get("/guest/manifest.webmanifest").json()["scope"]
+    assert worker.status_code == 200
+    assert worker.headers["service-worker-allowed"] == "/resident/"
+    assert "pathname.startsWith('/api/')" in worker.text
+    assert client.get("/api/resident/dashboard").status_code == 401
+
+
+def test_resident_email_schema_migrates_from_phone_rate_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    data_dir = tmp_path / "resident-email-migration"
+    monkeypatch.setattr(config, "DATABASE_URL", "")
+    monkeypatch.setattr(config, "DATA_DIR", data_dir)
+    monkeypatch.setattr(config, "DATABASE_PATH", data_dir / "hostel.sqlite3")
+    database.initialize_database()
+
+    with database.transaction() as connection:
+        connection.execute("DELETE FROM schema_migrations WHERE version IN (34, 35)")
+        connection.execute("DROP INDEX active_resident_email_hash")
+        connection.execute("ALTER TABLE residents DROP COLUMN resident_email_hash")
+        connection.execute("ALTER TABLE residents DROP COLUMN resident_email_ciphertext")
+        connection.execute("ALTER TABLE hostels DROP COLUMN terms_version")
+        connection.execute("ALTER TABLE hostels DROP COLUMN terms_text")
+        connection.execute("ALTER TABLE registration_applications DROP COLUMN terms_accepted_text")
+        connection.execute("DROP TABLE resident_login_rate_limits")
+        connection.execute(
+            "CREATE TABLE resident_login_rate_limits ("
+            "scope TEXT NOT NULL CHECK (scope IN ('ip', 'phone')), "
+            "subject_hash TEXT NOT NULL, window_start TEXT NOT NULL, "
+            "request_count INTEGER NOT NULL CHECK (request_count > 0), "
+            "PRIMARY KEY (scope, subject_hash, window_start))"
+        )
+        connection.execute(
+            "INSERT INTO resident_login_rate_limits "
+            "(scope, subject_hash, window_start, request_count) VALUES ('phone', 'old-hash', 'old-window', 1)"
+        )
+
+    database.initialize_database()
+
+    with database.read_connection() as connection:
+        resident_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(residents)").fetchall()
+        }
+        assert {"resident_email_ciphertext", "resident_email_hash"} <= resident_columns
+        assert connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = 34"
+        ).fetchone()
+        assert connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = 35"
+        ).fetchone()
+        hostel_columns = {row[1] for row in connection.execute("PRAGMA table_info(hostels)").fetchall()}
+        application_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(registration_applications)").fetchall()
+        }
+        assert {"terms_text", "terms_version"} <= hostel_columns
+        assert "terms_accepted_text" in application_columns
+        assert connection.execute("SELECT COUNT(*) FROM resident_login_rate_limits").fetchone()[0] == 0
+    with database.transaction() as connection, pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            "INSERT INTO resident_login_rate_limits "
+            "(scope, subject_hash, window_start, request_count) VALUES ('phone', 'stale-hash', 'old-window', 1)"
+        )
+
+
+def test_resident_email_login_services_and_owner_responses(logged_in_client, monkeypatch: pytest.MonkeyPatch):
+    client, owner_csrf = logged_in_client
+    resident_id = "resident-portal-test"
+    with database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO residents "
+            "(id, owner_id, name_ciphertext, mobile_ciphertext, room_id, bed_number, joining_date, "
+            "payment_due_date, payment_status, amount_due_paise, monthly_rent_paise, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                resident_id,
+                "admin-id",
+                encrypt_text("Asha Resident"),
+                encrypt_text("+919876543210"),
+                "room-101",
+                2,
+                "2026-01-31",
+                "2026-12-20",
+                "unpaid",
+                125050,
+                500000,
+                "admin-id",
+                "2026-01-31T00:00:00+00:00",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO residents "
+            "(id, owner_id, name_ciphertext, mobile_ciphertext, room_id, bed_number, joining_date, "
+            "payment_due_date, payment_status, amount_due_paise, monthly_rent_paise, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "resident-portal-other",
+                "admin-id",
+                encrypt_text("Other Resident"),
+                encrypt_text("+919876543211"),
+                "room-101",
+                3,
+                "2026-02-01",
+                "2026-12-20",
+                "unpaid",
+                100000,
+                500000,
+                "admin-id",
+                "2026-02-01T00:00:00+00:00",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO resident_account_entries "
+            "(id, idempotency_key, resident_ref, resident_id, hostel_id, entry_type, amount_paise, "
+            "balance_delta_paise, effective_date, billing_period, resident_name_ciphertext, "
+            "resident_mobile_ciphertext, floor_number, room_number, bed_number, payment_due_date, "
+            "description, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 'payment', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "receipt-portal-test",
+                "receipt-portal-test",
+                resident_id,
+                resident_id,
+                "test-hostel",
+                50000,
+                -50000,
+                "2026-12-01",
+                "2026-12",
+                encrypt_text("Asha Resident"),
+                encrypt_text("+919876543210"),
+                1,
+                "101",
+                2,
+                "2026-12-20",
+                "Rent payment",
+                "admin-id",
+                "2026-12-01T00:00:00+00:00",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO resident_account_entries "
+            "(id, idempotency_key, resident_ref, resident_id, hostel_id, entry_type, amount_paise, "
+            "balance_delta_paise, effective_date, billing_period, resident_name_ciphertext, "
+            "resident_mobile_ciphertext, floor_number, room_number, bed_number, payment_due_date, "
+            "description, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 'payment', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "receipt-portal-other",
+                "receipt-portal-other",
+                "resident-portal-other",
+                "resident-portal-other",
+                "test-hostel",
+                25000,
+                -25000,
+                "2026-12-02",
+                "2026-12",
+                encrypt_text("Other Resident"),
+                encrypt_text("+919876543211"),
+                1,
+                "101",
+                3,
+                "2026-12-20",
+                "Rent payment",
+                "admin-id",
+                "2026-12-02T00:00:00+00:00",
+            ),
+        )
+
+    profile_payload = {
+        "email": "asha.resident@example.com",
+        "emergency_contact": "",
+        "emergency_contact_relationship": "",
+        "purpose_of_stay": "",
+        "purpose_other": "",
+        "office_address": "",
+    }
+    email_saved = client.patch(
+        f"/api/residents/{resident_id}/profile",
+        headers={"X-CSRF-Token": owner_csrf},
+        json=profile_payload,
+    )
+    assert email_saved.status_code == 200
+    resident_details = client.get(f"/api/residents/{resident_id}").json()
+    assert resident_details["email"] == "asha.resident@example.com"
+    legacy_profile = {key: value for key, value in profile_payload.items() if key != "email"}
+    legacy_update = client.patch(
+        f"/api/residents/{resident_id}/profile",
+        headers={"X-CSRF-Token": owner_csrf},
+        json=legacy_profile,
+    )
+    assert legacy_update.status_code == 200
+    assert client.get(f"/api/residents/{resident_id}").json()["email"] == "asha.resident@example.com"
+    with database.read_connection() as connection:
+        stored_email = connection.execute(
+            "SELECT resident_email_ciphertext, resident_email_hash FROM residents WHERE id = ?",
+            (resident_id,),
+        ).fetchone()
+    assert "asha.resident@example.com" not in stored_email["resident_email_ciphertext"]
+    assert stored_email["resident_email_hash"] == main_module._resident_email_hash("asha.resident@example.com")
+    duplicate_email = client.patch(
+        "/api/residents/resident-portal-other/profile",
+        headers={"X-CSRF-Token": owner_csrf},
+        json=profile_payload,
+    )
+    assert duplicate_email.status_code == 409
+
+    monkeypatch.setattr(config, "HOSTEL_SMTP_HOST", "")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_FROM", "")
+    unavailable = client.post(
+        "/api/resident/login/request",
+        json={"email": "asha.resident@example.com"},
+    )
+    assert unavailable.status_code == 503
+    monkeypatch.setattr(config, "HOSTEL_SMTP_HOST", "smtp.example.com")
+    monkeypatch.setattr(config, "HOSTEL_SMTP_FROM", "no-reply@example.com")
+    sent_codes: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        main_module,
+        "send_resident_login_code",
+        lambda email, code: sent_codes.append((email, code)),
+    )
+    unknown_email = client.post(
+        "/api/resident/login/request",
+        json={"email": "unknown.resident@example.com"},
+    )
+    assert unknown_email.status_code == 200
+    assert unknown_email.json()["message"] == "If this email matches an active resident, a sign-in code has been sent."
+    assert not sent_codes
+    requested = client.post(
+        "/api/resident/login/request",
+        json={"email": "ASHA.RESIDENT@example.com"},
+    )
+    assert requested.status_code == 200
+    assert "Asha" not in requested.text
+    assert requested.json()["message"] == unknown_email.json()["message"]
+    assert len(sent_codes) == 1
+    assert sent_codes[0][0] == "asha.resident@example.com"
+    otp_code = sent_codes[0][1]
+    challenge_id = requested.json()["challenge_id"]
+
+    updated_profile = {**profile_payload, "email": "asha.updated@example.com"}
+    email_changed = client.patch(
+        f"/api/residents/{resident_id}/profile",
+        headers={"X-CSRF-Token": owner_csrf},
+        json=updated_profile,
+    )
+    assert email_changed.status_code == 200
+    assert client.post(
+        "/api/resident/login/verify",
+        json={"challenge_id": challenge_id, "code": otp_code},
+    ).status_code == 401
+
+    requested = client.post(
+        "/api/resident/login/request",
+        json={"email": "asha.updated@example.com"},
+    )
+    assert requested.status_code == 200
+    assert len(sent_codes) == 2
+    assert sent_codes[-1][0] == "asha.updated@example.com"
+    otp_code = sent_codes[-1][1]
+    challenge_id = requested.json()["challenge_id"]
+    wrong_code = "000000" if otp_code != "000000" else "000001"
+    assert client.post(
+        "/api/resident/login/verify",
+        json={"challenge_id": challenge_id, "code": wrong_code},
+    ).status_code == 401
+    verified = client.post(
+        "/api/resident/login/verify",
+        json={"challenge_id": challenge_id, "code": otp_code},
+    )
+    assert verified.status_code == 200
+    resident_csrf = verified.json()["csrf_token"]
+    headers = {"X-CSRF-Token": resident_csrf}
+
+    dashboard = client.get("/api/resident/dashboard")
+    assert dashboard.status_code == 200
+    assert dashboard.json()["resident"] == "Asha Resident"
+    assert dashboard.json()["room"] == "101"
+    assert dashboard.json()["balance_paise"] == 125050
+    assert dashboard.json()["payments"][0]["id"] == "receipt-portal-test"
+    receipt = client.get("/api/resident/receipts/receipt-portal-test")
+    assert receipt.status_code == 200
+    assert "Rent payment received" in receipt.text
+    assert "attachment" in receipt.headers["content-disposition"]
+    assert client.get("/api/resident/receipts/not-this-resident").status_code == 404
+    assert client.get("/api/resident/receipts/receipt-portal-other").status_code == 404
+
+    menu_date = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
+    menu = client.post(
+        "/api/owner/resident-service-posts",
+        headers={"X-CSRF-Token": owner_csrf},
+        json={
+            "hostel_id": "test-hostel",
+            "kind": "menu",
+            "title": "Today’s menu",
+            "body": "Breakfast: idli",
+            "service_date": menu_date,
+        },
+    )
+    announcement = client.post(
+        "/api/owner/resident-service-posts",
+        headers={"X-CSRF-Token": owner_csrf},
+        json={
+            "hostel_id": "test-hostel",
+            "kind": "announcement",
+            "title": "Water maintenance",
+            "body": "Water will be unavailable tomorrow.",
+        },
+    )
+    assert menu.status_code == 201
+    assert announcement.status_code == 201
+
+    complaint = client.post(
+        "/api/resident/complaints",
+        headers=headers,
+        data={"subject": "Fan not working", "description": "The fan stopped working today."},
+        files={"photo": ("fan.png", make_test_png((20, 40, 60)), "image/png")},
+    )
+    assert complaint.status_code == 201
+    complaint_id = complaint.json()["id"]
+    vacate = client.post(
+        "/api/resident/vacate-requests",
+        headers=headers,
+        json={"planned_checkout_date": "2099-12-31", "reason": "Moving for work."},
+    )
+    assert vacate.status_code == 201
+
+    owner_services = client.get("/api/owner/resident-services")
+    assert owner_services.status_code == 200
+    assert owner_services.json()["complaints"][0]["id"] == complaint_id
+    assert owner_services.json()["vacate_requests"][0]["id"] == vacate.json()["id"]
+    resident_photo = client.get(f"/api/resident/complaints/{complaint_id}/photo")
+    owner_photo = client.get(owner_services.json()["complaints"][0]["photo_url"])
+    assert resident_photo.status_code == owner_photo.status_code == 200
+    assert resident_photo.content.startswith(b"\x89PNG")
+    assert owner_photo.content.startswith(b"\x89PNG")
+    with database.read_connection() as connection:
+        complaint_text = connection.execute(
+            "SELECT subject_ciphertext, description_ciphertext FROM resident_complaints WHERE id = ?",
+            (complaint_id,),
+        ).fetchone()
+    assert "Fan not working" not in complaint_text["subject_ciphertext"]
+    assert decrypt_text(complaint_text["subject_ciphertext"]) == "Fan not working"
+    assert client.patch(
+        f"/api/owner/resident-complaints/{complaint_id}",
+        headers={"X-CSRF-Token": owner_csrf},
+        json={"status": "in_progress", "owner_note": "We will repair it today."},
+    ).status_code == 200
+    assert client.patch(
+        f"/api/owner/resident-vacate-requests/{vacate.json()['id']}",
+        headers={"X-CSRF-Token": owner_csrf},
+        json={"status": "approved", "owner_response": "Confirmed."},
+    ).status_code == 200
+
+    updated = client.get("/api/resident/dashboard").json()
+    assert updated["menu"][0]["body"] == "Breakfast: idli"
+    assert updated["announcements"][0]["title"] == "Water maintenance"
+    assert updated["complaints"][0]["status"] == "in_progress"
+    assert updated["complaints"][0]["owner_note"] == "We will repair it today."
+    assert updated["vacate_requests"][0]["status"] == "approved"
+    with database.read_connection() as connection:
+        planned_checkout = connection.execute(
+            "SELECT planned_checkout_date FROM residents WHERE id = ?",
+            (resident_id,),
+        ).fetchone()["planned_checkout_date"]
+    assert planned_checkout == "2099-12-31"
+
+
+def test_guest_listing_is_owner_opt_in_and_returns_safe_vacancy_summary(logged_in_client):
+    client, csrf = logged_in_client
+    listing_url = "/api/hostels/test-hostel/public-listing"
+    headers = {"X-CSRF-Token": csrf}
+
+    not_listed = client.get("/api/guest/hostels")
+    assert not_listed.status_code == 200
+    assert not_listed.json() == {"hostels": []}
+
+    invalid_listing = client.put(
+        listing_url,
+        headers=headers,
+        json={
+            "public_listing": True,
+            "location": "Madhapur, Hyderabad",
+            "contact_phone": "9876543210",
+            "latitude": 17.4483,
+        },
+    )
+    assert invalid_listing.status_code == 422
+
+    published = client.put(
+        listing_url,
+        headers=headers,
+        json={
+            "public_listing": True,
+            "location": "Madhapur, Hyderabad 500081",
+            "contact_phone": "9876543210",
+            "latitude": 17.4483,
+            "longitude": 78.3915,
+        },
+    )
+    assert published.status_code == 200
+    matching = client.get(
+        "/api/guest/hostels",
+        params={"q": "500081", "latitude": 17.45, "longitude": 78.39},
+    )
+
+    assert matching.status_code == 200
+    hostel = matching.json()["hostels"][0]
+    assert hostel["name"] == "Test Hostel"
+    assert hostel["area"] == "Madhapur, Hyderabad 500081"
+    assert hostel["distance_km"] < 1
+    assert hostel["available_beds"] == 4
+    assert hostel["room_options"] == [{"sharing": 4, "rent": None, "available_beds": 4}]
+    assert hostel["contact_phone"] == "+919876543210"
+    assert "room_id" not in hostel
+    assert "room_no" not in hostel
+    assert "address" not in hostel
+    assert client.get("/api/guest/hostels", params={"q": "nonexistent"}).json() == {"hostels": []}
+    within_budget = client.get(
+        "/api/guest/hostels",
+        params={"q": "500081", "max_rent": 10000},
+    )
+    assert within_budget.status_code == 200
+    assert within_budget.json() == {"hostels": []}
+
+
+def test_sqlite_guest_listing_migration_adds_missing_hostel_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    data_dir = tmp_path / "guest-listing-migration"
+    monkeypatch.setattr(config, "DATABASE_URL", "")
+    monkeypatch.setattr(config, "DATA_DIR", data_dir)
+    monkeypatch.setattr(config, "DATABASE_PATH", data_dir / "hostel.sqlite3")
+    database.initialize_database()
+
+    with sqlite3.connect(config.DATABASE_PATH) as connection:
+        connection.execute("DROP INDEX public_hostel_listing")
+        connection.execute("ALTER TABLE hostels DROP COLUMN public_listing")
+        connection.execute("ALTER TABLE hostels DROP COLUMN latitude")
+        connection.execute("ALTER TABLE hostels DROP COLUMN longitude")
+        connection.execute("DELETE FROM schema_migrations WHERE version = 32")
+
+    database.initialize_database()
+    with database.read_connection() as connection:
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(hostels)").fetchall()
+        }
+        migration = connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = 32"
+        ).fetchone()
+
+    assert {"public_listing", "latitude", "longitude"}.issubset(columns)
+    assert migration
+
+
 def test_vercel_rewrites_auth_routes_to_fastapi_pages():
     vercel_config = json.loads((config.ROOT_DIR / "vercel.json").read_text(encoding="utf-8"))
     rewrites = {rewrite["source"]: rewrite["destination"] for rewrite in vercel_config["rewrites"]}
 
     included_files = vercel_config["functions"]["api/[...path].py"]["includeFiles"].split(",")
     assert "templates/**" in included_files
+    assert "resident.webmanifest" in included_files
     assert rewrites == {
+        "/robots.txt": "/api/robots.txt",
+        "/sitemap.xml": "/api/sitemap.xml",
         "/": "/api/index",
+        "/owner/app": "/api/pages/owner/app",
         "/manifest.webmanifest": "/api/pages/manifest.webmanifest",
+        "/guest": "/api/pages/guest",
+        "/guest/": "/api/pages/guest",
+        "/guest/manifest.webmanifest": "/api/pages/guest/manifest.webmanifest",
+        "/guest/service-worker.js": "/api/pages/guest/service-worker.js",
+        "/resident": "/api/pages/resident",
+        "/resident/": "/api/pages/resident",
+        "/resident/manifest.webmanifest": "/api/pages/resident/manifest.webmanifest",
+        "/resident/service-worker.js": "/api/pages/resident/service-worker.js",
         "/privacy-policy": "/api/pages/privacy-policy",
         "/owner/sign-in": "/api/pages/owner/sign-in",
         "/owner/sign-up": "/api/pages/owner/sign-up",
@@ -249,8 +756,10 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
     response = client.get("/")
 
     assert response.status_code == 200
-    assert 'href="/static/app.css?v=20261211-vacating-beds"' in response.text
-    assert 'src="/static/app.js?v=20261211-vacating-beds"' in response.text
+    assert 'rel="canonical" href="https://havenhostels.arvzen.com/"' in response.text
+    assert 'name="description"' in response.text
+    assert 'href="/static/app.css?v=20261213-hostel-terms-editor"' in response.text
+    assert 'src="/static/app.js?v=20261213-hostel-terms-editor"' in response.text
     assert 'id="landing-screen"' in response.text
     assert 'id="hostel-app"' in response.text
     assert 'id="platform-app"' in response.text
@@ -271,6 +780,8 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
     assert 'href="/owner/sign-in"' in response.text
     assert 'href="/owner/sign-up"' in response.text
     assert 'href="/platform/sign-in"' in response.text
+    assert 'href="/guest/"' in response.text
+    assert 'href="/owner/app"' in response.text
     for embedded_form in (
         'id="login-form"',
         'id="signup-form"',
@@ -289,6 +800,64 @@ def test_owner_setup_page_shows_support_contacts(logged_in_client):
     assert response.status_code == 200
     assert 'href="tel:+917993862543">7993862543</a>' in response.text
     assert 'href="mailto:hello@arvzen.com">hello@arvzen.com</a>' in response.text
+
+
+def test_owner_sign_in_stays_open_when_an_existing_session_is_present(logged_in_client):
+    client, _ = logged_in_client
+
+    response = client.get("/owner/sign-in")
+
+    assert response.status_code == 200
+    assert 'id="owner-sign-in-form"' in response.text
+    assert 'src="/static/auth.js?v=20261213-password-visibility"' in response.text
+    assert 'action="/api/session/form"' in response.text
+    assert 'id="owner-sign-in-message" role="alert" hidden' in response.text
+    assert 'id="toggle-owner-password" type="button" aria-label="Show password"' in response.text
+    auth_script = client.get("/static/auth.js").text
+    assert "request('/api/session'" in auth_script
+    assert "Incorrect username or password." in auth_script
+
+
+def test_owner_sign_in_form_sets_session_cookie_and_redirects(logged_in_client):
+    client, _ = logged_in_client
+    client.cookies.clear()
+
+    response = client.post(
+        "/api/session/form",
+        data={"username": "admin", "password": ADMIN_PASSWORD},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "/owner/app"
+    assert config.COOKIE_NAME in client.cookies
+    assert client.get("/api/session").json()["user"]["username"] == "admin"
+
+
+def test_search_crawl_directives_and_sitemap(logged_in_client):
+    client, _ = logged_in_client
+
+    robots = client.get("/robots.txt")
+    sitemap = client.get("/sitemap.xml")
+    guest = client.get("/guest/")
+    resident = client.get("/resident/")
+    owner_sign_in = client.get("/owner/sign-in")
+    registration = client.get("/register/" + "a" * 64)
+
+    assert robots.status_code == 200
+    assert "Disallow: /api/" in robots.text
+    assert "Allow: /api/guest/hostels" in robots.text
+    assert "Sitemap: https://havenhostels.arvzen.com/sitemap.xml" in robots.text
+    assert sitemap.status_code == 200
+    assert sitemap.headers["content-type"].startswith("application/xml")
+    assert "<loc>https://havenhostels.arvzen.com/</loc>" in sitemap.text
+    assert "<loc>https://havenhostels.arvzen.com/privacy-policy</loc>" in sitemap.text
+    assert "/resident/" not in sitemap.text
+    assert "/owner/" not in sitemap.text
+    assert "/guest/" not in sitemap.text
+    assert 'rel="canonical" href="https://havenhostels.arvzen.com/guest/"' in guest.text
+    assert resident.headers["x-robots-tag"] == "noindex, nofollow"
+    assert owner_sign_in.headers["x-robots-tag"] == "noindex, nofollow"
+    assert registration.headers["x-robots-tag"] == "noindex, nofollow"
 
 
 def test_floor_metadata_migration_preserves_existing_layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -419,7 +988,7 @@ def test_floor_metadata_migration_preserves_existing_layout(tmp_path: Path, monk
     assert floor_price_migration
 
 
-def test_dashboard_returns_five_latest_checkins_and_checkouts(logged_in_client):
+def test_dashboard_paginates_checkins_and_checkouts_separately(logged_in_client):
     client, _ = logged_in_client
     with database.transaction() as connection:
         for action, prefix in (("resident.checkin", "IN"), ("resident.checkout", "OUT")):
@@ -433,12 +1002,30 @@ def test_dashboard_returns_five_latest_checkins_and_checkouts(logged_in_client):
                     {"room_number": f"{prefix}-{index}", "hostel_name": "Test Hostel", "floor_number": 1},
                 )
 
-    activity = client.get("/api/dashboard").json()["activity"]
-    checkins = [item for item in activity if item["type"] == "join"]
-    checkouts = [item for item in activity if item["type"] == "exit"]
+    checkin_page = client.get("/api/dashboard", params={"activity_type": "join", "activity_limit": 5}).json()
+    checkout_page = client.get("/api/dashboard", params={"activity_type": "exit", "activity_limit": 5}).json()
 
-    assert [item["room"] for item in checkins] == [f"IN-{index}" for index in range(6, 1, -1)]
-    assert [item["room"] for item in checkouts] == [f"OUT-{index}" for index in range(6, 1, -1)]
+    assert [item["room"] for item in checkin_page["activity"]] == [f"IN-{index}" for index in range(6, 1, -1)]
+    assert [item["room"] for item in checkout_page["activity"]] == [f"OUT-{index}" for index in range(6, 1, -1)]
+    assert all(item["type"] == "join" for item in checkin_page["activity"])
+    assert all(item["type"] == "exit" for item in checkout_page["activity"])
+    assert checkin_page["activity_pagination"] == {
+        "type": "join",
+        "limit": 5,
+        "offset": 0,
+        "total": 7,
+        "has_previous": False,
+        "has_next": True,
+    }
+    assert checkout_page["activity_pagination"]["has_next"] is True
+
+    checkin_second_page = client.get(
+        "/api/dashboard",
+        params={"activity_type": "join", "activity_limit": 5, "activity_offset": 5},
+    ).json()
+    assert [item["room"] for item in checkin_second_page["activity"]] == ["IN-1", "IN-0"]
+    assert checkin_second_page["activity_pagination"]["has_previous"] is True
+    assert checkin_second_page["activity_pagination"]["has_next"] is False
 
 
 def test_dashboard_and_resident_list_paginate_without_losing_aggregate_counts(logged_in_client):
@@ -1771,9 +2358,23 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     assert 'name="aadhaar_photo" type="file" accept="image/jpeg,image/png,image/webp" required' in registration_page.text
     assert "Encrypted backups may retain older copies." in registration_page.text
     assert "<details class=" in registration_page.text
-    assert registration_page.text.count("<li>") == 19
+    assert 'id="registration-terms-content"' in registration_page.text
     assert 'name="terms_accepted" type="checkbox" value="true" required' in registration_page.text
-    assert client.get(f"/api/join/{token}").json() == {"hostel_name": "Test Hostel"}
+    default_terms = client.get(f"/api/join/{token}").json()
+    assert default_terms["hostel_name"] == "Test Hostel"
+    assert default_terms["terms_version"] == "hostel-rules-v1"
+    assert default_terms["terms_text"].count("\n") >= 19
+    custom_terms_text = "Quiet hours are 10:00 p.m. to 6:00 a.m.\nGuests must be approved by management."
+    custom_terms_response = client.put(
+        "/api/hostels/test-hostel/terms",
+        headers=headers,
+        json={"terms_text": custom_terms_text},
+    )
+    assert custom_terms_response.status_code == 200
+    assert custom_terms_response.json()["terms_version"] == "hostel-rules-v2"
+    current_terms = client.get(f"/api/join/{token}").json()
+    assert current_terms["terms_text"] == custom_terms_text
+    assert current_terms["terms_version"] == "hostel-rules-v2"
 
     required_registration_data = {
         "name": "New Joiner",
@@ -1785,7 +2386,7 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
         "office_address": "45 College Road",
         "consent": "true",
         "terms_accepted": "true",
-        "terms_version": "hostel-rules-v1",
+        "terms_version": "hostel-rules-v2",
     }
     registration_files = {
         "person_photo": ("person.png", PERSON_PNG, "image/png"),
@@ -1872,7 +2473,7 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
             "office_address": "45 College Road",
             "consent": "true",
             "terms_accepted": "true",
-            "terms_version": "hostel-rules-v1",
+            "terms_version": "hostel-rules-v2",
         },
         files=registration_files,
     )
@@ -1894,7 +2495,7 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     assert application["aadhaar_last4"] == "9012"
     assert application["whatsapp_opt_in"] is False
     assert application["terms_accepted_at"]
-    assert application["terms_version"] == "hostel-rules-v1"
+    assert application["terms_version"] == "hostel-rules-v2"
     assert {document["kind"] for document in application["documents"]} == {"person_photo", "aadhaar_photo"}
     assert application["documents"][0]["kind"] == "person_photo"
     application_preview = client.get(application["documents"][0]["preview_url"])
@@ -1906,7 +2507,8 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
         stored_application = connection.execute(
             "SELECT name_ciphertext, mobile_ciphertext, emergency_contact_ciphertext, "
             "emergency_contact_relationship_ciphertext, aadhaar_ciphertext, "
-            "purpose_of_stay_ciphertext, office_address_ciphertext, terms_accepted_at, terms_version "
+            "purpose_of_stay_ciphertext, office_address_ciphertext, terms_accepted_at, terms_version, "
+            "terms_accepted_text "
             "FROM registration_applications WHERE id = ?",
             (application["id"],),
         ).fetchone()
@@ -1918,7 +2520,8 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     assert stored_application["purpose_of_stay_ciphertext"] != "Other: Volunteer work"
     assert stored_application["office_address_ciphertext"] != "45 College Road"
     assert stored_application["terms_accepted_at"] == application["terms_accepted_at"]
-    assert stored_application["terms_version"] == "hostel-rules-v1"
+    assert stored_application["terms_version"] == "hostel-rules-v2"
+    assert stored_application["terms_accepted_text"] == custom_terms_text
 
     approval_payload = {
         "bed_number": 3,
@@ -1958,6 +2561,63 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     assert resident_preview.headers["content-disposition"].startswith("inline")
     assert client.get(resident["documents"][0]["url"]).headers["content-disposition"].startswith("attachment")
     assert client.get("/api/registration-workspace").json()["applications"] == []
+
+
+def test_hostel_terms_are_owner_only_and_scoped_per_hostel(logged_in_client):
+    client, csrf = logged_in_client
+    with database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO hostels (id, owner_id, name, created_by, created_at) VALUES (?, ?, ?, ?, ?)",
+            ("second-terms-hostel", "admin-id", "Second Terms Hostel", "admin-id", "2026-01-01T00:00:00+00:00"),
+        )
+        connection.execute(
+            "INSERT INTO staff (id, owner_id, username, password_hash, role, created_at) "
+            "VALUES (?, ?, ?, ?, 'admin', ?)",
+            ("other-terms-owner", "other-terms-owner", "other-terms-owner", hash_password("Other-owner-password1!"), "2026-01-01T00:00:00+00:00"),
+        )
+        connection.execute(
+            "INSERT INTO hostels (id, owner_id, name, created_by, created_at) VALUES (?, ?, ?, ?, ?)",
+            ("foreign-terms-hostel", "other-terms-owner", "Foreign Terms Hostel", "other-terms-owner", "2026-01-01T00:00:00+00:00"),
+        )
+
+    terms_url = "/api/hostels/test-hostel/terms"
+    initial = client.get(terms_url)
+    assert initial.status_code == 200
+    assert initial.json()["terms_version"] == "hostel-rules-v1"
+    assert client.get("/api/hostels/second-terms-hostel/terms").json()["terms_version"] == "hostel-rules-v1"
+
+    saved = client.put(
+        terms_url,
+        headers={"X-CSRF-Token": csrf},
+        json={"terms_text": "Residents must observe quiet hours from 10 p.m. to 6 a.m."},
+    )
+    assert saved.status_code == 200
+    assert saved.json()["terms_version"] == "hostel-rules-v2"
+    assert client.get(terms_url).json()["terms_version"] == "hostel-rules-v2"
+    assert client.get("/api/hostels/second-terms-hostel/terms").json()["terms_version"] == "hostel-rules-v1"
+    assert client.get("/api/hostels/foreign-terms-hostel/terms").status_code == 404
+    assert client.put(
+        terms_url,
+        headers={"X-CSRF-Token": csrf},
+        json={"terms_text": "   "},
+    ).status_code == 422
+
+    dashboard = client.get("/")
+    assert 'data-view="terms" data-admin-only' in dashboard.text
+    assert 'id="hostel-terms-text"' in dashboard.text
+
+    with database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO staff (id, owner_id, username, password_hash, role, created_at) "
+            "VALUES (?, ?, ?, ?, 'warden', ?)",
+            ("terms-warden", "admin-id", "terms-warden", hash_password("Warden-password1!"), "2026-01-01T00:00:00+00:00"),
+        )
+    warden_login = client.post(
+        "/api/session",
+        json={"username": "terms-warden", "password": "Warden-password1!"},
+    )
+    assert warden_login.status_code == 200
+    assert client.get(terms_url).status_code == 403
 
 
 def test_retention_cron_removes_expired_records_and_documents_but_keeps_backups(
@@ -2693,6 +3353,8 @@ def test_platform_portal_onboards_clients_and_keeps_owner_layout_access_separate
     assert date.fromisoformat(saved_client["registered_on"]) <= datetime.now(ZoneInfo("Asia/Kolkata")).date()
     assert saved_client["age"] == "0.0"
     assert saved_client["status"] == "active"
+    assert saved_client["subscription_status"] == "trial"
+    assert saved_client["subscription_active"] is True
     saved_owner = next(
         owner for owner in platform_dashboard["owners"] if owner["owner_id"] == created.json()["owner_id"]
     )
@@ -3118,7 +3780,7 @@ def test_platform_can_delete_owner_account_and_scoped_data(logged_in_client):
         json={
             "owner_id": "delete-owner",
             "billing_period": "2026-11",
-            "amount": 5000,
+            "amount": 500,
             "due_date": "2026-11-10",
         },
         headers={"X-CSRF-Token": platform_csrf},
@@ -3168,7 +3830,7 @@ def test_platform_subscription_payment_moves_from_pending_to_received(logged_in_
     payload = {
         "owner_id": "admin-id",
         "billing_period": "2026-10",
-        "amount": 12500,
+        "amount": 500,
         "due_date": "2026-10-31",
     }
 
@@ -3178,7 +3840,7 @@ def test_platform_subscription_payment_moves_from_pending_to_received(logged_in_
     assert dashboard["summary"]["subscription_received_count"] == 0
     assert dashboard["summary"]["subscription_received_paise"] == 0
     assert dashboard["summary"]["subscription_pending_count"] == 1
-    assert dashboard["summary"]["subscription_pending_paise"] == 1250000
+    assert dashboard["summary"]["subscription_pending_paise"] == 50000
     assert dashboard["subscriptions"][0]["status"] == "pending"
 
     duplicate = client.post("/api/platform/subscriptions", json=payload, headers=headers)
@@ -3191,10 +3853,82 @@ def test_platform_subscription_payment_moves_from_pending_to_received(logged_in_
     assert received.status_code == 200
     dashboard = client.get("/api/platform/dashboard").json()
     assert dashboard["summary"]["subscription_received_count"] == 1
-    assert dashboard["summary"]["subscription_received_paise"] == 1250000
+    assert dashboard["summary"]["subscription_received_paise"] == 50000
     assert dashboard["summary"]["subscription_pending_count"] == 0
     assert dashboard["summary"]["subscription_pending_paise"] == 0
     assert dashboard["subscriptions"][0]["status"] == "received"
+
+
+def test_new_owner_trial_expires_and_received_monthly_payment_restores_access(logged_in_client):
+    client, _ = logged_in_client
+    platform_csrf = login_platform(client)
+    owner_id = "subscription-owner"
+    hostel_id = "subscription-hostel"
+    expired_at = (datetime.now(timezone.utc) - timedelta(days=16)).isoformat()
+    with database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO staff "
+            "(id, owner_id, username, password_hash, role, active, password_reset_required, "
+            "subscription_required, trial_started_at, email_verified_at, created_at) "
+            "VALUES (?, ?, ?, ?, 'admin', 1, 0, 1, ?, ?, ?)",
+            (
+                owner_id,
+                owner_id,
+                "subscription-owner",
+                hash_password("Subscription-password1!"),
+                expired_at,
+                datetime.now(timezone.utc).isoformat(),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        connection.execute(
+            "INSERT INTO hostels (id, owner_id, name, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (hostel_id, owner_id, "Subscription Hostel", owner_id, expired_at),
+        )
+
+    login = client.post(
+        "/api/session",
+        json={"username": "subscription-owner", "password": "Subscription-password1!"},
+    )
+    assert login.status_code == 200
+    dashboard = client.get("/api/dashboard")
+    assert dashboard.status_code == 200
+    assert dashboard.json()["summary"]["subscription"]["status"] == "expired"
+    assert dashboard.json()["summary"]["subscription"]["active"] is False
+    assert client.get("/api/residents").status_code == 402
+    assert client.get("/api/audit").status_code == 402
+
+    payment = client.post(
+        "/api/platform/subscriptions",
+        json={
+            "owner_id": owner_id,
+            "billing_period": datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m"),
+            "amount": 500,
+            "due_date": datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat(),
+        },
+        headers={"X-CSRF-Token": platform_csrf},
+    )
+    assert payment.status_code == 201
+    received = client.patch(
+        f"/api/platform/subscriptions/{payment.json()['id']}/received",
+        headers={"X-CSRF-Token": platform_csrf},
+    )
+    assert received.status_code == 200
+    assert client.get("/api/residents").status_code == 200
+    assert client.get("/api/dashboard").json()["summary"]["subscription"]["status"] == "active"
+
+    invalid_amount = client.post(
+        "/api/platform/subscriptions",
+        json={
+            "owner_id": owner_id,
+            "billing_period": "2030-01",
+            "amount": 499,
+            "due_date": "2030-01-31",
+        },
+        headers={"X-CSRF-Token": platform_csrf},
+    )
+    assert invalid_amount.status_code == 422
 
 
 def test_platform_password_change_checks_current_password_and_revokes_other_sessions(logged_in_client):
@@ -4605,6 +5339,16 @@ def test_owner_self_signup_requires_email_code_and_creates_first_hostel(
         assert dashboard.json()["hostels"][0]["address"] == "12 Palm Street, Central District"
         assert dashboard.json()["hostels"][0]["location"] == "Near Central Park"
         assert dashboard.json()["hostels"][0]["owner_mobile"] == "+919876543210"
+        with database.read_connection() as connection:
+            owner = connection.execute(
+                "SELECT subscription_required, trial_started_at FROM staff "
+                "WHERE email_hash = ?",
+                (main_module._owner_email_hash("asha.owner@example.com"),),
+            ).fetchone()
+        assert owner["subscription_required"] == 1
+        assert owner["trial_started_at"]
+        assert dashboard.json()["summary"]["subscription"]["status"] == "trial"
+        assert dashboard.json()["summary"]["subscription"]["active"] is True
         referral_code = dashboard.json()["user"]["owner_referral_code"]
         assert referral_code.startswith("HAVEN-")
         assert len(referral_code) == 16
@@ -4662,12 +5406,8 @@ def test_marketing_referral_code_is_attributed_to_owner_signup(
     )
 
     with TestClient(app, client=("203.0.113.31", 5000)) as client:
+        platform_csrf = login_platform(client)
         with database.transaction() as connection:
-            connection.execute(
-                "INSERT INTO platform_accounts (id, username, password_hash, created_at) "
-                "VALUES (?, ?, ?, ?)",
-                ("platform-admin", "developer", "unused", "2026-01-01T00:00:00+00:00"),
-            )
             connection.execute(
                 "INSERT INTO marketing_referral_codes "
                 "(id, code, influencer_name, active, created_by, created_at, updated_at) "
@@ -4708,6 +5448,18 @@ def test_marketing_referral_code_is_attributed_to_owner_signup(
             ).fetchone()
         assert attributed_owner["marketing_referral_code_id"] == "marketing-code"
         assert attributed_owner["referral_code"] == "INFLUENCER-1"
+        referral_dashboard = client.get("/api/platform/dashboard").json()
+        referral = next(
+            item for item in referral_dashboard["marketing_referral_codes"]
+            if item["id"] == "marketing-code"
+        )
+        assert referral["signup_count"] == 1
+        assert referral["joinings"][0]["owner_name"] == "Nisha Owner"
+        assert referral["joinings"][0]["owner_email"] == "nisha.owner@example.com"
+        assert referral["joinings"][0]["hostels"][0]["hostel_name"] == "Influencer Hostel"
+        assert referral["joinings"][0]["hostels"][0]["address"] == "8 Campus Road"
+        assert referral["joinings"][0]["hostels"][0]["location"] == "University Area"
+        assert referral["joinings"][0]["hostels"][0]["owner_mobile"] == "+919876543211"
 
 
 def test_existing_owner_accounts_receive_unique_referral_codes(
@@ -4764,6 +5516,31 @@ def test_postgres_schema_and_placeholders_are_serverless_compatible():
     assert prepare_postgres_statement("INSERT OR IGNORE INTO rooms (id) VALUES (?)").endswith(
         "VALUES (%s) ON CONFLICT DO NOTHING"
     )
+
+
+def test_postgres_staff_auth_columns_are_ensured_for_existing_databases():
+    statements: list[str] = []
+
+    class RecordingConnection:
+        def execute(self, statement: str, parameters=()):
+            statements.append(statement)
+            return None
+
+    database._ensure_postgres_staff_auth_columns(RecordingConnection())
+
+    for column in (
+        "email_ciphertext",
+        "email_hash",
+        "email_verified_at",
+        "password_reset_required",
+        "owner_id",
+        "subscription_required",
+        "trial_started_at",
+    ):
+        assert any(
+            statement.startswith(f"ALTER TABLE staff ADD COLUMN IF NOT EXISTS {column} ")
+            for statement in statements
+        )
 
 
 def test_vercel_blob_upload_stores_only_encrypted_document_bytes(monkeypatch: pytest.MonkeyPatch):

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f4ef">
+  <meta name="description" content="Find available hostels near you. Compare sharing options and monthly rent.">
+  <link rel="canonical" href="https://havenhostels.arvzen.com/guest/">
+  <meta property="og:title" content="Find a hostel | Haven Hostel">
+  <meta property="og:description" content="Search registered hostels, check vacancies, and contact hostel owners directly.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://havenhostels.arvzen.com/guest/">
+  <link rel="manifest" href="/guest/manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/app-icon-192.png">
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+  <link rel="stylesheet" href="/static/guest.css">
+  <script src="/static/guest.js" defer></script>
+  <title>Find a hostel | Haven Hostel</title>
+</head>
+<body>
+  <header class="guest-header">
+    <a class="guest-brand" href="/guest/" aria-label="Haven Hostel Finder home">
+      <span class="guest-mark" aria-hidden="true">H</span>
+      <span><strong>Haven Hostel</strong><small>Find your next stay</small></span>
+    </a>
+    <nav aria-label="Main navigation">
+      <a href="/">Hostel owners</a>
+      <a href="/resident/">Resident sign in</a>
+      <a href="/owner/sign-in">Owner sign in</a>
+      <button id="install-guest-app" type="button" hidden>Install app</button>
+    </nav>
+  </header>
+  <main class="guest-main">
+    <section class="guest-hero">
+      <p class="guest-eyebrow">A better place to stay</p>
+      <h1>Find a hostel that fits.</h1>
+      <p>Search registered hostels, check current vacancies, and contact the owner directly.</p>
+    </section>
+    <section class="search-panel" aria-labelledby="search-title">
+      <h2 id="search-title">Search hostels</h2>
+      <form id="guest-search-form">
+        <label class="location-field" for="guest-location">City, area, or pincode</label>
+        <div class="location-row">
+          <input id="guest-location" name="q" type="search" maxlength="120" placeholder="e.g. Madhapur, Hyderabad">
+          <button class="location-button" id="use-location" type="button">Use my location</button>
+        </div>
+        <p class="location-help" id="location-help">Location access is optional. You can search by area instead.</p>
+        <div class="filter-row">
+          <label>Sharing size
+            <input id="guest-sharing" type="number" min="1" max="20" step="1" inputmode="numeric" placeholder="Any sharing">
+          </label>
+          <label>Maximum monthly rent
+            <input id="guest-budget" type="number" min="1" max="1000000" step="500" inputmode="numeric" placeholder="Any budget">
+          </label>
+          <label id="radius-field" hidden>Within
+            <select id="guest-radius">
+              <option value="5">5 km</option>
+              <option value="10">10 km</option>
+              <option value="20">20 km</option>
+              <option value="30" selected>30 km</option>
+              <option value="50">50 km</option>
+              <option value="100">100 km</option>
+            </select>
+          </label>
+        </div>
+        <button class="search-button" type="submit">Search hostels</button>
+      </form>
+    </section>
+    <section class="results-section" aria-labelledby="results-title">
+      <div class="results-heading">
+        <div><p class="guest-eyebrow">Available stays</p><h2 id="results-title">Hostels for you</h2></div>
+        <p id="results-count" aria-live="polite"></p>
+      </div>
+      <p class="results-status" id="results-status" role="status">Loading available hostels…</p>
+      <div class="hostel-results" id="hostel-results" aria-live="polite"></div>
+    </section>
+    <p class="guest-privacy">Only hostels that chose to be listed appear here. Availability can change; please confirm directly with the owner.</p>
+  </main>
+  <footer class="guest-footer"><span>Haven Hostel Finder</span><a href="/privacy-policy">Privacy policy</a><a href="/">Owner website</a></footer>
+</body>
+</html>

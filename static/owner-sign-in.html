@@ -8,8 +8,8 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/static/app-icon-192.png">
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
   <title>Owner sign in | Haven Hostel</title>
-  <link rel="stylesheet" href="/static/auth.css">
-  <script src="/static/auth.js?v=20261210-owner-onboarding" defer></script>
+  <link rel="stylesheet" href="/static/auth.css?v=20261213-password-visibility">
+0  <script src="/static/auth.js?v=20261213-password-visibility" defer></script>
 </head>
 <body data-auth-page="owner-sign-in">
   <main class="auth-shell">
@@ -21,9 +21,21 @@
       <p class="auth-eyebrow">Owner workspace</p>
       <h1 id="auth-title">Welcome back.</h1>
       <p class="auth-copy">Sign in to manage residents, rooms, and payments.</p>
-      <form id="owner-sign-in-form">
+      <form id="owner-sign-in-form" action="/api/session/form" method="post">
         <div class="auth-field"><label for="owner-username">Email address or username</label><input id="owner-username" name="username" autocomplete="username" required maxlength="254"></div>
-        <div class="auth-field"><label for="owner-password">Password</label><input id="owner-password" name="password" type="password" autocomplete="current-password" required maxlength="200"></div>
+        <div class="auth-field">
+          <label for="owner-password">Password</label>
+          <div class="auth-password-input">
+            <input id="owner-password" name="password" type="password" autocomplete="current-password" required maxlength="200">
+            <button class="auth-password-toggle" id="toggle-owner-password" type="button" aria-label="Show password" aria-pressed="false" title="Show password">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+                <path class="auth-password-slash" d="m4 4 16 16"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
         <p class="auth-message" id="owner-sign-in-message" role="alert" hidden></p>
         <button class="auth-button" type="submit">Sign in</button>
       </form>

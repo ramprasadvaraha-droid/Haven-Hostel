@@ -14,6 +14,8 @@
         <details class="nav-tools" id="nav-tools">
           <summary class="nav-tools-summary" aria-label="More tools">More</summary>
           <button class="nav-button" type="button" data-view="whatsapp" data-admin-only aria-label="WhatsApp announcements" title="WhatsApp announcements"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M20 11.5a7.5 7.5 0 0 1-11.1 6.6L4 20l1.9-4.5A7.5 7.5 0 1 1 20 11.5Z" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 9c.4 2 2 3.6 4 4" stroke-linecap="round"/></svg><span class="nav-text">Announcements</span></button>
+          <button class="nav-button" type="button" data-view="resident-services" data-admin-only aria-label="Resident services" title="Resident services"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 5h16v14H4zM8 9h8M8 13h5M8 17h3" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Resident services</span></button>
+          <button class="nav-button" type="button" data-view="terms" data-admin-only aria-label="Terms and conditions" title="Terms and conditions"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 16h7" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Terms and conditions</span></button>
           <button class="nav-button" type="button" data-view="reports" data-admin-only aria-label="Monthly reports" title="Monthly reports"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 3h10l4 4v14H5zM15 3v5h4M8 12h8M8 16h8" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Reports</span></button>
           <button class="nav-button" id="qr-nav" type="button" data-view="qr"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zm4 0h2v6h-2zm-4 4h2v2h-2z" stroke-linejoin="round"/></svg><span class="nav-text">Vacancy QR</span></button>
           <button class="nav-button open-room-charges" type="button" aria-haspopup="dialog" aria-controls="room-charges-modal" title="Room type charges"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5c-.7-.6-1.6-.9-2.6-.9-1.6 0-2.7.8-2.7 1.9 0 3 5.3 1.2 5.3 4.4 0 1.2-1.2 2.1-2.9 2.1-1.1 0-2.1-.4-2.9-1.1M12.5 6v12" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Room prices</span></button>
@@ -36,12 +38,24 @@
             <button class="primary-button open-join" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14" stroke-linecap="round"/></svg> Add resident</button>
           </div>
         </div>
+        <section class="section subscription-card" id="owner-subscription-card" aria-labelledby="owner-subscription-title" hidden>
+          <div>
+            <p class="eyebrow">Subscription</p>
+            <h2 class="section-title" id="owner-subscription-title">Free trial</h2>
+            <p class="section-subtitle" id="owner-subscription-message"></p>
+          </div>
+          <div class="subscription-price"><strong>₹500</strong><span>per month</span></div>
+        </section>
         <div class="stats owner-stats" aria-label="Hostel occupancy and resident payment summary">
           <button class="stat stat-link" type="button" data-goto="residents"><div class="stat-label">Residents</div><div class="stat-value" id="stat-occupied">0</div><div class="stat-meta">Currently staying</div></button>
           <button class="stat stat-link" type="button" data-goto="rooms"><div class="stat-label">Beds available</div><div class="stat-value stat-accent" id="stat-available">0</div><div class="stat-meta">Ready for check-in</div></button>
           <button class="stat stat-link" type="button" data-goto="residents"><div class="stat-label">Payments due</div><div class="stat-value" id="stat-pending-count">0</div><div class="stat-meta" id="stat-outstanding-text">₹0 outstanding</div></button>
           <button class="stat stat-link" type="button" data-goto="residents"><div class="stat-label">Payments received</div><div class="stat-value stat-accent" id="stat-paid-count">0</div><div class="stat-meta" id="stat-paid-text">₹0 received this month</div></button>
         </div>
+        <section class="section" aria-labelledby="guest-listing-title" id="guest-listing-section">
+          <div class="section-head"><div><h2 class="section-title" id="guest-listing-title">Guest website listing</h2><div class="section-subtitle">Choose what guests can see. Your listing is private until you publish it.</div></div></div>
+          <div id="public-hostel-listings"></div>
+        </section>
         <section class="section owner-referral-card" id="owner-referral-card" aria-labelledby="owner-referral-title" hidden>
           <div>
             <p class="eyebrow">Invite another hostel owner</p>
@@ -75,10 +89,20 @@
           </section>
         </div>
         <section class="section" aria-labelledby="activity-title">
-          <div class="section-head"><div><h2 class="section-title" id="activity-title">Recent activity</h2><div class="section-subtitle">Recent check-ins and check-outs</div></div></div>
-          <div class="activity-columns">
-            <section class="activity-column" aria-labelledby="checkin-activity-title"><h3 class="activity-column-head" id="checkin-activity-title">Check-ins</h3><div class="activity-list" id="checkin-activity-list"></div></section>
-            <section class="activity-column" aria-labelledby="checkout-activity-title"><h3 class="activity-column-head" id="checkout-activity-title">Check-outs</h3><div class="activity-list" id="checkout-activity-list"></div></section>
+          <div class="section-head"><div><h2 class="section-title" id="activity-title">Recent activity</h2><div class="section-subtitle">Choose a movement type to view its candidates.</div></div></div>
+          <div class="activity-tabs" role="tablist" aria-label="Recent resident activity">
+            <button type="button" role="tab" data-activity-type="join" aria-controls="activity-panel" aria-selected="true">Check-ins</button>
+            <button type="button" role="tab" data-activity-type="exit" aria-controls="activity-panel" aria-selected="false">Check-outs</button>
+          </div>
+          <div class="activity-panel" id="activity-panel" role="tabpanel" aria-live="polite">
+            <div class="activity-list" id="activity-list"></div>
+            <div class="activity-pagination">
+              <span id="activity-pagination-summary">No activity</span>
+              <div class="activity-pagination-actions">
+                <button class="secondary-button" id="activity-prev" type="button" disabled>Previous</button>
+                <button class="secondary-button" id="activity-next" type="button" disabled>Next</button>
+              </div>
+            </div>
           </div>
         </section>
         <section class="section residents-section" aria-labelledby="residents-title">
@@ -123,6 +147,56 @@
             <div class="broadcast-actions"><span class="field-help" id="whatsapp-broadcast-count">0 opted-in guests</span><button class="primary-button" id="send-whatsapp-broadcast" type="submit" disabled>Send announcement</button></div>
           </form>
           <p class="field-help broadcast-status">Sending requires WhatsApp Cloud API credentials and an approved broadcast template.</p>
+        </section>
+      </section>
+
+      <section class="page-view" id="resident-services-view" hidden>
+        <div class="heading-row"><div><p class="eyebrow">Resident communication</p><h1>Resident services</h1><div class="date">Post daily menus and notices, and respond to resident requests.</div></div><button class="secondary-button" id="refresh-resident-services" type="button">Refresh</button></div>
+        <div class="resident-services-grid">
+          <section class="section">
+            <div class="section-head"><div><h2 class="section-title">Today’s food menu</h2><div class="section-subtitle">Residents see the menu for the selected date.</div></div></div>
+            <form id="resident-menu-form" class="registration-tools">
+              <div class="field"><label for="resident-menu-hostel">Hostel</label><select id="resident-menu-hostel" name="hostel_id" required></select></div>
+              <div class="field"><label for="resident-menu-date">Menu date</label><input id="resident-menu-date" name="service_date" type="date" required></div>
+              <div class="field"><label for="resident-menu-title">Title</label><input id="resident-menu-title" name="title" maxlength="120" value="Today’s menu" required></div>
+              <div class="field"><label for="resident-menu-body">Menu</label><textarea id="resident-menu-body" name="body" maxlength="4000" rows="4" placeholder="Breakfast, lunch, snacks, dinner…" required></textarea></div>
+              <button class="primary-button" type="submit">Publish menu</button>
+            </form>
+          </section>
+          <section class="section">
+            <div class="section-head"><div><h2 class="section-title">Post an announcement</h2><div class="section-subtitle">Share water, maintenance, or hostel updates with residents.</div></div></div>
+            <form id="resident-announcement-form" class="registration-tools">
+              <div class="field"><label for="resident-announcement-hostel">Hostel</label><select id="resident-announcement-hostel" name="hostel_id" required></select></div>
+              <div class="field"><label for="resident-announcement-title">Title</label><input id="resident-announcement-title" name="title" maxlength="120" required></div>
+              <div class="field"><label for="resident-announcement-body">Message</label><textarea id="resident-announcement-body" name="body" maxlength="4000" rows="4" required></textarea></div>
+              <button class="primary-button" type="submit">Publish announcement</button>
+            </form>
+          </section>
+        </div>
+        <section class="section">
+          <div class="section-head"><div><h2 class="section-title">Recent posts</h2><div class="section-subtitle">Remove outdated menus or announcements when they are no longer relevant.</div></div></div>
+          <div class="resident-service-list" id="resident-service-posts"><div class="table-empty">Loading posts…</div></div>
+        </section>
+        <section class="section">
+          <div class="section-head"><div><h2 class="section-title">Resident complaints</h2><div class="section-subtitle">Update status and leave a note that the resident can see.</div></div></div>
+          <div class="resident-service-list" id="resident-complaint-queue"><div class="table-empty">Loading complaints…</div></div>
+        </section>
+        <section class="section">
+          <div class="section-head"><div><h2 class="section-title">Vacate requests</h2><div class="section-subtitle">Approve or decline a resident’s planned vacate date.</div></div></div>
+          <div class="resident-service-list" id="resident-vacate-queue"><div class="table-empty">Loading requests…</div></div>
+        </section>
+      </section>
+
+      <section class="page-view" id="terms-view" hidden>
+        <div class="heading-row"><div><p class="eyebrow">Resident registration</p><h1>Terms and conditions</h1><div class="date">Set the rules applicants must review and accept before submitting a registration request.</div></div></div>
+        <section class="section">
+          <div class="section-head"><div><h2 class="section-title">Hostel rules</h2><div class="section-subtitle">Rules are separate for each hostel and apply to new submissions using that hostel’s registration links.</div></div></div>
+          <form id="hostel-terms-form" class="registration-tools hostel-terms-editor">
+            <div class="field"><label for="hostel-terms-hostel">Hostel</label><select id="hostel-terms-hostel" required></select></div>
+            <div class="field full hostel-terms-field"><label for="hostel-terms-text">Terms and conditions</label><textarea id="hostel-terms-text" rows="16" maxlength="10000" required aria-describedby="hostel-terms-help"></textarea><span class="field-help" id="hostel-terms-help">Edit these rules as needed. Separate each rule with a new line. Saving creates a new version; previous applicant acceptances retain the text they agreed to.</span></div>
+            <div class="field full" id="hostel-terms-status" role="status" aria-live="polite"></div>
+            <button class="primary-button" id="save-hostel-terms" type="submit">Save terms and conditions</button>
+          </form>
         </section>
       </section>
 

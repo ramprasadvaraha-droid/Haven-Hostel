@@ -1,0 +1,15 @@
+{
+  "id": "/resident/",
+  "name": "Haven Hostel Resident Portal",
+  "short_name": "Haven Resident",
+  "description": "View hostel rent, room details, announcements, and resident services.",
+  "start_url": "/resident/",
+  "scope": "/resident/",
+  "display": "standalone",
+  "background_color": "#f5f4ee",
+  "theme_color": "#f5f4ee",
+  "icons": [
+    { "src": "/static/app-icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "/static/app-icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

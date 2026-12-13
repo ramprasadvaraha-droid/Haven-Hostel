@@ -76,6 +76,8 @@
       if (!response.ok) throw new Error(await responseError(response));
       const invitation = await response.json();
       document.querySelector('#hostel-name').textContent = invitation.hostel_name;
+      document.querySelector('#registration-terms-content').textContent = invitation.terms_text;
+      form.querySelector('[name="terms_version"]').value = invitation.terms_version;
       form.hidden = false;
     } catch (error) {
       showMessage(error.message, true);

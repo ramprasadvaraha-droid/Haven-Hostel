@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f4f4ef">
+  <meta name="description" content="Read how Haven Hostel handles information for hostel owners, residents, applicants, and guests.">
+  <link rel="canonical" href="https://havenhostels.arvzen.com/privacy-policy">
   <title>Privacy Policy | Haven Hostel</title>
   <style>
     :root { color-scheme: light; font-family: Arial, sans-serif; color: #233127; background: #f4f4ef; }
@@ -21,7 +23,7 @@
   <main>
     <p><a href="/">Haven Hostel</a></p>
     <h1>Privacy Policy</h1>
-    <p class="updated">Effective date: December 8, 2026</p>
+    <p class="updated">Effective date: December 12, 2026</p>
     <p>
       This policy explains how Haven Hostel handles information when hostel owners,
       staff, residents, applicants, and prospective residents use the Haven Hostel
@@ -33,7 +35,7 @@
     <p>
       Depending on how the service is used, it may handle hostel client names;
       staff account names and credentials; resident and applicant names, phone
-      numbers, emergency-contact details, purpose of stay, workplace or college
+      numbers, email addresses, emergency-contact details, purpose of stay, workplace or college
       address, Aadhaar details,
       uploaded photographs, room and bed assignments, joining and check-out dates,
       payment status and balances, and records of administrative actions. Guest
@@ -50,7 +52,19 @@
       time. The service uses these details to respond to the enquiry and manage a
       related visit or room request. WhatsApp announcements and payment reminders
       are sent only to active residents recorded as having opted in; staff are
-      responsible for recording consent accurately.
+      responsible for recording consent accurately. Resident sign-in codes are
+      sent to the email address saved for that resident by the hostel owner.
+    </p>
+    <p>
+      Residents may sign in to a separate portal using the email address recorded
+      by their hostel and a one-time code sent by email. After successful
+      verification, the portal displays that resident's rent balance, payment
+      history, room assignment, hostel contact information, menus, and
+      announcements. Residents may also submit complaints with optional photos
+      and vacate requests. These requests and their status are shared with the
+      relevant hostel owner. Authentication codes are not stored in readable
+      form. Resident email addresses are encrypted at rest, and the portal's
+      offline shell does not cache resident records.
     </p>
 
     <h2>How information is used and protected</h2>
@@ -64,9 +78,17 @@
       payment balances is stored in the application database and is not
       field-encrypted. For owner account onboarding and recovery, the service
       stores the owner's verified email address in encrypted form and uses it
-      to send verification and password-reset codes. Access to resident records
-      and documents is restricted to authorized staff accounts. Uploaded image
-      metadata is removed during processing.
+      to send verification and password-reset codes. Resident email addresses
+      are also encrypted and used to send portal sign-in codes. Access to resident records
+      and documents is restricted to authorized staff accounts and each
+      resident's own portal account. Complaint and vacate-request notes are
+      encrypted before storage. Uploaded image metadata is removed during
+      processing.
+    </p>
+    <p>
+      Resident complaint photos are encrypted before storage. Resident portal
+      sessions use an HTTP-only cookie and expire; checking out a resident
+      disables access to that account.
     </p>
 
     <h2>Service providers and sharing</h2>
@@ -74,15 +96,17 @@
       The service relies on its hosting and storage providers to run the
       application. When WhatsApp is used, message content and recipient phone
       numbers are processed by Meta's WhatsApp Business Platform to deliver
-      messages and return incoming enquiries. Email service providers may process
-      an account recovery email when that feature is used. Service providers
+      messages and return incoming enquiries. Email service providers process
+      resident sign-in codes and owner account verification or recovery emails.
+      Service providers
       process information under their own privacy terms. Haven Hostel does not
       sell resident or applicant personal information.
     </p>
 
     <h2>Cookies and security records</h2>
     <p>
-      Signed-in staff use an HTTP-only session cookie to remain authenticated.
+      Signed-in staff and residents use separate HTTP-only session cookies to
+      remain authenticated.
       The application also records security and administrative events needed to
       protect accounts and provide an audit history. Audit records are designed
       not to contain passwords, full Aadhaar values, or document contents.
