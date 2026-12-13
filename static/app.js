@@ -36,7 +36,7 @@
     }),
   };
   const optionalResidentDetails = $('#join-optional-details');
-  const state = { user: null, summary: null, rooms: [], residents: [], residentPagination: { limit: 50, offset: 0, total: 0 }, exitedResidents: [], exitedResidentPagination: { limit: 50, offset: 0, total: 0 }, activity: [], activityType: 'join', activityPagination: { limit: 5, offset: 0, total: 0 }, bookings: null, newBookingIds: new Set(), platform: null, roomTypeCharges: [], roomChargeExtraShareCounts: {}, registrations: null, whatsappBroadcastStatus: null, monthlyReportSettings: null, residentServices: null };
+  const state = { user: null, summary: null, rooms: [], residents: [], payments: [], residentPagination: { limit: 50, offset: 0, total: 0 }, exitedResidents: [], exitedResidentPagination: { limit: 50, offset: 0, total: 0 }, activity: [], activityType: 'join', activityPagination: { limit: 5, offset: 0, total: 0 }, bookings: null, newBookingIds: new Set(), platform: null, roomTypeCharges: [], roomChargeExtraShareCounts: {}, registrations: null, whatsappBroadcastStatus: null, monthlyReportSettings: null, residentServices: null };
   let rosterImportRows = [];
   let tesseractScriptPromise;
   let csrfToken = '';
@@ -134,7 +134,7 @@
     });
     const toolsMenu = $('#nav-tools');
     toolsMenu.open = ['qr', 'room-charges', 'whatsapp', 'resident-services', 'terms', 'reports'].includes(destination);
-    const viewLabels = { whatsapp: 'Announcements', 'resident-services': 'Resident services', terms: 'Terms and conditions', reports: 'Monthly reports', registrations: 'Registration', bookings: 'Visit requests', qr: 'Vacancy QR' };
+    const viewLabels = { whatsapp: 'Announcements', 'resident-services': 'Resident services', terms: 'Terms and conditions', reports: 'Monthly reports', registrations: 'Registration', bookings: 'Visit requests', payments: 'Payments received', qr: 'Vacancy QR' };
     $('#crumb-view').textContent = viewLabels[destination] || destination.charAt(0).toUpperCase() + destination.slice(1);
   }
 
@@ -632,6 +632,21 @@
       return '<div class="table-empty">No exited residents match your search.</div>';
     }
     return `<div class="table-scroll"><table><thead><tr><th>Resident</th><th>Hostel / Floor / Room</th><th>Stayed from</th><th>Checked out</th><th>Payment</th><th>Documents</th></tr></thead><tbody>${state.exitedResidents.map(resident => `<tr><td><button class="resident-name-button" type="button" title="View exited resident details" data-resident-details="${escapeHTML(resident.id)}">${escapeHTML(resident.name)}</button><div class="resident-contact">${escapeHTML(resident.mobile)}${resident.aadhaar_last4 ? ` · Aadhaar ending ${escapeHTML(resident.aadhaar_last4)}` : ''}</div></td><td><span class="room-pill">${escapeHTML(resident.room)} · Bed ${resident.bed_number}</span><div class="resident-contact">${escapeHTML(resident.hostel_name)} · ${floorLabel(resident.floor_number)}</div></td><td>${escapeHTML(formatDate(resident.joining_date))}</td><td>${resident.checked_out_at ? escapeHTML(formatDate(resident.checked_out_at.slice(0, 10))) : '—'}</td><td>${resident.payment_status === 'unpaid' ? `<span class="payment-unpaid">${escapeHTML(formatCurrency(resident.amount_due_paise))} due</span>` : '<span class="payment-paid">Paid</span>'}</td><td>${residentDocuments(resident)}</td></tr>`).join('')}</tbody></table></div>`;
+  }
+
+  function renderPaymentHistory() {
+    const container = $('#payment-history-table');
+    if (!state.payments.length) {
+      container.innerHTML = '<div class="table-empty">No payments have been recorded yet.</div>';
+      return;
+    }
+
+    container.innerHTML = `<div class="table-scroll"><table><thead><tr><th>Resident</th><th>Payment date</th><th>Room</th><th>Amount</th><th>Hostel</th></tr></thead><tbody>${state.payments.map(payment => {
+      const residentName = payment.resident_id
+        ? `<button class="resident-name-button" type="button" title="View full resident profile" data-resident-details="${escapeHTML(payment.resident_id)}">${escapeHTML(payment.name)}</button>`
+        : `<span class="resident-name">${escapeHTML(payment.name)}</span><div class="resident-contact">Profile no longer available</div>`;
+      return `<tr><td>${residentName}</td><td>${escapeHTML(formatDate(payment.payment_date))}</td><td><span class="room-pill">${escapeHTML(payment.room)} · Bed ${payment.bed_number}</span></td><td>${escapeHTML(formatCurrency(payment.amount_paise))}</td><td>${escapeHTML(payment.hostel_name)}</td></tr>`;
+    }).join('')}</tbody></table></div>`;
   }
 
   function renderExitedResidents() {
@@ -1367,6 +1382,7 @@
     state.roomTypeCharges = dashboard.room_type_charges || [];
     state.rooms = dashboard.rooms;
     state.residents = dashboard.residents;
+    state.payments = dashboard.payments || [];
     state.residentPagination = dashboard.resident_pagination;
     state.activity = dashboard.activity;
     state.activityPagination = dashboard.activity_pagination;
@@ -1374,6 +1390,7 @@
     showDashboard(dashboard.user);
     if (!dashboard.summary.subscription?.active) {
       renderOverviewInsights();
+      renderPaymentHistory();
       return;
     }
     const bookings = await apiRequest('/api/bookings');
@@ -1393,6 +1410,7 @@
     showDashboard(dashboard.user);
     renderRooms();
     renderResidents();
+    renderPaymentHistory();
     renderRosterImport();
     renderWhatsAppBroadcast();
     renderActivity();

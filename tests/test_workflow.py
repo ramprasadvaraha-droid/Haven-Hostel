@@ -759,10 +759,12 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
     assert 'rel="canonical" href="https://havenhostels.arvzen.com/"' in response.text
     assert 'name="description"' in response.text
     assert 'href="/static/app.css?v=20261213-hostel-terms-editor"' in response.text
-    assert 'src="/static/app.js?v=20261213-hostel-terms-editor"' in response.text
+    assert 'src="/static/app.js?v=20261213-payment-history"' in response.text
     assert 'id="landing-screen"' in response.text
     assert 'id="hostel-app"' in response.text
     assert 'id="platform-app"' in response.text
+    assert 'data-view="payments"' in response.text
+    assert 'id="payments-view"' in response.text
     assert 'id="join-modal"' in response.text
     for password_rule in ("length", "uppercase", "lowercase", "number", "special"):
         assert f'data-password-rule="{password_rule}"' in response.text
@@ -1607,10 +1609,22 @@ def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tm
 
     paid = client.post(f"/api/residents/{resident['id']}/payment", headers=headers)
     assert paid.status_code == 200
-    paid_summary = client.get("/api/dashboard").json()["summary"]
+    paid_dashboard = client.get("/api/dashboard").json()
+    paid_summary = paid_dashboard["summary"]
     assert paid_summary["outstanding_paise"] == 0
     assert paid_summary["paid_count"] == 1
     assert paid_summary["received_this_month_paise"] == 125050
+    assert paid_dashboard["payments"] == [
+        {
+            "resident_id": resident["id"],
+            "name": "Asha Resident",
+            "payment_date": date.today().isoformat(),
+            "room": "101",
+            "bed_number": 2,
+            "amount_paise": 125050,
+            "hostel_name": "Test Hostel",
+        }
+    ]
 
     checkout = client.delete(f"/api/residents/{resident['id']}", headers=headers)
     assert checkout.status_code == 200

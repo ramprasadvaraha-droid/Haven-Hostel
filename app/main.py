@@ -2898,6 +2898,7 @@ def dashboard(
             "room_type_charges": [],
             "rooms": [],
             "residents": [],
+            "payments": [],
             "activity": [],
             "activity_pagination": {
                 "type": activity_type,
@@ -2925,6 +2926,14 @@ def dashboard(
             "AND account_entry.effective_date >= ? AND account_entry.effective_date < ?",
             (staff["owner_id"], month_start.isoformat(), next_month_start.isoformat()),
         ).fetchone()
+        payment_rows = connection.execute(
+            "SELECT entry.resident_id, entry.resident_name_ciphertext, entry.effective_date, "
+            "entry.room_number, entry.bed_number, entry.amount_paise, hostel.name AS hostel_name "
+            "FROM resident_account_entries entry JOIN hostels hostel ON hostel.id = entry.hostel_id "
+            "WHERE hostel.owner_id = ? AND entry.entry_type = 'payment' "
+            "ORDER BY entry.effective_date DESC, entry.created_at DESC LIMIT 100",
+            (staff["owner_id"],),
+        ).fetchall()
         occupancy_rows = connection.execute(
             "SELECT resident.room_id, MIN(hostel.id) AS hostel_id, COUNT(*) AS occupied_count, "
             "SUM(1 << (resident.bed_number - 1)) AS occupied_bed_mask, "
@@ -3166,6 +3175,18 @@ def dashboard(
                 "time": row["created_at"],
             }
         )
+    payments = [
+        {
+            "resident_id": row["resident_id"],
+            "name": decrypt_text(row["resident_name_ciphertext"]),
+            "payment_date": row["effective_date"],
+            "room": row["room_number"],
+            "bed_number": row["bed_number"],
+            "amount_paise": row["amount_paise"],
+            "hostel_name": row["hostel_name"],
+        }
+        for row in payment_rows
+    ]
     capacity = sum(room["share_count"] for room in rooms)
     return {
         "user": {
@@ -3193,6 +3214,7 @@ def dashboard(
         "room_type_charges": [dict(row) for row in room_type_charge_rows],
         "rooms": rooms,
         "residents": resident_data,
+        "payments": payments,
         "activity": activity,
         "activity_pagination": {
             "type": activity_type,
