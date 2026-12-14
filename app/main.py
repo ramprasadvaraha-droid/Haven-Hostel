@@ -7880,10 +7880,26 @@ async def submit_join_registration(
     now = datetime.now(timezone.utc).isoformat()
     stored_documents: dict[str, tuple[str, str]] = {}
     try:
-        for kind, image in (("person_photo", person_image), ("aadhaar_photo", aadhaar_image)):
-            if image:
-                contents, media_type = image
-                stored_documents[kind] = (save_encrypted_document(contents), media_type)
+        documents_to_store = (
+            ("person_photo", person_image),
+            ("aadhaar_photo", aadhaar_image),
+        )
+        save_results = await asyncio.gather(
+            *(
+                asyncio.to_thread(save_encrypted_document, contents)
+                for _, (contents, _) in documents_to_store
+            ),
+            return_exceptions=True,
+        )
+        save_failure = None
+        for (kind, (_, media_type)), result in zip(documents_to_store, save_results):
+            if isinstance(result, BaseException):
+                if save_failure is None:
+                    save_failure = result
+            else:
+                stored_documents[kind] = (result, media_type)
+        if save_failure is not None:
+            raise save_failure
         with database.transaction() as connection:
             updated = connection.execute(
                 "UPDATE registration_invites SET used_at = ? WHERE id = ? AND token_hash = ? "

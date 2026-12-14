@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sqlite3
+from threading import Barrier
 import zipfile
 import asyncio
 from contextlib import nullcontext
@@ -2769,6 +2770,14 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     pdf_registration_files = dict(registration_files)
     aadhaar_pdf = b"%PDF-1.4\n% Haven Hostel test document\n"
     pdf_registration_files["aadhaar_photo"] = ("aadhaar.pdf", aadhaar_pdf, "application/pdf")
+    save_barrier = Barrier(2)
+    original_save_document = main_module.save_encrypted_document
+
+    def save_document_concurrently(contents: bytes) -> str:
+        save_barrier.wait(timeout=5)
+        return original_save_document(contents)
+
+    monkeypatch.setattr(main_module, "save_encrypted_document", save_document_concurrently)
     submitted = client.post(
         f"/api/join/{token}",
         data={
