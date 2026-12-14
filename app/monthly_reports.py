@@ -145,6 +145,8 @@ def build_annual_workbook(
             )
             payments = sum(
                 entry["amount_paise"] for entry in in_month if entry["entry_type"] == "payment"
+            ) - sum(
+                entry["amount_paise"] for entry in in_month if entry["entry_type"] == "refund"
             )
             adjustments = sum(
                 entry["balance_delta_paise"]

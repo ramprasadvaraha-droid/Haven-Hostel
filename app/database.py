@@ -129,6 +129,16 @@ CREATE TABLE IF NOT EXISTS hostels (
     created_by TEXT NOT NULL REFERENCES staff(id),
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hostel_photos (
+    id TEXT PRIMARY KEY,
+    hostel_id TEXT NOT NULL REFERENCES hostels(id) ON DELETE CASCADE,
+    encrypted_path TEXT NOT NULL UNIQUE,
+    media_type TEXT NOT NULL CHECK (media_type IN ('image/jpeg', 'image/png', 'image/webp')),
+    size_bytes INTEGER NOT NULL CHECK (size_bytes BETWEEN 1 AND 10485760),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS hostel_photos_order
+ON hostel_photos(hostel_id, created_at, id);
 CREATE TABLE IF NOT EXISTS floors (
     id TEXT PRIMARY KEY,
     hostel_id TEXT NOT NULL REFERENCES hostels(id) ON DELETE CASCADE,
@@ -163,6 +173,8 @@ CREATE TABLE IF NOT EXISTS residents (
     mobile_ciphertext TEXT NOT NULL,
     resident_email_ciphertext TEXT,
     resident_email_hash TEXT,
+    contact_email_ciphertext TEXT,
+    family_member_name_ciphertext TEXT,
     emergency_contact_ciphertext TEXT,
     emergency_contact_relationship_ciphertext TEXT,
     aadhaar_ciphertext TEXT,
@@ -175,6 +187,8 @@ CREATE TABLE IF NOT EXISTS residents (
     payment_status TEXT NOT NULL CHECK (payment_status IN ('paid', 'unpaid')),
     amount_due_paise INTEGER NOT NULL DEFAULT 0 CHECK (amount_due_paise >= 0),
     monthly_rent_paise INTEGER CHECK (monthly_rent_paise IS NULL OR monthly_rent_paise >= 0),
+    advance_amount_paise INTEGER NOT NULL DEFAULT 0 CHECK (advance_amount_paise >= 0),
+    refundable_amount_paise INTEGER NOT NULL DEFAULT 0 CHECK (refundable_amount_paise >= 0),
     next_rent_charge_date TEXT,
     planned_checkout_date TEXT,
     aadhaar_last4_only INTEGER NOT NULL DEFAULT 0 CHECK (aadhaar_last4_only IN (0, 1)),
@@ -194,7 +208,7 @@ CREATE TABLE IF NOT EXISTS resident_account_entries (
     resident_ref TEXT NOT NULL,
     resident_id TEXT REFERENCES residents(id) ON DELETE SET NULL,
     hostel_id TEXT NOT NULL REFERENCES hostels(id) ON DELETE CASCADE,
-    entry_type TEXT NOT NULL CHECK (entry_type IN ('charge', 'payment', 'adjustment', 'opening_balance')),
+    entry_type TEXT NOT NULL CHECK (entry_type IN ('charge', 'payment', 'refund', 'adjustment', 'opening_balance')),
     amount_paise INTEGER NOT NULL CHECK (amount_paise >= 0),
     balance_delta_paise INTEGER NOT NULL,
     effective_date TEXT NOT NULL,
@@ -348,6 +362,8 @@ CREATE TABLE IF NOT EXISTS registration_applications (
     hostel_id TEXT NOT NULL REFERENCES hostels(id),
     name_ciphertext TEXT NOT NULL,
     mobile_ciphertext TEXT NOT NULL,
+    contact_email_ciphertext TEXT,
+    family_member_name_ciphertext TEXT,
     emergency_contact_ciphertext TEXT,
     emergency_contact_relationship_ciphertext TEXT,
     aadhaar_ciphertext TEXT,
@@ -1216,6 +1232,70 @@ def initialize_database() -> None:
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (35, ?) ON CONFLICT DO NOTHING",
                     (now,),
                 )
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 36"
+            ).fetchone():
+                connection.execute(
+                    "ALTER TABLE residents ADD COLUMN IF NOT EXISTS advance_amount_paise "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK (advance_amount_paise >= 0)"
+                )
+                connection.execute(
+                    "ALTER TABLE residents ADD COLUMN IF NOT EXISTS refundable_amount_paise "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK (refundable_amount_paise >= 0)"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (36, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 37"
+            ).fetchone():
+                for table in ("residents", "registration_applications"):
+                    connection.execute(
+                        f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS contact_email_ciphertext TEXT"
+                    )
+                    connection.execute(
+                        f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS family_member_name_ciphertext TEXT"
+                    )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (37, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 38"
+            ).fetchone():
+                connection.execute(
+                    "ALTER TABLE resident_account_entries "
+                    "DROP CONSTRAINT IF EXISTS resident_account_entries_entry_type_check"
+                )
+                connection.execute(
+                    "ALTER TABLE resident_account_entries ADD CONSTRAINT "
+                    "resident_account_entries_entry_type_check "
+                    "CHECK (entry_type IN ('charge', 'payment', 'refund', 'adjustment', 'opening_balance'))"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (38, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 39"
+            ).fetchone():
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS hostel_photos ("
+                    "id TEXT PRIMARY KEY, hostel_id TEXT NOT NULL REFERENCES hostels(id) ON DELETE CASCADE, "
+                    "encrypted_path TEXT NOT NULL UNIQUE, "
+                    "media_type TEXT NOT NULL CHECK (media_type IN ('image/jpeg', 'image/png', 'image/webp')), "
+                    "size_bytes INTEGER NOT NULL CHECK (size_bytes BETWEEN 1 AND 10485760), "
+                    "created_at TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS hostel_photos_order "
+                    "ON hostel_photos(hostel_id, created_at, id)"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (39, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
         return
     with read_connection() as connection:
         existing_tables = {
@@ -2017,6 +2097,104 @@ def initialize_database() -> None:
                     connection.execute("ALTER TABLE registration_applications ADD COLUMN terms_accepted_text TEXT")
                 connection.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (35, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 36"
+            ).fetchone():
+                resident_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(residents)").fetchall()
+                }
+                for column in ("advance_amount_paise", "refundable_amount_paise"):
+                    if column not in resident_columns:
+                        connection.execute(
+                            f"ALTER TABLE residents ADD COLUMN {column} "
+                            f"INTEGER NOT NULL DEFAULT 0 CHECK ({column} >= 0)"
+                        )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (36, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 37"
+            ).fetchone():
+                for table in ("residents", "registration_applications"):
+                    columns = {
+                        row[1] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+                    }
+                    for column in ("contact_email_ciphertext", "family_member_name_ciphertext"):
+                        if column not in columns:
+                            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (37, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 38"
+            ).fetchone():
+                connection.execute(
+                    "CREATE TABLE resident_account_entries_v38 ("
+                    "id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE, "
+                    "resident_ref TEXT NOT NULL, resident_id TEXT REFERENCES residents(id) ON DELETE SET NULL, "
+                    "hostel_id TEXT NOT NULL REFERENCES hostels(id) ON DELETE CASCADE, "
+                    "entry_type TEXT NOT NULL CHECK (entry_type IN "
+                    "('charge', 'payment', 'refund', 'adjustment', 'opening_balance')), "
+                    "amount_paise INTEGER NOT NULL CHECK (amount_paise >= 0), "
+                    "balance_delta_paise INTEGER NOT NULL, effective_date TEXT NOT NULL, "
+                    "billing_period TEXT NOT NULL, resident_name_ciphertext TEXT NOT NULL, "
+                    "resident_mobile_ciphertext TEXT NOT NULL, floor_number INTEGER NOT NULL, "
+                    "room_number TEXT NOT NULL, bed_number INTEGER NOT NULL, payment_due_date TEXT NOT NULL, "
+                    "description TEXT NOT NULL, created_by TEXT REFERENCES staff(id) ON DELETE SET NULL, "
+                    "created_at TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "INSERT INTO resident_account_entries_v38 "
+                    "(id, idempotency_key, resident_ref, resident_id, hostel_id, entry_type, amount_paise, "
+                    "balance_delta_paise, effective_date, billing_period, resident_name_ciphertext, "
+                    "resident_mobile_ciphertext, floor_number, room_number, bed_number, payment_due_date, "
+                    "description, created_by, created_at) "
+                    "SELECT id, idempotency_key, resident_ref, resident_id, hostel_id, entry_type, amount_paise, "
+                    "balance_delta_paise, effective_date, billing_period, resident_name_ciphertext, "
+                    "resident_mobile_ciphertext, floor_number, room_number, bed_number, payment_due_date, "
+                    "description, created_by, created_at FROM resident_account_entries"
+                )
+                connection.execute("DROP TABLE resident_account_entries")
+                connection.execute(
+                    "ALTER TABLE resident_account_entries_v38 RENAME TO resident_account_entries"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS resident_account_hostel_date "
+                    "ON resident_account_entries(hostel_id, effective_date, resident_ref)"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS resident_account_resident_date "
+                    "ON resident_account_entries(resident_ref, effective_date)"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS resident_account_created_at "
+                    "ON resident_account_entries(created_at)"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (38, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 39"
+            ).fetchone():
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS hostel_photos ("
+                    "id TEXT PRIMARY KEY, hostel_id TEXT NOT NULL REFERENCES hostels(id) ON DELETE CASCADE, "
+                    "encrypted_path TEXT NOT NULL UNIQUE, "
+                    "media_type TEXT NOT NULL CHECK (media_type IN ('image/jpeg', 'image/png', 'image/webp')), "
+                    "size_bytes INTEGER NOT NULL CHECK (size_bytes BETWEEN 1 AND 10485760), "
+                    "created_at TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS hostel_photos_order "
+                    "ON hostel_photos(hostel_id, created_at, id)"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (39, ?)",
                     (datetime.now(timezone.utc).isoformat(),),
                 )
             connection.execute(

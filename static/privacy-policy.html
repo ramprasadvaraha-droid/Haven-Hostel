@@ -39,21 +39,23 @@
       address, Aadhaar details,
       uploaded photographs, room and bed assignments, joining and check-out dates,
       payment status and balances, and records of administrative actions. Guest
-      applications require an emergency contact and relationship, Aadhaar number
-      and photo, purpose of stay, workplace or college address, and applicant
-      photo. WhatsApp announcement consent remains voluntary and separate from
-      registration consent. Staff account passwords are stored as one-way hashes
-      rather than readable passwords.
+      applications may include a guest email and require a family member's name,
+      relationship, and contact number, Aadhaar number and document, purpose of
+      stay, workplace or college address, and applicant photo. Aadhaar documents
+      may be uploaded as PDF or image files. WhatsApp announcement consent remains voluntary and separate from
+      registration consent.
+      Staff account passwords are stored as one-way hashes rather than readable
+      passwords.
     </p>
     <p>
       For WhatsApp vacancy enquiries, the service receives the sender's phone
       number and message content from WhatsApp. If provided in the conversation,
       this can include a name, room-sharing preference, budget, or requested visit
       time. The service uses these details to respond to the enquiry and manage a
-      related visit or room request. WhatsApp announcements and payment reminders
-      are sent only to active residents recorded as having opted in; staff are
-      responsible for recording consent accurately. Resident sign-in codes are
-      sent to the email address saved for that resident by the hostel owner.
+      related visit or room request. WhatsApp announcements and payment reminders are sent through Meta's WhatsApp Business Platform. Announcements and reminders are sent only to active
+      residents recorded as having opted in; staff are responsible for recording
+      consent accurately. Resident sign-in codes are sent to the email address
+      saved for that resident by the hostel owner.
     </p>
     <p>
       Residents may sign in to a separate portal using the email address recorded
@@ -73,7 +75,8 @@
       visit enquiries, manage payments, send opted-in WhatsApp communications,
       secure accounts, classify client accounts by sign-in recency, and maintain
       administrative records. Selected identifiers,
-      including hostel client names, and uploaded images are encrypted before
+      including hostel client names, guest contact emails, family-member details,
+      and uploaded documents are encrypted before
       storage. Operational information such as room assignments, dates, and
       payment balances is stored in the application database and is not
       field-encrypted. For owner account onboarding and recovery, the service
@@ -121,8 +124,9 @@
       monthly financial-report snapshots containing a resident's encrypted name,
       mobile number, room and bed details, and account entries are retained for
       up to 12 months from creation, including after checkout, and then deleted.
-      Aadhaar numbers, emergency-contact details, and photos are not included in
-      these snapshots. Encrypted backups may retain older copies until those
+      guest contact emails, Aadhaar numbers, family-member and emergency-contact
+      details, and photos/documents are not included in these snapshots. Only the
+      hostel owner can download uploaded documents. Encrypted backups may retain older copies until those
       backups expire or are replaced.
     </p>
 

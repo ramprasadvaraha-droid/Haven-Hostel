@@ -62,6 +62,15 @@ from app.retention import purge_expired_records
 
 
 IMAGE_FORMATS = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}
+MAX_HOSTEL_PHOTOS = 10
+MAX_HOSTEL_PHOTO_TOTAL_BYTES = 100 * 1024 * 1024
+FAMILY_RELATIONSHIPS = frozenset({"Parent", "Spouse", "Sibling", "Guardian", "Relative", "Friend", "Other"})
+DOCUMENT_EXTENSIONS = {
+    "application/pdf": "pdf",
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+}
 REGISTRATION_TERMS_VERSION = "hostel-rules-v1"
 DEFAULT_REGISTRATION_TERMS = """JUST FEEL LIKE HOME
 
@@ -207,6 +216,22 @@ def _normalize_owner_email(email: str) -> str:
     ):
         raise ValueError("Enter a valid email address.")
     return normalized.casefold()
+
+
+def _normalize_optional_email(email: str) -> str:
+    email = email.strip()
+    if not email:
+        return ""
+    try:
+        return _normalize_owner_email(email)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+def document_download_filename(kind: str, media_type: str) -> str:
+    label = "person-photo" if kind == "person_photo" else "aadhaar-document"
+    extension = DOCUMENT_EXTENSIONS.get(media_type, "bin")
+    return f"{label}.{extension}"
 
 
 class OwnerEmailVerificationRequest(BaseModel):
@@ -383,6 +408,10 @@ class RoomNumberUpdateRequest(BaseModel):
     room_number: str = Field(min_length=1, max_length=20, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
+class RoomBedCountUpdateRequest(BaseModel):
+    share_count: int = Field(ge=1, le=20)
+
+
 class CopyFloorRoomLayoutRequest(BaseModel):
     source_floor_id: str = Field(min_length=1, max_length=64)
 
@@ -445,6 +474,8 @@ class RegistrationApprovalRequest(BaseModel):
     payment_status: Literal["paid", "unpaid"]
     amount_due: Decimal = Field(default=Decimal("0"), ge=0, le=1000000)
     monthly_rent: Decimal | None = Field(default=None, ge=0, le=1000000)
+    advance_amount: Decimal = Field(default=Decimal("0"), ge=0, le=1000000)
+    refundable_amount: Decimal = Field(default=Decimal("0"), ge=0, le=1000000)
 
 
 class WhatsAppConsentRequest(BaseModel):
@@ -484,6 +515,8 @@ class ResidentProfileRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     email: str = Field(default="", max_length=254)
+    contact_email: str = Field(default="", max_length=254)
+    family_member_name: str = Field(default="", max_length=80)
     emergency_contact: str = Field(max_length=20)
     emergency_contact_relationship: str = Field(max_length=80)
     aadhaar: str | None = Field(default=None, max_length=14)
@@ -496,11 +529,23 @@ class ResidentProfileRequest(BaseModel):
     def validate_resident_email(cls, email: str) -> str:
         return _normalize_owner_email(email) if email.strip() else ""
 
+    @field_validator("contact_email")
+    @classmethod
+    def validate_contact_email(cls, email: str) -> str:
+        return _normalize_owner_email(email) if email.strip() else ""
+
 
 class ResidentPlannedCheckoutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     planned_checkout_date: date | None = None
+
+
+class ResidentCheckoutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    refund_amount: Decimal = Field(ge=0, le=1000000, max_digits=9, decimal_places=2)
+    settlement_confirmed: Literal[True]
 
 
 class MonthlyReportSettingsRequest(BaseModel):
@@ -586,7 +631,7 @@ async def security_headers(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(self)"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' "
         "https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/ "
@@ -2586,6 +2631,16 @@ def amount_to_paise(value: str) -> int:
     return int(amount * 100)
 
 
+def nonnegative_amount_to_paise(value: str, field_name: str) -> int:
+    try:
+        amount = Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError) as error:
+        raise HTTPException(status_code=422, detail=f"Enter a valid {field_name}.") from error
+    if not amount.is_finite() or amount < 0 or amount > Decimal("1000000"):
+        raise HTTPException(status_code=422, detail=f"Enter a valid {field_name}.")
+    return int(amount * 100)
+
+
 def rent_to_paise(value: str) -> int:
     try:
         amount = Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -2599,7 +2654,7 @@ def rent_to_paise(value: str) -> int:
 def _record_resident_account_entry(
     connection,
     resident_id: str,
-    entry_type: Literal["charge", "payment", "adjustment", "opening_balance"],
+    entry_type: Literal["charge", "payment", "refund", "adjustment", "opening_balance"],
     amount_paise: int,
     balance_delta_paise: int,
     effective_date: date,
@@ -2682,7 +2737,7 @@ async def read_optional_image(upload: UploadFile | None, label: str) -> tuple[by
         raise HTTPException(status_code=422, detail=f"{label} must be a JPEG, PNG, or WebP image.")
     contents = await upload.read(config.MAX_DOCUMENT_BYTES + 1)
     if not contents or len(contents) > config.MAX_DOCUMENT_BYTES:
-        raise HTTPException(status_code=413, detail=f"{label} must be 5 MB or smaller.")
+        raise HTTPException(status_code=413, detail=f"{label} must be 10 MB or smaller.")
     try:
         with Image.open(BytesIO(contents)) as image:
             if image.format != expected_format:
@@ -2717,8 +2772,26 @@ async def read_optional_image(upload: UploadFile | None, label: str) -> tuple[by
             detail=f"{label} is not a valid {media_type.split('/')[-1].upper()} image.",
         ) from error
     if len(contents) > config.MAX_DOCUMENT_BYTES:
-        raise HTTPException(status_code=413, detail=f"{label} must be 5 MB or smaller.")
+        raise HTTPException(status_code=413, detail=f"{label} must be 10 MB or smaller.")
     return contents, media_type
+
+
+async def read_optional_aadhaar_document(
+    upload: UploadFile | None, label: str
+) -> tuple[bytes, str] | None:
+    if not upload or not upload.filename or (upload.content_type or "").lower() != "application/pdf":
+        return await read_optional_image(upload, label)
+    if not document_storage_ready():
+        raise HTTPException(
+            status_code=503,
+            detail="Secure document storage is not configured. Contact the administrator.",
+        )
+    contents = await upload.read(config.MAX_DOCUMENT_BYTES + 1)
+    if not contents or len(contents) > config.MAX_DOCUMENT_BYTES:
+        raise HTTPException(status_code=413, detail=f"{label} must be 10 MB or smaller.")
+    if b"%PDF-" not in contents[:1024]:
+        raise HTTPException(status_code=422, detail=f"{label} is not a valid PDF document.")
+    return contents, "application/pdf"
 
 
 async def read_required_image(upload: UploadFile, label: str) -> tuple[bytes, str]:
@@ -2734,6 +2807,12 @@ def serialize_resident(row: sqlite3.Row, documents: list[dict[str, str]]) -> dic
         "id": row["id"],
         "name": decrypt_text(row["name_ciphertext"]),
         "mobile": decrypt_text(row["mobile_ciphertext"]),
+        "contact_email": decrypt_text(row["contact_email_ciphertext"])
+        if row["contact_email_ciphertext"]
+        else "",
+        "family_member_name": decrypt_text(row["family_member_name_ciphertext"])
+        if row["family_member_name_ciphertext"]
+        else "",
         "emergency_contact": decrypt_text(row["emergency_contact_ciphertext"])
         if row["emergency_contact_ciphertext"]
         else "",
@@ -2761,6 +2840,8 @@ def serialize_resident(row: sqlite3.Row, documents: list[dict[str, str]]) -> dic
         "monthly_rent_paise": row["monthly_rent_paise"]
         if row["monthly_rent_paise"] is not None
         else row["room_monthly_rent_paise"],
+        "advance_amount_paise": row["advance_amount_paise"],
+        "refundable_amount_paise": row["refundable_amount_paise"],
         "whatsapp_opt_in": bool(row["whatsapp_opt_in"]),
         "terms_accepted_at": row["terms_accepted_at"],
         "checked_out_at": row["checked_out_at"],
@@ -2838,7 +2919,7 @@ def _resident_page(
     if rows:
         placeholders = ", ".join("?" for _ in rows)
         document_rows = connection.execute(
-            "SELECT id, resident_id, kind FROM documents "
+            "SELECT id, resident_id, kind, media_type FROM documents "
             f"WHERE resident_id IN ({placeholders}) "
             "ORDER BY CASE kind WHEN 'person_photo' THEN 0 ELSE 1 END",
             tuple(row["id"] for row in rows),
@@ -2847,6 +2928,7 @@ def _resident_page(
             documents_by_resident.setdefault(document["resident_id"], []).append(
                 {
                     "kind": document["kind"],
+                    "media_type": document["media_type"],
                     "url": f"/api/documents/{document['id']}",
                     "preview_url": f"/api/documents/{document['id']}?inline=true",
                 }
@@ -2919,18 +3001,20 @@ def dashboard(
         month_start = today.replace(day=1)
         next_month_start = add_one_month(month_start)
         payment_totals = connection.execute(
-            "SELECT COALESCE(SUM(account_entry.amount_paise), 0) AS received_this_month_paise "
+            "SELECT COALESCE(SUM(CASE WHEN account_entry.entry_type = 'payment' "
+            "THEN account_entry.amount_paise ELSE -account_entry.amount_paise END), 0) "
+            "AS received_this_month_paise "
             "FROM resident_account_entries account_entry "
             "JOIN hostels hostel ON hostel.id = account_entry.hostel_id "
-            "WHERE hostel.owner_id = ? AND account_entry.entry_type = 'payment' "
+            "WHERE hostel.owner_id = ? AND account_entry.entry_type IN ('payment', 'refund') "
             "AND account_entry.effective_date >= ? AND account_entry.effective_date < ?",
             (staff["owner_id"], month_start.isoformat(), next_month_start.isoformat()),
         ).fetchone()
         payment_rows = connection.execute(
-            "SELECT entry.resident_id, entry.resident_name_ciphertext, entry.effective_date, "
+            "SELECT entry.resident_id, entry.resident_name_ciphertext, entry.effective_date, entry.entry_type, "
             "entry.room_number, entry.bed_number, entry.amount_paise, hostel.name AS hostel_name "
             "FROM resident_account_entries entry JOIN hostels hostel ON hostel.id = entry.hostel_id "
-            "WHERE hostel.owner_id = ? AND entry.entry_type = 'payment' "
+            "WHERE hostel.owner_id = ? AND entry.entry_type IN ('payment', 'refund') "
             "ORDER BY entry.effective_date DESC, entry.created_at DESC LIMIT 100",
             (staff["owner_id"],),
         ).fetchall()
@@ -3180,9 +3264,10 @@ def dashboard(
             "resident_id": row["resident_id"],
             "name": decrypt_text(row["resident_name_ciphertext"]),
             "payment_date": row["effective_date"],
+            "entry_type": row["entry_type"],
             "room": row["room_number"],
             "bed_number": row["bed_number"],
-            "amount_paise": row["amount_paise"],
+            "amount_paise": row["amount_paise"] if row["entry_type"] == "payment" else -row["amount_paise"],
             "hostel_name": row["hostel_name"],
         }
         for row in payment_rows
@@ -3274,7 +3359,7 @@ def list_checked_out_residents(
         if rows:
             placeholders = ", ".join("?" for _ in rows)
             document_rows = connection.execute(
-                "SELECT id, resident_id, kind FROM documents "
+                "SELECT id, resident_id, kind, media_type FROM documents "
                 f"WHERE resident_id IN ({placeholders}) "
                 "ORDER BY CASE kind WHEN 'person_photo' THEN 0 ELSE 1 END",
                 tuple(row["id"] for row in rows),
@@ -3283,6 +3368,7 @@ def list_checked_out_residents(
                 documents_by_resident.setdefault(document["resident_id"], []).append(
                     {
                         "kind": document["kind"],
+                        "media_type": document["media_type"],
                         "url": f"/api/documents/{document['id']}",
                         "preview_url": f"/api/documents/{document['id']}?inline=true",
                     }
@@ -3335,10 +3421,16 @@ def resident_details(
         if not row:
             raise HTTPException(status_code=404, detail="Resident not found.")
         document_rows = connection.execute(
-            "SELECT id, kind FROM documents WHERE resident_id = ? "
+            "SELECT id, kind, media_type FROM documents WHERE resident_id = ? "
             "ORDER BY CASE kind WHEN 'person_photo' THEN 0 ELSE 1 END",
             (resident_id,),
         ).fetchall()
+        account_totals = connection.execute(
+            "SELECT COALESCE(SUM(CASE WHEN entry_type = 'payment' THEN amount_paise "
+            "WHEN entry_type = 'refund' THEN -amount_paise ELSE 0 END), 0) AS net_received_paise "
+            "FROM resident_account_entries WHERE resident_ref = ?",
+            (resident_id,),
+        ).fetchone()
         database.write_audit(
             connection,
             staff["id"],
@@ -3351,6 +3443,7 @@ def resident_details(
     documents = [
         {
             "kind": document["kind"],
+            "media_type": document["media_type"],
             "url": f"/api/documents/{document['id']}",
             "preview_url": f"/api/documents/{document['id']}?inline=true",
         }
@@ -3363,6 +3456,7 @@ def resident_details(
         if row["aadhaar_ciphertext"] and not row["aadhaar_last4_only"]
         else ""
     )
+    details["net_received_paise"] = max(0, int(account_totals["net_received_paise"]))
     return details
 
 
@@ -3374,10 +3468,13 @@ def update_resident_profile(
 ) -> dict[str, bool]:
     emergency_contact = payload.emergency_contact.strip()
     emergency_contact_relationship = payload.emergency_contact_relationship.strip()
-    if bool(emergency_contact) != bool(emergency_contact_relationship):
+    family_member_name = payload.family_member_name.strip()
+    if bool(emergency_contact) != bool(emergency_contact_relationship) or (
+        family_member_name and not emergency_contact
+    ):
         raise HTTPException(
             status_code=422,
-            detail="Enter both the emergency contact number and relationship, or leave both blank.",
+            detail="Enter the family member contact number and relationship together; a name is optional.",
         )
     normalized_emergency_contact = _normalize_phone(emergency_contact) if emergency_contact else ""
     purpose_of_stay = _validated_purpose_of_stay(
@@ -3402,6 +3499,14 @@ def update_resident_profile(
         "purpose_of_stay",
         "office_address",
     ]
+    if "family_member_name" in payload.model_fields_set:
+        updates["family_member_name_ciphertext"] = encrypt_text(family_member_name) if family_member_name else None
+        updated_fields.append("family_member_name")
+    if "contact_email" in payload.model_fields_set:
+        updates["contact_email_ciphertext"] = (
+            encrypt_text(payload.contact_email) if payload.contact_email else None
+        )
+        updated_fields.append("contact_email")
     resident_email_hash = None
     if "email" in payload.model_fields_set:
         resident_email = payload.email.strip()
@@ -3684,6 +3789,15 @@ def delete_platform_owner(
                 "SELECT photo.encrypted_path FROM resident_complaint_photos photo "
                 "JOIN resident_complaints complaint ON complaint.id = photo.complaint_id "
                 "JOIN hostels hostel ON hostel.id = complaint.hostel_id "
+                "WHERE hostel.owner_id = ?",
+                (owner_id,),
+            ).fetchall()
+        )
+        document_paths.extend(
+            row["encrypted_path"]
+            for row in connection.execute(
+                "SELECT photo.encrypted_path FROM hostel_photos photo "
+                "JOIN hostels hostel ON hostel.id = photo.hostel_id "
                 "WHERE hostel.owner_id = ?",
                 (owner_id,),
             ).fetchall()
@@ -4583,6 +4697,176 @@ def update_owner_public_listing(
     }
 
 
+@app.get("/api/hostels/{hostel_id}/photos")
+def list_hostel_photos(
+    hostel_id: str,
+    staff: dict[str, str] = Depends(require_admin_read),
+) -> dict[str, object]:
+    with database.read_connection() as connection:
+        hostel = connection.execute(
+            "SELECT id FROM hostels WHERE id = ? AND owner_id = ? AND active = 1",
+            (hostel_id, staff["owner_id"]),
+        ).fetchone()
+        if not hostel:
+            raise HTTPException(status_code=404, detail="Active hostel not found.")
+        rows = connection.execute(
+            "SELECT id, media_type, size_bytes, created_at FROM hostel_photos "
+            "WHERE hostel_id = ? ORDER BY created_at, id",
+            (hostel_id,),
+        ).fetchall()
+    photos = [
+        {
+            "id": row["id"],
+            "media_type": row["media_type"],
+            "size_bytes": row["size_bytes"],
+            "created_at": row["created_at"],
+            "url": f"/api/hostels/{hostel_id}/photos/{row['id']}",
+        }
+        for row in rows
+    ]
+    return {
+        "photos": photos,
+        "count": len(photos),
+        "total_bytes": sum(photo["size_bytes"] for photo in photos),
+        "max_count": MAX_HOSTEL_PHOTOS,
+        "max_photo_bytes": config.MAX_DOCUMENT_BYTES,
+        "max_total_bytes": MAX_HOSTEL_PHOTO_TOTAL_BYTES,
+    }
+
+
+@app.post("/api/hostels/{hostel_id}/photos", status_code=201)
+async def upload_hostel_photo(
+    hostel_id: str,
+    photo: UploadFile = File(...),
+    staff: dict[str, str] = Depends(require_admin),
+) -> dict[str, object]:
+    with database.read_connection() as connection:
+        hostel = connection.execute(
+            "SELECT id FROM hostels WHERE id = ? AND owner_id = ? AND active = 1",
+            (hostel_id, staff["owner_id"]),
+        ).fetchone()
+    if not hostel:
+        raise HTTPException(status_code=404, detail="Active hostel not found.")
+
+    image = await read_required_image(photo, "Hostel photo")
+    contents, media_type = image
+    upload_size = photo.size if photo.size is not None else len(contents)
+    encrypted_path = await asyncio.to_thread(save_encrypted_document, contents)
+    photo_id = str(uuid.uuid4())
+    created_at = datetime.now(timezone.utc).isoformat()
+    try:
+        with database.transaction() as connection:
+            lock_clause = " FOR UPDATE" if config.DATABASE_URL else ""
+            hostel = connection.execute(
+                "SELECT id FROM hostels WHERE id = ? AND owner_id = ? AND active = 1" + lock_clause,
+                (hostel_id, staff["owner_id"]),
+            ).fetchone()
+            if not hostel:
+                raise HTTPException(status_code=404, detail="Active hostel not found.")
+            usage = connection.execute(
+                "SELECT COUNT(*) AS photo_count, COALESCE(SUM(size_bytes), 0) AS total_bytes "
+                "FROM hostel_photos WHERE hostel_id = ?",
+                (hostel_id,),
+            ).fetchone()
+            if int(usage["photo_count"]) >= MAX_HOSTEL_PHOTOS:
+                raise HTTPException(status_code=409, detail="A hostel can have up to 10 photos.")
+            if int(usage["total_bytes"]) + upload_size > MAX_HOSTEL_PHOTO_TOTAL_BYTES:
+                raise HTTPException(status_code=409, detail="Hostel photos cannot exceed 100 MB in total.")
+            connection.execute(
+                "INSERT INTO hostel_photos (id, hostel_id, encrypted_path, media_type, size_bytes, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (photo_id, hostel_id, encrypted_path, media_type, upload_size, created_at),
+            )
+            database.write_audit(
+                connection,
+                staff["id"],
+                "hostel.photo.upload",
+                "hostel_photo",
+                photo_id,
+                {"hostel_id": hostel_id, "size_bytes": upload_size, "media_type": media_type},
+            )
+    except sqlite3.IntegrityError as error:
+        try:
+            await asyncio.to_thread(remove_encrypted_document, encrypted_path)
+        except Exception:
+            logger.exception("Could not remove an unreferenced hostel photo.")
+        raise HTTPException(status_code=409, detail="The hostel photo could not be saved.") from error
+    except Exception:
+        try:
+            await asyncio.to_thread(remove_encrypted_document, encrypted_path)
+        except Exception:
+            logger.exception("Could not remove an unreferenced hostel photo.")
+        raise
+    return {
+        "id": photo_id,
+        "hostel_id": hostel_id,
+        "media_type": media_type,
+        "size_bytes": upload_size,
+        "url": f"/api/hostels/{hostel_id}/photos/{photo_id}",
+    }
+
+
+@app.get("/api/hostels/{hostel_id}/photos/{photo_id}")
+def read_owner_hostel_photo(
+    hostel_id: str,
+    photo_id: str,
+    staff: dict[str, str] = Depends(require_admin_read),
+) -> Response:
+    with database.read_connection() as connection:
+        photo = connection.execute(
+            "SELECT photo.encrypted_path, photo.media_type FROM hostel_photos photo "
+            "JOIN hostels hostel ON hostel.id = photo.hostel_id "
+            "WHERE photo.id = ? AND photo.hostel_id = ? AND hostel.owner_id = ? AND hostel.active = 1",
+            (photo_id, hostel_id, staff["owner_id"]),
+        ).fetchone()
+    if not photo:
+        raise HTTPException(status_code=404, detail="Hostel photo not found.")
+    return Response(
+        content=read_document(photo["encrypted_path"]),
+        media_type=photo["media_type"],
+        headers={
+            "Content-Disposition": 'inline; filename="hostel-photo"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.delete("/api/hostels/{hostel_id}/photos/{photo_id}")
+async def delete_hostel_photo(
+    hostel_id: str,
+    photo_id: str,
+    staff: dict[str, str] = Depends(require_admin),
+) -> dict[str, str]:
+    with database.transaction() as connection:
+        photo = connection.execute(
+            "SELECT photo.encrypted_path FROM hostel_photos photo "
+            "JOIN hostels hostel ON hostel.id = photo.hostel_id "
+            "WHERE photo.id = ? AND photo.hostel_id = ? AND hostel.owner_id = ? AND hostel.active = 1",
+            (photo_id, hostel_id, staff["owner_id"]),
+        ).fetchone()
+        if not photo:
+            raise HTTPException(status_code=404, detail="Hostel photo not found.")
+        connection.execute("DELETE FROM hostel_photos WHERE id = ?", (photo_id,))
+        database.write_audit(
+            connection,
+            staff["id"],
+            "hostel.photo.delete",
+            "hostel_photo",
+            photo_id,
+            {"hostel_id": hostel_id},
+        )
+    try:
+        await asyncio.to_thread(remove_encrypted_document, photo["encrypted_path"])
+    except (OSError, RuntimeError, ValueError, httpx.HTTPError) as error:
+        logger.exception("Could not remove deleted hostel photo %s.", photo_id)
+        raise HTTPException(
+            status_code=503,
+            detail="The photo was removed from the listing, but secure storage cleanup failed.",
+        ) from error
+    return {"status": "deleted", "id": photo_id}
+
+
 @app.post("/api/hostels/{hostel_id}/floors", status_code=201)
 def create_floor(
     hostel_id: str,
@@ -4941,6 +5225,85 @@ def update_room_number(
         "room_number": room_number,
         "floor_id": room["floor_id"],
         "floor_number": room["floor_number"],
+    }
+
+
+@app.patch("/api/rooms/{room_id}/beds")
+def update_room_bed_count(
+    room_id: str,
+    payload: RoomBedCountUpdateRequest,
+    staff: dict[str, str] = Depends(require_admin),
+) -> dict[str, object]:
+    now = datetime.now(timezone.utc).isoformat()
+    with database.transaction() as connection:
+        room = connection.execute(
+            "SELECT room.id, room.room_number, room.share_count, floor.floor_number, "
+            "hostel.name AS hostel_name FROM rooms room "
+            "JOIN floors floor ON floor.id = room.floor_id "
+            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE room.id = ? AND room.active = 1 "
+            "AND CAST(floor.active AS TEXT) IN ('1', 'true') "
+            "AND hostel.active = 1 AND hostel.owner_id = ?",
+            (room_id, staff["owner_id"]),
+        ).fetchone()
+        if not room:
+            raise HTTPException(status_code=404, detail="Active room not found.")
+        previous_count = int(room["share_count"])
+        if previous_count == payload.share_count:
+            return {
+                "id": room_id,
+                "previous_share_count": previous_count,
+                "share_count": payload.share_count,
+            }
+        if payload.share_count < previous_count:
+            highest_occupied_bed = connection.execute(
+                "SELECT COALESCE(MAX(bed_number), 0) FROM residents "
+                "WHERE room_id = ? AND checked_out_at IS NULL",
+                (room_id,),
+            ).fetchone()[0]
+            if highest_occupied_bed > payload.share_count:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Move residents from higher-numbered beds before reducing this room's bed count.",
+                )
+            occupied_count = connection.execute(
+                "SELECT COUNT(*) FROM residents WHERE room_id = ? AND checked_out_at IS NULL",
+                (room_id,),
+            ).fetchone()[0]
+            active_reservation = connection.execute(
+                "SELECT 1 FROM bookings WHERE room_id_reserved = ? AND status = 'visit_booked' "
+                "AND cancelled_at IS NULL AND reservation_expires_at > ? LIMIT 1",
+                (room_id, now),
+            ).fetchone()
+            if active_reservation and occupied_count >= payload.share_count:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cancel the room reservation or keep at least one bed available before reducing capacity.",
+                )
+
+        connection.execute(
+            "UPDATE rooms SET share_count = ? WHERE id = ?",
+            (payload.share_count, room_id),
+        )
+        database.write_audit(
+            connection,
+            staff["id"],
+            "room.bed_count_updated",
+            "room",
+            room_id,
+            {
+                "room_number": room["room_number"],
+                "previous_share_count": previous_count,
+                "share_count": payload.share_count,
+                "floor_number": room["floor_number"],
+                "hostel_name": room["hostel_name"],
+                "updated_by": staff["username"],
+            },
+        )
+    return {
+        "id": room_id,
+        "previous_share_count": previous_count,
+        "share_count": payload.share_count,
     }
 
 
@@ -5455,6 +5818,17 @@ def guest_hostel_directory(
             "latitude, longitude FROM hostels WHERE active = 1 AND public_listing = 1 "
             "ORDER BY name COLLATE NOCASE LIMIT 100"
         ).fetchall()
+        photo_rows = connection.execute(
+            "SELECT photo.id, photo.hostel_id FROM hostel_photos photo "
+            "JOIN hostels hostel ON hostel.id = photo.hostel_id "
+            "WHERE hostel.active = 1 AND hostel.public_listing = 1 "
+            "ORDER BY photo.created_at, photo.id"
+        ).fetchall()
+        photos_by_hostel: dict[str, list[str]] = {}
+        for photo in photo_rows:
+            photos_by_hostel.setdefault(photo["hostel_id"], []).append(
+                f"/api/guest/hostels/{photo['hostel_id']}/photos/{photo['id']}"
+            )
         for hostel in hostels:
             area = decrypt_text(hostel["location_ciphertext"]) if hostel["location_ciphertext"] else ""
             address = decrypt_text(hostel["address_ciphertext"]) if hostel["address_ciphertext"] else ""
@@ -5503,6 +5877,7 @@ def guest_hostel_directory(
                     "name": hostel["name"],
                     "area": area,
                     "distance_km": round(distance_km, 1) if distance_km is not None else None,
+                    "photos": photos_by_hostel.get(hostel["id"], []),
                     "available_beds": sum(options.values()),
                     "room_options": [
                         {
@@ -5529,6 +5904,29 @@ def guest_hostel_directory(
         )
     )
     return {"hostels": listings}
+
+
+@app.get("/api/guest/hostels/{hostel_id}/photos/{photo_id}")
+def read_guest_hostel_photo(hostel_id: str, photo_id: str) -> Response:
+    with database.read_connection() as connection:
+        photo = connection.execute(
+            "SELECT photo.encrypted_path, photo.media_type FROM hostel_photos photo "
+            "JOIN hostels hostel ON hostel.id = photo.hostel_id "
+            "WHERE photo.id = ? AND photo.hostel_id = ? "
+            "AND hostel.active = 1 AND hostel.public_listing = 1",
+            (photo_id, hostel_id),
+        ).fetchone()
+    if not photo:
+        raise HTTPException(status_code=404, detail="Hostel photo not found.")
+    return Response(
+        content=read_document(photo["encrypted_path"]),
+        media_type=photo["media_type"],
+        headers={
+            "Content-Disposition": 'inline; filename="hostel-photo"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.post("/api/resident/login/request")
@@ -7261,6 +7659,7 @@ def registration_workspace(staff: dict[str, str] = Depends(require_admin_read)) 
             documents.append(
                 {
                     "kind": "person_photo",
+                    "media_type": row["person_photo_media_type"],
                     "url": f"/api/registration-applications/{row['id']}/documents/person_photo",
                     "preview_url": f"/api/registration-applications/{row['id']}/documents/person_photo?inline=true",
                 }
@@ -7269,6 +7668,7 @@ def registration_workspace(staff: dict[str, str] = Depends(require_admin_read)) 
             documents.append(
                 {
                     "kind": "aadhaar_photo",
+                    "media_type": row["aadhaar_photo_media_type"],
                     "url": f"/api/registration-applications/{row['id']}/documents/aadhaar_photo",
                     "preview_url": f"/api/registration-applications/{row['id']}/documents/aadhaar_photo?inline=true",
                 }
@@ -7278,6 +7678,12 @@ def registration_workspace(staff: dict[str, str] = Depends(require_admin_read)) 
                 "id": row["id"],
                 "name": decrypt_text(row["name_ciphertext"]),
                 "mobile": decrypt_text(row["mobile_ciphertext"]),
+                "contact_email": decrypt_text(row["contact_email_ciphertext"])
+                if row["contact_email_ciphertext"]
+                else "",
+                "family_member_name": decrypt_text(row["family_member_name_ciphertext"])
+                if row["family_member_name_ciphertext"]
+                else "",
                 "emergency_contact": decrypt_text(row["emergency_contact_ciphertext"])
                 if row["emergency_contact_ciphertext"]
                 else "",
@@ -7412,6 +7818,8 @@ async def submit_join_registration(
     token: str,
     name: str = Form(min_length=1, max_length=80),
     mobile: str = Form(min_length=10, max_length=20),
+    contact_email: str = Form(default="", max_length=254),
+    family_member_name: str = Form(min_length=1, max_length=80),
     emergency_contact: str = Form(..., max_length=20),
     emergency_contact_relationship: str = Form(..., max_length=80),
     aadhaar: str = Form(..., max_length=14),
@@ -7427,19 +7835,25 @@ async def submit_join_registration(
 ) -> dict[str, str]:
     invite = active_registration_invite(token)
     name, mobile = name.strip(), mobile.strip()
+    family_member_name = family_member_name.strip()
+    contact_email = _normalize_optional_email(contact_email)
     emergency_contact = emergency_contact.strip()
     emergency_contact_relationship = emergency_contact_relationship.strip()
     purpose_of_stay, purpose_other = purpose_of_stay.strip(), purpose_other.strip()
     office_address = office_address.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Enter a valid full name.")
+    if not family_member_name:
+        raise HTTPException(status_code=422, detail="Enter the family member's full name.")
     normalized_mobile = _normalize_phone(mobile)
     normalized_emergency_contact = _normalize_phone(emergency_contact)
     if not emergency_contact_relationship:
         raise HTTPException(
             status_code=422,
-            detail="Enter the relationship for the emergency contact number.",
+            detail="Choose the family member's relationship to the guest.",
         )
+    if emergency_contact_relationship not in FAMILY_RELATIONSHIPS:
+        raise HTTPException(status_code=422, detail="Choose a relationship from the list.")
     purpose_of_stay = _validated_purpose_of_stay(purpose_of_stay, purpose_other)
     if not purpose_of_stay:
         raise HTTPException(status_code=422, detail="Choose Work, Studies, or Other as the purpose of stay.")
@@ -7457,7 +7871,7 @@ async def submit_join_registration(
         raise HTTPException(status_code=409, detail="The hostel rules have changed. Refresh this page and review them.")
 
     person_image = await read_optional_image(person_photo, "Person photo")
-    aadhaar_image = await read_optional_image(aadhaar_photo, "Aadhaar photo")
+    aadhaar_image = await read_optional_aadhaar_document(aadhaar_photo, "Aadhaar document")
     if not person_image:
         raise HTTPException(status_code=422, detail="A person photo is required.")
     if not aadhaar_image:
@@ -7482,18 +7896,21 @@ async def submit_join_registration(
                 raise HTTPException(status_code=410, detail="This registration link has expired or was already used.")
             connection.execute(
                 "INSERT INTO registration_applications "
-                "(id, invite_id, hostel_id, name_ciphertext, mobile_ciphertext, emergency_contact_ciphertext, "
+                "(id, invite_id, hostel_id, name_ciphertext, mobile_ciphertext, contact_email_ciphertext, "
+                "family_member_name_ciphertext, emergency_contact_ciphertext, "
                 "emergency_contact_relationship_ciphertext, "
                 "aadhaar_ciphertext, purpose_of_stay_ciphertext, office_address_ciphertext, whatsapp_opt_in, "
                 "terms_accepted_at, terms_version, terms_accepted_text, "
                 "person_photo_path, person_photo_media_type, aadhaar_photo_path, aadhaar_photo_media_type, submitted_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     application_id,
                     invite["id"],
                     invite["hostel_id"],
                     encrypt_text(name),
                     encrypt_text(normalized_mobile),
+                    encrypt_text(contact_email) if contact_email else None,
+                    encrypt_text(family_member_name),
                     encrypt_text(normalized_emergency_contact) if normalized_emergency_contact else None,
                     encrypt_text(emergency_contact_relationship) if emergency_contact_relationship else None,
                     encrypt_text(normalized_aadhaar) if normalized_aadhaar else None,
@@ -7571,7 +7988,11 @@ def download_registration_document(
         content=read_document(row["encrypted_path"]),
         media_type=row["media_type"],
         headers={
-            "Content-Disposition": f"{'inline' if inline else 'attachment'}; filename=registration-document",
+            "Content-Disposition": (
+                f"inline; filename={document_download_filename(kind, row['media_type'])}"
+                if inline
+                else f'attachment; filename="{document_download_filename(kind, row["media_type"])}"'
+            ),
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
         },
@@ -7595,6 +8016,10 @@ def approve_registration_application(
         amount_due_paise = 0
     requested_monthly_rent_paise = (
         rent_to_paise(str(payload.monthly_rent)) if payload.monthly_rent is not None else None
+    )
+    advance_amount_paise = nonnegative_amount_to_paise(str(payload.advance_amount), "advance amount")
+    refundable_amount_paise = nonnegative_amount_to_paise(
+        str(payload.refundable_amount), "refundable amount"
     )
     resident_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat()
@@ -7649,17 +8074,21 @@ def approve_registration_application(
             raise HTTPException(status_code=409, detail="That bed is already occupied. Choose another bed.")
         name = decrypt_text(application["name_ciphertext"])
         connection.execute(
-            "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, emergency_contact_ciphertext, "
+            "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, contact_email_ciphertext, "
+            "family_member_name_ciphertext, emergency_contact_ciphertext, "
             "emergency_contact_relationship_ciphertext, "
             "aadhaar_ciphertext, purpose_of_stay_ciphertext, office_address_ciphertext, room_id, bed_number, "
             "joining_date, payment_due_date, next_rent_charge_date, payment_status, amount_due_paise, monthly_rent_paise, "
+            "advance_amount_paise, refundable_amount_paise, "
             "whatsapp_opt_in, created_by, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 resident_id,
                 staff["owner_id"],
                 application["name_ciphertext"],
                 application["mobile_ciphertext"],
+                application["contact_email_ciphertext"],
+                application["family_member_name_ciphertext"],
                 application["emergency_contact_ciphertext"],
                 application["emergency_contact_relationship_ciphertext"],
                 application["aadhaar_ciphertext"],
@@ -7673,6 +8102,8 @@ def approve_registration_application(
                 payload.payment_status,
                 amount_due_paise,
                 monthly_rent_override_paise,
+                advance_amount_paise,
+                refundable_amount_paise,
                 application["whatsapp_opt_in"],
                 staff["id"],
                 now,
@@ -7759,6 +8190,8 @@ def approve_registration_application(
                 "payment_status": payload.payment_status,
                 "amount_due_paise": amount_due_paise,
                 "monthly_rent_paise": monthly_rent_paise,
+                "advance_amount_paise": advance_amount_paise,
+                "refundable_amount_paise": refundable_amount_paise,
                 "payment_due_date": payment_due.isoformat(),
                 "registration_application_id": application_id,
             },
@@ -7770,6 +8203,8 @@ def approve_registration_application(
 async def create_resident(
     name: str = Form(min_length=1, max_length=80),
     mobile: str = Form(min_length=10, max_length=20),
+    contact_email: str = Form(default="", max_length=254),
+    family_member_name: str = Form(default="", max_length=80),
     emergency_contact: str = Form(default="", max_length=20),
     emergency_contact_relationship: str = Form(default="", max_length=80),
     aadhaar: str = Form(default="", max_length=14),
@@ -7782,12 +8217,16 @@ async def create_resident(
     payment_status: Literal["paid", "unpaid"] = Form(),
     amount_due: str = Form(default=""),
     monthly_rent: str = Form(default=""),
+    advance_amount: str = Form(default=""),
+    refundable_amount: str = Form(default=""),
     whatsapp_opt_in: bool = Form(default=False),
     person_photo: UploadFile | None = File(default=None),
     aadhaar_photo: UploadFile | None = File(default=None),
     staff: dict[str, str] = Depends(require_write),
 ) -> dict[str, str]:
     name, mobile = name.strip(), mobile.strip()
+    contact_email = _normalize_optional_email(contact_email)
+    family_member_name = family_member_name.strip()
     emergency_contact = emergency_contact.strip()
     emergency_contact_relationship = emergency_contact_relationship.strip()
     purpose_of_stay, purpose_other = purpose_of_stay.strip(), purpose_other.strip()
@@ -7795,11 +8234,15 @@ async def create_resident(
     if not name or len(name) > 80:
         raise HTTPException(status_code=422, detail="Enter a valid full name.")
     normalized_mobile = _normalize_phone(mobile)
-    if bool(emergency_contact) != bool(emergency_contact_relationship):
+    if bool(emergency_contact) != bool(emergency_contact_relationship) or (
+        family_member_name and not emergency_contact
+    ):
         raise HTTPException(
             status_code=422,
-            detail="Enter both the emergency contact number and relationship, or leave both blank.",
+            detail="Enter the family member contact number and relationship together; a name is optional.",
         )
+    if emergency_contact_relationship and emergency_contact_relationship not in FAMILY_RELATIONSHIPS:
+        raise HTTPException(status_code=422, detail="Choose a relationship from the list.")
     normalized_emergency_contact = _normalize_phone(emergency_contact) if emergency_contact else ""
     purpose_of_stay = _validated_purpose_of_stay(purpose_of_stay, purpose_other)
     normalized_aadhaar = re.sub(r"\s", "", aadhaar)
@@ -7809,11 +8252,15 @@ async def create_resident(
     payment_due = due_date_after_one_month(joined)
     amount_due_paise = amount_to_paise(amount_due) if payment_status == "unpaid" and amount_due.strip() else 0
     requested_monthly_rent_paise = rent_to_paise(monthly_rent) if monthly_rent.strip() else None
+    advance_amount_paise = nonnegative_amount_to_paise(advance_amount or "0", "advance amount")
+    refundable_amount_paise = nonnegative_amount_to_paise(
+        refundable_amount or "0", "refundable amount"
+    )
     if payment_status == "paid" and amount_due.strip():
         raise HTTPException(status_code=422, detail="A paid resident cannot have an outstanding balance.")
 
     person_image = await read_optional_image(person_photo, "Person photo")
-    aadhaar_image = await read_optional_image(aadhaar_photo, "Aadhaar photo")
+    aadhaar_image = await read_optional_aadhaar_document(aadhaar_photo, "Aadhaar document")
     resident_id = str(uuid.uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
     stored_documents: list[tuple[str, str, str]] = []
@@ -7849,17 +8296,21 @@ async def create_resident(
                 else None
             )
             connection.execute(
-                "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, emergency_contact_ciphertext, "
+                "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, contact_email_ciphertext, "
+                "family_member_name_ciphertext, emergency_contact_ciphertext, "
                 "emergency_contact_relationship_ciphertext, "
                 "aadhaar_ciphertext, purpose_of_stay_ciphertext, office_address_ciphertext, room_id, bed_number, "
                 "joining_date, payment_due_date, next_rent_charge_date, payment_status, amount_due_paise, monthly_rent_paise, "
+                "advance_amount_paise, refundable_amount_paise, "
                 "whatsapp_opt_in, created_by, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     resident_id,
                     staff["owner_id"],
                     encrypt_text(name),
                     encrypt_text(normalized_mobile),
+                    encrypt_text(contact_email) if contact_email else None,
+                    encrypt_text(family_member_name) if family_member_name else None,
                     encrypt_text(normalized_emergency_contact) if normalized_emergency_contact else None,
                     encrypt_text(emergency_contact_relationship) if emergency_contact_relationship else None,
                     encrypt_text(normalized_aadhaar) if normalized_aadhaar else None,
@@ -7873,6 +8324,8 @@ async def create_resident(
                     payment_status,
                     amount_due_paise,
                     monthly_rent_override_paise,
+                    advance_amount_paise,
+                    refundable_amount_paise,
                     int(whatsapp_opt_in),
                     staff["id"],
                     created_at,
@@ -7937,6 +8390,8 @@ async def create_resident(
                     "payment_status": payment_status,
                     "amount_due_paise": amount_due_paise,
                     "monthly_rent_paise": monthly_rent_paise,
+                    "advance_amount_paise": advance_amount_paise,
+                    "refundable_amount_paise": refundable_amount_paise,
                     "payment_due_date": payment_due.isoformat(),
                 },
             )
@@ -8167,8 +8622,13 @@ async def upload_resident_document(
     document: UploadFile = File(...),
     staff: dict[str, str] = Depends(require_write),
 ) -> dict[str, str]:
-    label = "Person photo" if kind == "person_photo" else "Aadhaar photo"
-    image = await read_required_image(document, label)
+    label = "Person photo" if kind == "person_photo" else "Aadhaar document"
+    if kind == "person_photo":
+        uploaded_document = await read_required_image(document, label)
+    else:
+        uploaded_document = await read_optional_aadhaar_document(document, label)
+        if uploaded_document is None:
+            raise HTTPException(status_code=422, detail=f"{label} is required.")
     with database.read_connection() as connection:
         resident = connection.execute(
             "SELECT resident.id FROM residents resident "
@@ -8185,7 +8645,7 @@ async def upload_resident_document(
         ).fetchone():
             raise HTTPException(status_code=409, detail=f"{label} is already stored for this resident.")
 
-    contents, media_type = image
+    contents, media_type = uploaded_document
     encrypted_path = save_encrypted_document(contents)
     document_id = str(uuid.uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
@@ -8593,11 +9053,18 @@ def update_payment_balance(
     return {"status": "unpaid", "amount_due_paise": amount_due_paise}
 
 
-@app.delete("/api/residents/{resident_id}")
-def checkout_resident(resident_id: str, staff: dict[str, str] = Depends(require_write)) -> dict[str, str]:
+@app.post("/api/residents/{resident_id}/checkout")
+def checkout_resident(
+    resident_id: str,
+    payload: ResidentCheckoutRequest,
+    staff: dict[str, str] = Depends(require_write),
+) -> dict[str, int | str]:
+    refund_amount_paise = nonnegative_amount_to_paise(str(payload.refund_amount), "refund amount")
+    checkout_date = datetime.now(ZoneInfo("Asia/Kolkata")).date()
     with database.transaction() as connection:
         row = connection.execute(
-            "SELECT resident.room_id, resident.bed_number, room.room_number, floor.floor_number, hostel.name AS hostel_name "
+            "SELECT resident.room_id, resident.bed_number, resident.amount_due_paise, "
+            "resident.payment_status, room.room_number, floor.floor_number, hostel.name AS hostel_name "
             "FROM residents resident JOIN rooms room ON room.id = resident.room_id "
             "JOIN floors floor ON floor.id = room.floor_id JOIN hostels hostel ON hostel.id = floor.hostel_id "
             "WHERE resident.id = ? AND resident.checked_out_at IS NULL AND hostel.owner_id = ?",
@@ -8605,6 +9072,34 @@ def checkout_resident(resident_id: str, staff: dict[str, str] = Depends(require_
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Active resident not found.")
+        if int(row["amount_due_paise"]) > 0:
+            raise HTTPException(
+                status_code=409,
+                detail="Settle the outstanding balance or explicitly adjust it to zero before checkout.",
+            )
+        received_row = connection.execute(
+            "SELECT COALESCE(SUM(CASE WHEN entry_type = 'payment' THEN amount_paise "
+            "WHEN entry_type = 'refund' THEN -amount_paise ELSE 0 END), 0) AS net_received_paise "
+            "FROM resident_account_entries WHERE resident_ref = ?",
+            (resident_id,),
+        ).fetchone()
+        net_received_paise = max(0, int(received_row["net_received_paise"]))
+        if refund_amount_paise > net_received_paise:
+            raise HTTPException(
+                status_code=422,
+                detail="Refund cannot exceed the payments actually recorded as received.",
+            )
+        if refund_amount_paise:
+            _record_resident_account_entry(
+                connection,
+                resident_id,
+                "refund",
+                refund_amount_paise,
+                0,
+                checkout_date,
+                staff["id"],
+                "Refund issued at checkout",
+            )
         connection.execute(
             "UPDATE residents SET checked_out_at = ?, planned_checkout_date = NULL WHERE id = ?",
             (datetime.now(timezone.utc).isoformat(), resident_id),
@@ -8621,9 +9116,33 @@ def checkout_resident(resident_id: str, staff: dict[str, str] = Depends(require_
                 "floor_number": row["floor_number"],
                 "hostel_name": row["hostel_name"],
                 "bed_number": row["bed_number"],
+                "refund_amount_paise": refund_amount_paise,
             },
         )
-    return {"status": "checked_out"}
+    return {"status": "checked_out", "refund_amount_paise": refund_amount_paise}
+
+
+@app.delete("/api/residents/{resident_id}")
+def reject_direct_resident_checkout(
+    resident_id: str,
+    staff: dict[str, str] = Depends(require_write),
+) -> None:
+    with database.read_connection() as connection:
+        resident = connection.execute(
+            "SELECT resident.id FROM residents resident "
+            "JOIN rooms room ON room.id = resident.room_id "
+            "JOIN floors floor ON floor.id = room.floor_id "
+            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE resident.id = ? AND resident.checked_out_at IS NULL AND hostel.owner_id = ?",
+            (resident_id, staff["owner_id"]),
+        ).fetchone()
+    if not resident:
+        raise HTTPException(status_code=404, detail="Active resident not found.")
+    raise HTTPException(
+        status_code=405,
+        detail="Complete the checkout settlement workflow before checking out a resident.",
+        headers={"Allow": "POST"},
+    )
 
 
 @app.patch("/api/residents/{resident_id}/planned-checkout")
@@ -8661,15 +9180,74 @@ def update_resident_planned_checkout(
     return {"planned_checkout_date": planned_checkout_date.isoformat() if planned_checkout_date else None}
 
 
+@app.get("/api/scheduled-exits")
+def scheduled_exits(
+    limit: int = Query(default=RESIDENT_PAGE_SIZE, ge=1, le=RESIDENT_PAGE_MAX),
+    offset: int = Query(default=0, ge=0),
+    staff: dict[str, str] = Depends(current_staff),
+) -> dict[str, object]:
+    with database.read_connection() as connection:
+        total = connection.execute(
+            "SELECT COUNT(*) FROM residents resident "
+            "JOIN rooms room ON room.id = resident.room_id "
+            "JOIN floors floor ON floor.id = room.floor_id "
+            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE resident.checked_out_at IS NULL AND resident.planned_checkout_date IS NOT NULL "
+            "AND hostel.owner_id = ?",
+            (staff["owner_id"],),
+        ).fetchone()[0]
+        offset = min(offset, max(0, ((total - 1) // limit) * limit))
+        rows = connection.execute(
+            "SELECT resident.id, resident.name_ciphertext, resident.joining_date, "
+            "resident.planned_checkout_date, resident.payment_status, resident.amount_due_paise, "
+            "room.room_number, floor.floor_number, hostel.id AS hostel_id, hostel.name AS hostel_name "
+            "FROM residents resident JOIN rooms room ON room.id = resident.room_id "
+            "JOIN floors floor ON floor.id = room.floor_id JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE resident.checked_out_at IS NULL AND resident.planned_checkout_date IS NOT NULL "
+            "AND hostel.owner_id = ? "
+            "ORDER BY resident.planned_checkout_date, resident.created_at, resident.id "
+            "LIMIT ? OFFSET ?",
+            (staff["owner_id"], limit, offset),
+        ).fetchall()
+    residents = [
+        {
+            "id": row["id"],
+            "name": decrypt_text(row["name_ciphertext"]),
+            "hostel_id": row["hostel_id"],
+            "hostel_name": row["hostel_name"],
+            "floor_number": row["floor_number"],
+            "room": row["room_number"],
+            "joining_date": row["joining_date"],
+            "planned_checkout_date": row["planned_checkout_date"],
+            "payment_status": row["payment_status"],
+            "amount_due_paise": row["amount_due_paise"],
+        }
+        for row in rows
+    ]
+    return {
+        "residents": residents,
+        "pagination": {
+            "limit": limit,
+            "offset": offset,
+            "total": total,
+            "has_previous": offset > 0,
+            "has_next": offset + len(residents) < total,
+        },
+    }
+
+
 @app.get("/api/documents/{document_id}")
 def download_document(
     document_id: str,
     inline: bool = Query(default=False),
     staff: dict[str, str] = Depends(current_staff),
 ) -> Response:
+    if not inline and staff["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Only the hostel owner can download resident documents.")
     with database.transaction() as connection:
         row = connection.execute(
-            "SELECT document.encrypted_path, document.media_type, document.resident_id FROM documents document "
+            "SELECT document.encrypted_path, document.media_type, document.resident_id, document.kind "
+            "FROM documents document "
             "JOIN residents resident ON resident.id = document.resident_id "
             "JOIN rooms room ON room.id = resident.room_id JOIN floors floor ON floor.id = room.floor_id "
             "JOIN hostels hostel ON hostel.id = floor.hostel_id "
@@ -8692,7 +9270,11 @@ def download_document(
         content=read_document(row["encrypted_path"]),
         media_type=row["media_type"],
         headers={
-            "Content-Disposition": f"{'inline' if inline else 'attachment'}; filename=resident-document",
+            "Content-Disposition": (
+                f"inline; filename={document_download_filename(row['kind'], row['media_type'])}"
+                if inline
+                else f'attachment; filename="{document_download_filename(row["kind"], row["media_type"])}"'
+            ),
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
         },

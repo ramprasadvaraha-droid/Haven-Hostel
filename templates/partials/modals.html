@@ -7,26 +7,33 @@
           <div class="form-grid">
             <div class="field full"><label for="resident-name-input">Full name</label><input id="resident-name-input" name="name" type="text" autocomplete="name" required maxlength="80" placeholder="As shown on ID"></div>
             <div class="field"><label for="mobile-input">Mobile number</label><input id="mobile-input" name="mobile" type="tel" inputmode="tel" autocomplete="tel" required minlength="10" maxlength="20" placeholder="10-digit Indian number (defaults to +91)"></div>
-            <div class="field"><label for="room-select">Assign room</label><select id="room-select" name="room" required></select></div>
-            <div class="field"><label for="bed-select">Assign bed</label><select id="bed-select" name="bed_number" required></select></div>
+            <div class="field"><label for="floor-select">Assign floor</label><select id="floor-select" required><option value="" selected disabled>Choose a floor</option></select></div>
+            <div class="field"><label for="room-select">Assign room</label><select id="room-select" name="room" required disabled><option value="" selected disabled>Choose a floor first</option></select></div>
+            <div class="field"><label for="bed-select">Assign bed</label><select id="bed-select" name="bed_number" required disabled><option value="" selected disabled>Choose a room first</option></select></div>
             <div class="field"><label for="checkin-input">Joining date</label><input id="checkin-input" name="joining_date" type="date" required></div>
             <div class="field"><label for="payment-date">Next payment date</label><input id="payment-date" name="payment_due_date" type="date" readonly aria-describedby="payment-date-help"><div class="field-help" id="payment-date-help">One month after joining; moves to month-end when needed.</div></div>
             <div class="field"><label for="payment-status">Payment status</label><select id="payment-status" name="payment_status" required><option value="" selected disabled>Select status</option><option value="paid">Paid</option><option value="unpaid">Unpaid</option></select></div>
-            <div class="field"><label for="monthly-rent">Agreed monthly rent <span>(INR)</span></label><input id="monthly-rent" name="monthly_rent" type="number" min="0" max="1000000" step="0.01" placeholder="Uses room rate"><div class="field-help">Starts with the room rate. Change it for this resident's agreed price; it recurs every month.</div></div>
+            <div class="resident-money-grid">
+              <div class="field"><label for="monthly-rent">Agreed monthly rent <span>(INR)</span></label><input id="monthly-rent" name="monthly_rent" type="number" min="0" max="1000000" step="0.01" placeholder="Uses room rate"><div class="field-help">Starts with the room rate; this recurs every month.</div></div>
+              <div class="field"><label for="advance-amount">Advance amount <span>(INR)</span></label><input id="advance-amount" name="advance_amount" type="number" min="0" max="1000000" step="0.01" value="0"><div class="field-help">Recorded for reference; does not change the payment balance.</div></div>
+              <div class="field"><label for="refundable-amount">Refundable amount <span>(INR)</span></label><input id="refundable-amount" name="refundable_amount" type="number" min="0" max="1000000" step="0.01" value="0"><div class="field-help">Recorded for reference; does not process a refund.</div></div>
+            </div>
             <div class="field" id="amount-due-field" hidden><label for="amount-due">Balance due <span>(INR, optional)</span></label><input id="amount-due" name="amount_due" type="number" min="0.01" max="1000000" step="0.01" placeholder="Amount outstanding"><div class="field-help">Suggested from the agreed monthly rent. Clear it if the balance is unknown; you can set it later.</div></div>
           </div>
           <details class="resident-optional-details" id="join-optional-details">
             <summary>Additional details and photos (optional)</summary>
             <p class="field-help">You can add or update these from the resident’s profile after check-in.</p>
             <div class="form-grid">
-              <div class="field"><label for="emergency-contact-input">Emergency contact number</label><input id="emergency-contact-input" name="emergency_contact" type="tel" inputmode="tel" autocomplete="tel" minlength="10" maxlength="20" placeholder="10-digit Indian number"></div>
-              <div class="field" id="emergency-relationship-field"><label for="emergency-relationship-input">Relationship to emergency contact</label><input id="emergency-relationship-input" name="emergency_contact_relationship" maxlength="80" placeholder="e.g. Parent, spouse, friend"></div>
+              <div class="field"><label for="guest-contact-email">Guest email</label><input id="guest-contact-email" name="contact_email" type="email" autocomplete="email" maxlength="254" placeholder="guest@example.com"></div>
+              <div class="field"><label for="family-member-name">Family member name</label><input id="family-member-name" name="family_member_name" maxlength="80" placeholder="Full name"></div>
+              <div class="field"><label for="emergency-contact-input">Family member contact number</label><input id="emergency-contact-input" name="emergency_contact" type="tel" inputmode="tel" autocomplete="tel" minlength="10" maxlength="20" placeholder="10-digit Indian number"></div>
+              <div class="field" id="emergency-relationship-field"><label for="emergency-relationship-input">Relationship to guest</label><select id="emergency-relationship-input" name="emergency_contact_relationship"><option value="" selected>Choose relationship</option><option>Parent</option><option>Spouse</option><option>Sibling</option><option>Guardian</option><option>Relative</option><option>Friend</option><option>Other</option></select></div>
               <div class="field"><label for="aadhaar-input">Aadhaar number</label><input id="aadhaar-input" name="aadhaar" type="text" inputmode="numeric" pattern="[0-9 ]{12,14}" maxlength="14" autocomplete="off" placeholder="12 digits"><div class="field-help">Full Aadhaar is visible only in authorized resident details.</div></div>
               <div class="field"><label for="purpose-of-stay-input">Purpose of stay</label><select id="purpose-of-stay-input" name="purpose_of_stay"><option value="" selected>Not provided</option><option value="Work">Work</option><option value="Studies">Studies</option><option value="Other">Other</option></select></div>
               <div class="field" id="purpose-other-field" hidden><label for="purpose-other-input">Please describe</label><input id="purpose-other-input" name="purpose_other" maxlength="120" placeholder="Briefly describe your purpose"></div>
               <div class="field full"><label for="office-address-input">Workplace/college address</label><input id="office-address-input" name="office_address" type="text" maxlength="300" autocomplete="street-address" placeholder="Workplace or college address"></div>
-              <div class="field"><label for="person-photo">Person photo</label><input id="person-photo" name="person_photo" type="file" accept="image/jpeg,image/png,image/webp"><div class="field-help">Optional now; JPEG, PNG, or WebP up to 5 MB. You can upload it later.</div></div>
-              <div class="field"><label for="aadhaar-photo">Aadhaar photo</label><input id="aadhaar-photo" name="aadhaar_photo" type="file" accept="image/jpeg,image/png,image/webp"><div class="field-help">Optional now; JPEG, PNG, or WebP up to 5 MB. You can upload it later.</div></div>
+              <div class="field"><label for="person-photo">Person photo</label><input id="person-photo" name="person_photo" type="file" accept="image/jpeg,image/png,image/webp"><div class="field-help">Optional now; JPEG, PNG, or WebP up to 10 MB. You can upload it later.</div><span class="field-help upload-size-warning" data-upload-size-warning role="alert" hidden></span></div>
+              <div class="field"><label for="aadhaar-photo">Aadhaar document</label><input id="aadhaar-photo" name="aadhaar_photo" type="file" accept="application/pdf,image/jpeg,image/png,image/webp"><div class="field-help">Optional now; PDF, JPEG, PNG, or WebP up to 10 MB. You can upload it later.</div><span class="field-help upload-size-warning" data-upload-size-warning role="alert" hidden></span></div>
               <div class="field full sensitive-note">Aadhaar and uploaded photos are encrypted and visible only to authorized hostel staff.</div>
             </div>
           </details>
@@ -40,8 +47,8 @@
   </div>
   <div class="modal-backdrop" id="resident-details-modal" hidden>
     <section class="modal" role="dialog" aria-modal="true" aria-labelledby="resident-details-title">
-      <div class="modal-head"><div><h2 id="resident-details-title">Resident details</h2><p>Resident information and assigned stay.</p></div><button class="close-button" type="button" data-close-resident-details aria-label="Close resident details">×</button></div>
-      <div class="form-body"><dl class="resident-details-grid" id="resident-details-content"></dl><div id="resident-profile-form-container"></div><div id="resident-document-uploads"></div></div>
+      <div class="modal-head"><div><h2 id="resident-details-title">Resident profile</h2><p>Full details, documents, and available actions.</p></div><button class="close-button" type="button" data-close-resident-details aria-label="Close resident profile">×</button></div>
+      <div class="form-body"><dl class="resident-details-grid" id="resident-details-content"></dl><div id="resident-profile-actions"></div><div id="resident-profile-form-container"></div><div id="resident-document-uploads"></div></div>
     </section>
   </div>
   <div class="modal-backdrop" id="room-charges-modal" hidden>

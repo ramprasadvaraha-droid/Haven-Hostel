@@ -1,9 +1,9 @@
-const CACHE_NAME = 'haven-guest-v1';
+const CACHE_NAME = 'haven-guest-v2';
 const APP_SHELL = [
   '/guest/',
   '/guest/manifest.webmanifest',
-  '/static/guest.css',
-  '/static/guest.js',
+  '/static/guest.css?v=20261214-hostel-photos',
+  '/static/guest.js?v=20261214-hostel-photos',
   '/static/app-icon-192.png',
 ];
 
@@ -30,7 +30,7 @@ self.addEventListener('fetch', event => {
     event.respondWith(fetch(request).catch(() => caches.match('/guest/')));
     return;
   }
-  if (APP_SHELL.includes(url.pathname)) {
+  if (APP_SHELL.some(asset => new URL(asset, self.location.origin).pathname === url.pathname)) {
     event.respondWith(caches.match(request).then(cached => cached || fetch(request)));
   }
 });

@@ -9,6 +9,7 @@
         <button class="nav-button active" type="button" data-view="overview" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="7" height="8" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="15" width="7" height="6" rx="1.5"/></svg><span class="nav-text">Overview</span></button>
         <button class="nav-button" type="button" data-view="registrations" data-admin-only aria-label="Resident registration" title="Resident registration"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M8 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3M14 3h7v7M21 3l-9 9M8 12h3" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Registration</span></button>
         <button class="nav-button" type="button" data-view="residents"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="9" cy="8" r="3.3"/><path d="M3 20v-1.4a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5V20M16 5.2a3.3 3.3 0 0 1 0 6.4M18 14a4.7 4.7 0 0 1 3 4.4V20" stroke-linecap="round"/></svg><span class="nav-text">Residents</span></button>
+        <button class="nav-button" type="button" data-view="scheduled-exits" aria-label="Scheduled exits" title="Scheduled exits"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18m-12 4h6m-6 3h4" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Scheduled exits</span></button>
         <button class="nav-button" type="button" data-view="payments" aria-label="Payments received" title="Payments received"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5c-.7-.6-1.6-.9-2.6-.9-1.6 0-2.7.8-2.7 1.9 0 3 5.3 1.2 5.3 4.4 0 1.2-1.2 2.1-2.9 2.1-1.1 0-2.1-.4-2.9-1.1M12.5 6v12" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Payments</span></button>
         <button class="nav-button" type="button" data-view="rooms"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 20V8l9-5 9 5v12M8 20v-7h8v7M3 10l9 5 9-5" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Rooms</span></button>
         <button class="nav-button" type="button" data-view="bookings" aria-label="Visit requests" title="Visit requests"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="4" y="5" width="16" height="16" rx="2"/><path d="M8 3v4m8-4v4M4 10h16m-11 4h6m-6 3h4" stroke-linecap="round"/></svg><span class="nav-text">Visit requests</span></button>
@@ -18,6 +19,7 @@
           <button class="nav-button" type="button" data-view="resident-services" data-admin-only aria-label="Resident services" title="Resident services"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 5h16v14H4zM8 9h8M8 13h5M8 17h3" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Resident services</span></button>
           <button class="nav-button" type="button" data-view="terms" data-admin-only aria-label="Terms and conditions" title="Terms and conditions"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 16h7" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Terms and conditions</span></button>
           <button class="nav-button" type="button" data-view="reports" data-admin-only aria-label="Monthly reports" title="Monthly reports"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 3h10l4 4v14H5zM15 3v5h4M8 12h8M8 16h8" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Reports</span></button>
+          <button class="nav-button" type="button" data-view="photos" data-admin-only aria-label="Hostel photos" title="Hostel photos"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.5"/><path d="m21 15-5-5L5 20" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Hostel photos</span></button>
           <button class="nav-button" id="qr-nav" type="button" data-view="qr"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zm4 0h2v6h-2zm-4 4h2v2h-2z" stroke-linejoin="round"/></svg><span class="nav-text">Vacancy QR</span></button>
           <button class="nav-button open-room-charges" type="button" aria-haspopup="dialog" aria-controls="room-charges-modal" title="Room type charges"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5c-.7-.6-1.6-.9-2.6-.9-1.6 0-2.7.8-2.7 1.9 0 3 5.3 1.2 5.3 4.4 0 1.2-1.2 2.1-2.9 2.1-1.1 0-2.1-.4-2.9-1.1M12.5 6v12" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="nav-text">Room prices</span></button>
         </details>
@@ -137,9 +139,23 @@
         </section>
       </section>
 
+      <section class="page-view" id="scheduled-exits-view" hidden>
+        <div class="heading-row"><div><p class="eyebrow">Resident departures</p><h1>Scheduled exits</h1><div class="date">Review residents who have a planned checkout date. Open a profile to complete checkout and settlement.</div></div></div>
+        <section class="section">
+          <div class="section-head"><div><h2 class="section-title">Scheduled residents</h2><div class="section-subtitle" id="scheduled-exit-count">Loading scheduled exits…</div></div></div>
+          <div id="scheduled-exit-table"></div>
+          <div class="resident-pagination" id="scheduled-exit-pagination" aria-live="polite"></div>
+        </section>
+      </section>
+
       <section class="page-view" id="payments-view" hidden>
         <div class="heading-row"><div><p class="eyebrow">Hostel finances</p><h1>Payments received</h1><div class="date">Review recent payments by resident, payment date, and room. Select a resident name to open their full profile.</div></div></div>
-        <section class="section"><div class="section-head"><div><h2 class="section-title">Recent payments</h2><div class="section-subtitle">Latest 100 recorded payments across your hostels.</div></div></div><div id="payment-history-table"><div class="table-empty">No payments have been recorded yet.</div></div></section>
+        <section class="section"><div class="section-head"><div><h2 class="section-title">Recent payments</h2><div class="section-subtitle">Refunds appear as negative transactions. Payments received this month are shown net of refunds.</div></div></div><div id="payment-history-table"><div class="table-empty">No payments have been recorded yet.</div></div></section>
+      </section>
+
+      <section class="page-view" id="photos-view" hidden>
+        <div class="heading-row"><div><p class="eyebrow">Public hostel listings</p><h1>Hostel photos</h1><div class="date">Upload up to 10 photos per hostel. Each photo can be up to 10 MB, with a 100 MB total limit. Photos appear on your public guest listing.</div></div></div>
+        <div id="hostel-photo-management"><div class="table-empty">Loading hostel photos…</div></div>
       </section>
 
       <section class="page-view" id="whatsapp-view" hidden>

@@ -36,7 +36,13 @@
         ? `<a href="https://wa.me/${encodeURIComponent(digits)}?text=${message}" target="_blank" rel="noopener noreferrer">WhatsApp owner</a>`
         : '';
       const distance = hostel.distance_km === null ? '' : `<span class="distance-badge">${hostel.distance_km} km away</span>`;
-      return `<article class="hostel-card"><div class="hostel-card-head"><div><h3>${escapeHTML(hostel.name)}</h3><p class="hostel-area">${escapeHTML(hostel.area)}</p></div>${distance}</div><p class="hostel-availability">${hostel.available_beds} bed${hostel.available_beds === 1 ? '' : 's'} currently available</p><ul class="room-options">${options}</ul><div class="hostel-actions">${whatsapp}<a class="secondary" href="tel:${escapeHTML(hostel.contact_phone)}">Call owner</a></div></article>`;
+      const photos = (hostel.photos || []).map((url, index) =>
+        `<img src="${escapeHTML(url)}" alt="${escapeHTML(hostel.name)} photo ${index + 1}" loading="lazy" decoding="async">`
+      ).join('');
+      const gallery = photos
+        ? `<div class="hostel-photo-gallery" role="group" aria-label="Photos of ${escapeHTML(hostel.name)}">${photos}</div>`
+        : '';
+      return `<article class="hostel-card"><div class="hostel-card-head"><div><h3>${escapeHTML(hostel.name)}</h3><p class="hostel-area">${escapeHTML(hostel.area)}</p></div>${distance}</div>${gallery}<p class="hostel-availability">${hostel.available_beds} bed${hostel.available_beds === 1 ? '' : 's'} currently available</p><ul class="room-options">${options}</ul><div class="hostel-actions">${whatsapp}<a class="secondary" href="tel:${escapeHTML(hostel.contact_phone)}">Call owner</a></div></article>`;
     }).join('');
   }
 

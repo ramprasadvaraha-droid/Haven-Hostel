@@ -13,7 +13,7 @@
   const targetPhotoBytes = 1_700_000;
 
   async function compressPhoto(file) {
-    if (file.size <= targetPhotoBytes) return file;
+    if (file.type === 'application/pdf' || file.size <= targetPhotoBytes) return file;
 
     let bitmap;
     try {
@@ -64,8 +64,27 @@
   }
 
   function clearPhotoPreview(input, preview) {
-    preview.querySelector('img').removeAttribute('src');
+    const image = preview.querySelector('img');
+    image.removeAttribute('src');
+    image.hidden = false;
+    preview.querySelector('span').textContent = 'Check that this is the correct file before submitting.';
     preview.hidden = true;
+  }
+
+  function updateUploadSizeWarning(input) {
+    const warning = form.querySelector(`[data-upload-size-warning-for="${input.id}"]`);
+    const file = input.files[0];
+    if (file && file.size > maxPhotoBytes) {
+      const text = `${input.labels[0].textContent.trim()} exceeds 10 MB. Choose a smaller file to continue.`;
+      warning.textContent = text;
+      warning.hidden = false;
+      input.setCustomValidity(text);
+      return false;
+    }
+    warning.textContent = '';
+    warning.hidden = true;
+    input.setCustomValidity('');
+    return true;
   }
 
   for (const input of form.querySelectorAll('input[type="file"]')) {
@@ -73,6 +92,13 @@
     input.addEventListener('change', () => {
       clearPhotoPreview(input, preview);
       const file = input.files[0];
+      if (!updateUploadSizeWarning(input)) return;
+      if (file?.type === 'application/pdf') {
+        preview.querySelector('img').hidden = true;
+        preview.querySelector('span').textContent = 'PDF selected. The owner can download it after review.';
+        preview.hidden = false;
+        return;
+      }
       if (!file || !['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) return;
       const reader = new FileReader();
       reader.addEventListener('load', () => {
@@ -92,6 +118,7 @@
   function clearPhotoPreviews() {
     for (const input of form.querySelectorAll('input[type="file"]')) {
       clearPhotoPreview(input, form.querySelector(`[data-photo-preview-for="${input.id}"]`));
+      updateUploadSizeWarning(input);
     }
   }
 
@@ -109,7 +136,7 @@
 
   async function responseError(response) {
     if (response.status === 413) {
-      return 'The selected photos are too large to upload together. Please choose smaller photos and try again.';
+      return 'The selected files are too large to upload. Please choose smaller files and try again.';
     }
     const payload = await response.json().catch(() => null);
     return payload?.detail || 'The request could not be completed.';
@@ -133,8 +160,8 @@
     event.preventDefault();
     const photoInputs = [...form.querySelectorAll('input[type="file"]')];
     for (const input of photoInputs) {
-      if (input.files[0]?.size > maxPhotoBytes) {
-        showMessage(`${input.labels[0].textContent} must be 10 MB or smaller.`, true);
+      if (!updateUploadSizeWarning(input)) {
+        input.reportValidity();
         return;
       }
     }

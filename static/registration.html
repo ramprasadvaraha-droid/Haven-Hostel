@@ -26,6 +26,7 @@
     .help, .privacy { margin: 0; color: #6d766e; font-size: 12px; }
     .photo-preview { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid #e6e8e1; border-radius: 5px; background: #f7f8f4; }
     .photo-preview img { width: 64px; height: 78px; border-radius: 4px; object-fit: cover; }
+    .upload-size-warning { color: #a43f2e; font-weight: 700; }
     .photo-preview span { color: #526055; font-size: 12px; }
     .terms-section { padding: 16px; border: 1px solid #e6e8e1; border-radius: 6px; background: #fafbf8; }
     .terms-section summary { color: #2e604a; font-size: 17px; font-weight: 700; cursor: pointer; }
@@ -57,14 +58,16 @@
       <div class="fields">
         <div class="field full"><label for="guest-name">Full name</label><input id="guest-name" name="name" autocomplete="name" maxlength="80" required></div>
         <div class="field"><label for="guest-mobile">Mobile number</label><input id="guest-mobile" name="mobile" type="tel" inputmode="tel" autocomplete="tel" minlength="10" maxlength="20" placeholder="10-digit Indian number (defaults to +91)" required></div>
-        <div class="field"><label for="guest-emergency-contact">Emergency contact number <span class="help">(required)</span></label><input id="guest-emergency-contact" name="emergency_contact" type="tel" inputmode="tel" autocomplete="tel" maxlength="20" placeholder="10-digit Indian number" required></div>
-        <div class="field" id="emergency-relationship-field" hidden><label for="guest-emergency-relationship">Relationship to emergency contact <span class="help">(required)</span></label><input id="guest-emergency-relationship" name="emergency_contact_relationship" maxlength="80" placeholder="e.g. Parent, spouse, friend"></div>
+        <div class="field"><label for="guest-contact-email">Guest email</label><input id="guest-contact-email" name="contact_email" type="email" autocomplete="email" maxlength="254" placeholder="guest@example.com"></div>
+        <div class="field"><label for="family-member-name">Family member name <span class="help">(required)</span></label><input id="family-member-name" name="family_member_name" autocomplete="name" maxlength="80" required></div>
+        <div class="field"><label for="guest-emergency-contact">Family member contact number <span class="help">(required)</span></label><input id="guest-emergency-contact" name="emergency_contact" type="tel" inputmode="tel" autocomplete="tel" maxlength="20" placeholder="10-digit Indian number" required></div>
+        <div class="field" id="emergency-relationship-field" hidden><label for="guest-emergency-relationship">Relationship to guest <span class="help">(required)</span></label><select id="guest-emergency-relationship" name="emergency_contact_relationship"><option value="">Choose relationship</option><option>Parent</option><option>Spouse</option><option>Sibling</option><option>Guardian</option><option>Relative</option><option>Friend</option><option>Other</option></select></div>
         <div class="field"><label for="guest-aadhaar">Aadhaar number <span class="help">(required)</span></label><input id="guest-aadhaar" name="aadhaar" type="password" inputmode="numeric" pattern="[0-9 ]{12,14}" maxlength="14" autocomplete="off" required><span class="help">Encrypted at rest.</span></div>
         <div class="field"><label for="guest-purpose-of-stay">Purpose of stay <span class="help">(required)</span></label><select id="guest-purpose-of-stay" name="purpose_of_stay" required><option value="">Choose purpose of stay</option><option value="Work">Work</option><option value="Studies">Studies</option><option value="Other">Other</option></select></div>
         <div class="field" id="purpose-other-field" hidden><label for="guest-purpose-other">Please describe <span class="help">(required for Other)</span></label><input id="guest-purpose-other" name="purpose_other" maxlength="120" placeholder="Briefly describe your purpose"></div>
         <div class="field full"><label for="guest-office-address">Workplace/college address <span class="help">(required)</span></label><input id="guest-office-address" name="office_address" maxlength="300" autocomplete="street-address" placeholder="Workplace or college address" required></div>
-        <div class="field"><label for="guest-photo">Person photo</label><input id="guest-photo" name="person_photo" type="file" accept="image/jpeg,image/png,image/webp" required><span class="help">Required. JPEG, PNG, or WebP; up to 10 MB.</span><div class="photo-preview" data-photo-preview-for="guest-photo" hidden><img alt="Selected person photo preview"><span>Check that this is the correct photo before submitting.</span></div></div>
-        <div class="field"><label for="aadhaar-photo">Aadhaar photo <span class="help">(required)</span></label><input id="aadhaar-photo" name="aadhaar_photo" type="file" accept="image/jpeg,image/png,image/webp" required><span class="help">JPEG, PNG, or WebP; up to 10 MB.</span><div class="photo-preview" data-photo-preview-for="aadhaar-photo" hidden><img alt="Selected Aadhaar photo preview"><span>Check that this is the correct image before submitting.</span></div></div>
+        <div class="field"><label for="guest-photo">Person photo</label><input id="guest-photo" name="person_photo" type="file" accept="image/jpeg,image/png,image/webp" required><span class="help">Required. JPEG, PNG, or WebP; up to 10 MB.</span><span class="help upload-size-warning" data-upload-size-warning-for="guest-photo" role="alert" hidden></span><div class="photo-preview" data-photo-preview-for="guest-photo" hidden><img alt="Selected person photo preview"><span>Check that this is the correct photo before submitting.</span></div></div>
+        <div class="field"><label for="aadhaar-photo">Aadhaar document <span class="help">(required)</span></label><input id="aadhaar-photo" name="aadhaar_photo" type="file" accept="application/pdf,image/jpeg,image/png,image/webp" required><span class="help">PDF, JPEG, PNG, or WebP; up to 10 MB.</span><span class="help upload-size-warning" data-upload-size-warning-for="aadhaar-photo" role="alert" hidden></span><div class="photo-preview" data-photo-preview-for="aadhaar-photo" hidden><img alt="Selected Aadhaar document preview"><span>Check that this is the correct file before submitting.</span></div></div>
         <details class="terms-section field full" aria-labelledby="registration-terms-title" open>
           <summary id="registration-terms-title">Hostel rules &amp; regulations</summary>
           <div class="terms-content terms-copy" id="registration-terms-content" aria-live="polite">Loading hostel rules…</div>
@@ -72,8 +75,8 @@
           <label class="consent terms-acceptance"><input name="terms_accepted" type="checkbox" value="true" required><span>I have read, understood, and agree to follow these rules and regulations.</span></label>
         </details>
         <div class="field full">
-          <label class="consent"><input name="consent" type="checkbox" required><span>I agree to share these details and any uploaded photos with the hostel owner for registration review.</span></label>
-          <p class="privacy">Your details and photos are encrypted at rest and visible only to authorized hostel staff. When the daily Vercel cleanup is configured, active records and stored photos are scheduled for deletion 3 months after check-out; unapproved applications are scheduled for deletion 3 months after submission. For monthly financial reporting, encrypted snapshots of your name, mobile number, room/bed, and account entries are retained for up to 12 months from creation, including after check-out, and then deleted. Aadhaar, emergency-contact details, and photos are not included in these report snapshots. Encrypted backups may retain older copies. The owner arranges room assignment and check-in after approval.</p>
+          <label class="consent"><input name="consent" type="checkbox" required><span>I agree to share these details and any uploaded photos or documents with the hostel owner for registration review.</span></label>
+          <p class="privacy">Your details and photos/documents are encrypted at rest and visible only to authorized hostel staff. Only the hostel owner can download uploaded documents. When the daily Vercel cleanup is configured, active records and stored documents are scheduled for deletion 3 months after check-out; unapproved applications are scheduled for deletion 3 months after submission. For monthly financial reporting, encrypted snapshots of your name, mobile number, room/bed, and account entries are retained for up to 12 months from creation, including after check-out, and then deleted. Guest email, Aadhaar, family-member/emergency-contact details, and photos/documents are not included in these report snapshots. Encrypted backups may retain older copies. The owner arranges room assignment and check-in after approval.</p>
         </div>
         <div class="field full">
           <label class="consent"><input name="whatsapp_opt_in" type="checkbox" value="true"><span>Optional: I agree to receive hostel announcements and updates by WhatsApp. I can opt out later.</span></label>
@@ -82,6 +85,6 @@
       <div class="submit-row"><button type="submit">Submit registration</button></div>
     </form>
   </main>
-  <script src="/static/registration.js?v=20261213-registration-upload-10mb" defer></script>
+  <script src="/static/registration.js?v=20261214-upload-size-alerts" defer></script>
 </body>
 </html>

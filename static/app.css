@@ -395,6 +395,10 @@
     .resident-detail dt { color: var(--muted); font-size: 10px; font-weight: 700; }
     .resident-detail dd { margin: 4px 0 0; color: var(--ink); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
     .resident-detail-wide { grid-column: 1 / -1; }
+    .resident-action-panel { margin: 16px 0; padding: 14px; border: 1px solid var(--line); border-radius: 7px; background: #fbfcfa; }
+    .resident-action-panel h3 { margin: 0 0 10px; font: 700 13px var(--display); }
+    .resident-action-buttons { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .resident-action-buttons .field-help { margin: 0; }
     .resident-profile-form { margin-top: 18px; padding: 14px; border: 1px solid var(--line); border-radius: 7px; background: #fbfcfa; }
     .resident-profile-heading { margin-bottom: 12px; display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 5px 12px; }
     .resident-profile-heading h3 { margin: 0; font: 700 13px var(--display); }
@@ -541,7 +545,7 @@
     .room-structure-tile .bed { width: 28px; height: 29px; }
     .room-structure-actions { margin-top: 10px; display: flex; justify-content: flex-end; }
     .room-structure-tile .room-id { display: flex; align-items: center; gap: 7px; }
-    .room-number-edit-trigger { padding: 2px 0; border: 0; color: var(--green); background: transparent; font-size: 9px; font-weight: 700; text-decoration: underline; text-underline-offset: 2px; }
+    .room-number-edit-trigger, .room-bed-count-trigger { padding: 2px 0; border: 0; color: var(--green); background: transparent; font-size: 9px; font-weight: 700; text-decoration: underline; text-underline-offset: 2px; }
     .room-number-edit-form { margin: 0 0 10px; padding: 9px; display: grid; gap: 6px; border: 1px solid rgba(46, 96, 74, 0.16); border-radius: 9px; background: rgba(242,247,244,0.8); }
     .room-number-edit-form label { color: #405047; font-size: 10px; font-weight: 700; }
     .room-number-edit-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -623,6 +627,7 @@
     .registration-photo-preview { width: 88px; flex: 0 0 auto; display: grid; justify-items: center; gap: 4px; color: var(--green); font-size: 10px; font-weight: 600; text-align: center; text-decoration: none; }
     .registration-photo-preview img { width: 88px; height: 108px; border: 1px solid var(--line); border-radius: 5px; background: #f5f6f2; object-fit: cover; }
     .registration-approval-grid { margin-top: 13px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    .resident-money-grid { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px 12px; }
     .registration-actions { margin-top: 12px; display: flex; justify-content: flex-end; gap: 8px; }
     .registration-status { color: var(--muted); font-size: 11px; }
     .booking-confirm, .booking-cancel { min-height: 32px; padding: 0 10px; border: 1px solid #d7e5d9; border-radius: 4px; color: var(--green-dark); background: #f1f7f1; font-size: 10px; font-weight: 700; }
@@ -663,6 +668,7 @@
     .field input, .field select { width: 100%; height: 38px; padding: 0 10px; border: 1px solid #dfe2da; border-radius: 5px; background: white; font-size: 12px; }
     .field input[type="file"] { height: auto; min-height: 38px; padding: 8px; font-size: 10px; }
     .field-help { margin-top: 5px; color: var(--muted); font-size: 10px; line-height: 1.45; }
+    .upload-size-warning { color: #a43f2e; font-weight: 700; }
     .sensitive-note { padding: 10px 12px; border-radius: 5px; color: #5d705e; background: #f0f5ef; font-size: 10px; line-height: 1.5; }
     .form-error { margin: 0 0 12px; color: #a43f2e; font-size: 11px; }
     .form-footer { padding-top: 17px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -689,10 +695,12 @@
       .layout-step-fields { grid-template-columns: 1fr; gap: 14px; }
     }
     @media (max-width: 650px) {
-      .landing-nav { min-height: 62px; }
-      .landing-nav-links { display: none; }
-      .landing-actions { gap: 5px; }
-      .landing-link { min-height: 35px; padding: 0 9px; font-size: 10px; }
+      .landing-nav { min-height: 0; padding: 14px 16px; align-items: stretch; flex-direction: column; gap: 12px; }
+      .landing-nav-links { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+      .landing-nav-links a { min-height: 40px; padding: 8px; display: flex; align-items: center; justify-content: center; border: 1px solid #e1e6df; border-radius: 5px; background: white; text-align: center; }
+      .landing-nav > .landing-actions { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+      .landing-nav > .landing-actions .landing-link { width: 100%; min-height: 40px; padding: 0 6px; font-size: 10px; }
+      .landing-nav > .landing-actions .landing-link.primary { grid-column: 1 / -1; }
       .landing-hero { min-height: 570px; padding: 60px 22px; background-position: 57% center; }
       .landing-hero-copy { max-width: 430px; font-size: 13px; }
       .landing-proof { gap: 9px 14px; }
@@ -786,6 +794,8 @@
       .form-body { padding: 16px 18px 19px; }
     }
     @media (max-width: 390px) {
+      .landing-nav { padding-right: 12px; padding-left: 12px; }
+      .landing-nav-links a { font-size: 10px; }
       .brand-name { font-size: 14px; }
       .top-right { gap: 6px; }
       .top-right > div { display: none; }
@@ -794,6 +804,7 @@
       .heading-row { gap: 8px; }
       .heading-row .primary-button { padding: 0 8px; }
       .form-grid { grid-template-columns: 1fr; }
+      .resident-money-grid { grid-template-columns: 1fr; }
       .field.full { grid-column: auto; }
       .form-footer { align-items: stretch; flex-direction: column; }
       .form-footer-note { max-width: none; line-height: 1.4; }
@@ -825,6 +836,16 @@
     .guest-listing-fields input { min-width: 0; min-height: 40px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); background: #fff; font: inherit; }
     .guest-listing-actions { justify-content: flex-start; flex-wrap: wrap; }
     .guest-listing-actions .field-help { flex: 1 1 220px; margin: 0; }
+    .hostel-photo-manager { margin: 14px 0; }
+    .hostel-photo-upload { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; padding: 14px 0; }
+    .hostel-photo-upload label { min-width: min(100%, 280px); display: grid; gap: 6px; color: var(--muted); font-size: 12px; font-weight: 700; }
+    .hostel-photo-upload input { min-height: 40px; max-width: 100%; padding: 7px; border: 1px solid var(--line); border-radius: 7px; background: #fff; }
+    .hostel-photo-upload-status { flex: 1 1 100%; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+    .hostel-photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; }
+    .hostel-photo-item { min-width: 0; margin: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 9px; background: #fff; }
+    .hostel-photo-item img { width: 100%; aspect-ratio: 4 / 3; display: block; background: #edf0ea; object-fit: cover; }
+    .hostel-photo-item figcaption { padding: 9px; display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 11px; }
+    .hostel-photo-delete { min-height: 30px; padding: 0 9px; border: 1px solid #e8c7c1; border-radius: 6px; color: #8e3527; background: #fff8f6; font-size: 10px; font-weight: 700; cursor: pointer; }
     @media (max-width: 600px) {
       .guest-listing-head { align-items: flex-start; flex-direction: column; }
       .guest-listing-fields { grid-template-columns: 1fr; }

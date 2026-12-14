@@ -11,9 +11,11 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+from fastapi import HTTPException, UploadFile
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from PIL import Image
+from starlette.datastructures import Headers
 
 import httpx
 
@@ -112,6 +114,8 @@ def resident_form(**overrides: str) -> dict[str, str]:
     form = {
         "name": "Asha Resident",
         "mobile": "+919876543210",
+        "contact_email": "asha.resident@example.com",
+        "family_member_name": "Asha's Parent",
         "emergency_contact": "9876543211",
         "emergency_contact_relationship": "Parent",
         "aadhaar": "123456789012",
@@ -278,10 +282,16 @@ def test_resident_email_schema_migrates_from_phone_rate_limits(tmp_path: Path, m
     database.initialize_database()
 
     with database.transaction() as connection:
-        connection.execute("DELETE FROM schema_migrations WHERE version IN (34, 35)")
+        connection.execute("DELETE FROM schema_migrations WHERE version IN (34, 35, 36, 37)")
         connection.execute("DROP INDEX active_resident_email_hash")
         connection.execute("ALTER TABLE residents DROP COLUMN resident_email_hash")
         connection.execute("ALTER TABLE residents DROP COLUMN resident_email_ciphertext")
+        connection.execute("ALTER TABLE residents DROP COLUMN advance_amount_paise")
+        connection.execute("ALTER TABLE residents DROP COLUMN refundable_amount_paise")
+        connection.execute("ALTER TABLE residents DROP COLUMN contact_email_ciphertext")
+        connection.execute("ALTER TABLE residents DROP COLUMN family_member_name_ciphertext")
+        connection.execute("ALTER TABLE registration_applications DROP COLUMN contact_email_ciphertext")
+        connection.execute("ALTER TABLE registration_applications DROP COLUMN family_member_name_ciphertext")
         connection.execute("ALTER TABLE hostels DROP COLUMN terms_version")
         connection.execute("ALTER TABLE hostels DROP COLUMN terms_text")
         connection.execute("ALTER TABLE registration_applications DROP COLUMN terms_accepted_text")
@@ -311,12 +321,21 @@ def test_resident_email_schema_migrates_from_phone_rate_limits(tmp_path: Path, m
         assert connection.execute(
             "SELECT 1 FROM schema_migrations WHERE version = 35"
         ).fetchone()
+        assert connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = 36"
+        ).fetchone()
+        assert {"advance_amount_paise", "refundable_amount_paise"} <= resident_columns
+        assert {"contact_email_ciphertext", "family_member_name_ciphertext"} <= resident_columns
         hostel_columns = {row[1] for row in connection.execute("PRAGMA table_info(hostels)").fetchall()}
         application_columns = {
             row[1] for row in connection.execute("PRAGMA table_info(registration_applications)").fetchall()
         }
         assert {"terms_text", "terms_version"} <= hostel_columns
         assert "terms_accepted_text" in application_columns
+        assert {"contact_email_ciphertext", "family_member_name_ciphertext"} <= application_columns
+        assert connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = 37"
+        ).fetchone()
         assert connection.execute("SELECT COUNT(*) FROM resident_login_rate_limits").fetchone()[0] == 0
     with database.transaction() as connection, pytest.raises(sqlite3.IntegrityError):
         connection.execute(
@@ -686,6 +705,76 @@ def test_guest_listing_is_owner_opt_in_and_returns_safe_vacancy_summary(logged_i
     assert within_budget.json() == {"hostels": []}
 
 
+def test_hostel_photos_are_owner_managed_limited_and_visible_only_when_published(logged_in_client):
+    client, csrf = logged_in_client
+    headers = {"X-CSRF-Token": csrf}
+    upload_url = "/api/hostels/test-hostel/photos"
+    uploaded = client.post(
+        upload_url,
+        headers=headers,
+        files={"photo": ("hostel.png", PERSON_PNG, "image/png")},
+    )
+    assert uploaded.status_code == 201
+    photo_id = uploaded.json()["id"]
+    assert uploaded.json()["size_bytes"] == len(PERSON_PNG)
+
+    owner_gallery = client.get(upload_url)
+    assert owner_gallery.status_code == 200, owner_gallery.text
+    assert owner_gallery.json()["count"] == 1
+    assert owner_gallery.json()["total_bytes"] == len(PERSON_PNG)
+    assert owner_gallery.json()["photos"][0]["id"] == photo_id
+    assert client.get(f"/api/guest/hostels/test-hostel/photos/{photo_id}").status_code == 404
+
+    oversized = client.post(
+        upload_url,
+        headers=headers,
+        files={"photo": ("too-large.png", b"x" * (config.MAX_DOCUMENT_BYTES + 1), "image/png")},
+    )
+    assert oversized.status_code == 413
+    assert client.get(upload_url).json()["count"] == 1
+
+    publish = client.put(
+        "/api/hostels/test-hostel/public-listing",
+        headers=headers,
+        json={
+            "public_listing": True,
+            "location": "Madhapur, Hyderabad",
+            "contact_phone": "9876543210",
+            "latitude": 17.4483,
+            "longitude": 78.3915,
+        },
+    )
+    assert publish.status_code == 200
+    listing = client.get("/api/guest/hostels").json()["hostels"][0]
+    assert listing["photos"] == [f"/api/guest/hostels/test-hostel/photos/{photo_id}"]
+    public_photo = client.get(listing["photos"][0])
+    assert public_photo.status_code == 200
+    assert public_photo.content.startswith(b"\x89PNG")
+
+    for index in range(9):
+        response = client.post(
+            upload_url,
+            headers=headers,
+            files={"photo": (f"hostel-{index}.png", PERSON_PNG, "image/png")},
+        )
+        assert response.status_code == 201
+    at_limit = client.get(upload_url)
+    assert at_limit.json()["count"] == 10
+    over_limit = client.post(
+        upload_url,
+        headers=headers,
+        files={"photo": ("extra.png", PERSON_PNG, "image/png")},
+    )
+    assert over_limit.status_code == 409
+
+    removed = client.delete(
+        f"{upload_url}/{photo_id}",
+        headers=headers,
+    )
+    assert removed.status_code == 200
+    assert client.get(f"/api/guest/hostels/test-hostel/photos/{photo_id}").status_code == 404
+
+
 def test_sqlite_guest_listing_migration_adds_missing_hostel_fields(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -758,13 +847,19 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
     assert response.status_code == 200
     assert 'rel="canonical" href="https://havenhostels.arvzen.com/"' in response.text
     assert 'name="description"' in response.text
-    assert 'href="/static/app.css?v=20261213-hostel-terms-editor"' in response.text
-    assert 'src="/static/app.js?v=20261213-payment-history"' in response.text
+    assert response.headers["permissions-policy"] == "camera=(), microphone=(), geolocation=(self)"
+    assert 'href="/static/app.css?v=20261214-hostel-photos"' in response.text
+    assert 'src="/static/app.js?v=20261214-hostel-photos"' in response.text
+    assert 'href="/guest/">Find a hostel</a>' in response.text
+    assert 'href="/resident/">Resident portal</a>' in response.text
+    assert 'href="/owner/app">Owner app</a>' in response.text
     assert 'id="landing-screen"' in response.text
     assert 'id="hostel-app"' in response.text
     assert 'id="platform-app"' in response.text
     assert 'data-view="payments"' in response.text
     assert 'id="payments-view"' in response.text
+    assert 'data-view="photos"' in response.text
+    assert 'id="photos-view"' in response.text
     assert 'id="join-modal"' in response.text
     for password_rule in ("length", "uppercase", "lowercase", "number", "special"):
         assert f'data-password-rule="{password_rule}"' in response.text
@@ -1480,7 +1575,12 @@ def test_checked_out_residents_can_be_searched(logged_in_client):
     assert checkin.status_code == 201
     resident_id = checkin.json()["id"]
 
-    checkout = client.delete(f"/api/residents/{resident_id}", headers=headers)
+    assert client.post(f"/api/residents/{resident_id}/payment", headers=headers).status_code == 200
+    checkout = client.post(
+        f"/api/residents/{resident_id}/checkout",
+        json={"refund_amount": "0.00", "settlement_confirmed": True},
+        headers=headers,
+    )
     assert checkout.status_code == 200
 
     found = client.get("/api/residents/checked-out?search=Exited%20Search")
@@ -1500,6 +1600,75 @@ def test_checked_out_residents_can_be_searched(logged_in_client):
     assert details.json()["name"] == "Exited Search Guest"
 
 
+def test_checkout_requires_settlement_records_refunds_and_lists_scheduled_exits(logged_in_client):
+    client, csrf = logged_in_client
+    headers = {"X-CSRF-Token": csrf}
+    checkin = client.post(
+        "/api/residents",
+        data=resident_form(name="Settlement Guest"),
+        files=resident_uploads(),
+        headers=headers,
+    )
+    assert checkin.status_code == 201
+    resident_id = checkin.json()["id"]
+
+    direct_checkout = client.delete(f"/api/residents/{resident_id}", headers=headers)
+    assert direct_checkout.status_code == 405
+
+    unpaid_checkout = client.post(
+        f"/api/residents/{resident_id}/checkout",
+        json={"refund_amount": "0.00", "settlement_confirmed": True},
+        headers=headers,
+    )
+    assert unpaid_checkout.status_code == 409
+    assert client.get(f"/api/residents/{resident_id}").json()["checked_out_at"] is None
+
+    assert client.post(f"/api/residents/{resident_id}/payment", headers=headers).status_code == 200
+    planned_date = (date.today() + timedelta(days=1)).isoformat()
+    scheduled = client.patch(
+        f"/api/residents/{resident_id}/planned-checkout",
+        json={"planned_checkout_date": planned_date},
+        headers=headers,
+    )
+    assert scheduled.status_code == 200
+    scheduled_exits = client.get("/api/scheduled-exits")
+    assert scheduled_exits.status_code == 200
+    assert scheduled_exits.json()["pagination"]["total"] == 1
+    assert scheduled_exits.json()["residents"][0]["id"] == resident_id
+    assert scheduled_exits.json()["residents"][0]["planned_checkout_date"] == planned_date
+
+    too_large_refund = client.post(
+        f"/api/residents/{resident_id}/checkout",
+        json={"refund_amount": "1250.51", "settlement_confirmed": True},
+        headers=headers,
+    )
+    assert too_large_refund.status_code == 422
+    checkout = client.post(
+        f"/api/residents/{resident_id}/checkout",
+        json={"refund_amount": "150.25", "settlement_confirmed": True},
+        headers=headers,
+    )
+    assert checkout.status_code == 200
+    assert checkout.json()["refund_amount_paise"] == 15025
+    assert client.get("/api/scheduled-exits").json()["pagination"]["total"] == 0
+
+    details = client.get(f"/api/residents/{resident_id}")
+    assert details.status_code == 200
+    assert details.json()["net_received_paise"] == 110025
+    dashboard = client.get("/api/dashboard").json()
+    assert dashboard["summary"]["received_this_month_paise"] == 110025
+    refund_rows = [entry for entry in dashboard["payments"] if entry["entry_type"] == "refund"]
+    assert len(refund_rows) == 1
+    assert refund_rows[0]["amount_paise"] == -15025
+    with database.read_connection() as connection:
+        refund_entry = connection.execute(
+            "SELECT entry_type, amount_paise, balance_delta_paise "
+            "FROM resident_account_entries WHERE resident_ref = ? AND entry_type = 'refund'",
+            (resident_id,),
+        ).fetchone()
+    assert tuple(refund_entry) == ("refund", 15025, 0)
+
+
 def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tmp_path: Path):
     client, csrf = logged_in_client
     headers = {"X-CSRF-Token": csrf}
@@ -1516,6 +1685,7 @@ def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tm
         headers=headers,
     )
     assert missing_relationship.status_code == 422
+    aadhaar_pdf = b"%PDF-1.7\n% Manual resident Aadhaar test document\n"
     assert client.post(
         "/api/residents",
         data=resident_form(
@@ -1526,7 +1696,7 @@ def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tm
         ),
         files={
             "person_photo": ("person.png", PERSON_PNG, "image/png"),
-            "aadhaar_photo": ("aadhaar.png", AADHAAR_PNG, "image/png"),
+            "aadhaar_photo": ("aadhaar.pdf", aadhaar_pdf, "application/pdf"),
         },
         headers=headers,
     ).status_code == 201
@@ -1542,18 +1712,23 @@ def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tm
     details = client.get(f"/api/residents/{resident['id']}")
     assert details.status_code == 200
     assert details.json()["aadhaar"] == "123456789012"
+    assert resident["contact_email"] == "asha.resident@example.com"
+    assert resident["family_member_name"] == "Asha's Parent"
     assert resident["emergency_contact"] == "+919123456789"
     assert resident["emergency_contact_relationship"] == "Parent"
     assert resident["purpose_of_stay"] == "Work"
     assert resident["office_address"] == "12 Example Road"
     with database.read_connection() as connection:
         stored_resident = connection.execute(
-            "SELECT emergency_contact_ciphertext, emergency_contact_relationship_ciphertext, "
+            "SELECT contact_email_ciphertext, family_member_name_ciphertext, "
+            "emergency_contact_ciphertext, emergency_contact_relationship_ciphertext, "
             "purpose_of_stay_ciphertext, office_address_ciphertext "
             "FROM residents WHERE id = ?",
             (resident["id"],),
         ).fetchone()
     assert stored_resident["emergency_contact_ciphertext"] != "+919123456789"
+    assert stored_resident["contact_email_ciphertext"] != "asha.resident@example.com"
+    assert stored_resident["family_member_name_ciphertext"] != "Asha's Parent"
     assert stored_resident["emergency_contact_relationship_ciphertext"] != "Parent"
     assert stored_resident["purpose_of_stay_ciphertext"] != "Work"
     assert stored_resident["office_address_ciphertext"] != "12 Example Road"
@@ -1563,6 +1738,7 @@ def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tm
     assert dashboard["summary"]["paid_count"] == 0
     assert dashboard["summary"]["received_this_month_paise"] == 0
     assert [document["kind"] for document in resident["documents"]] == ["person_photo", "aadhaar_photo"]
+    assert resident["documents"][1]["media_type"] == "application/pdf"
 
     planned_checkout_date = (date.today() + timedelta(days=30)).isoformat()
     planned_checkout = client.patch(
@@ -1601,9 +1777,11 @@ def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tm
 
     for document in resident["documents"]:
         download = client.get(document["url"])
-        expected = PERSON_PNG if document["kind"] == "person_photo" else AADHAAR_PNG
+        expected = PERSON_PNG if document["kind"] == "person_photo" else aadhaar_pdf
         assert download.status_code == 200
         assert download.content == expected
+        if document["kind"] == "aadhaar_photo":
+            assert download.headers["content-disposition"].endswith('.pdf"')
         encrypted_path = next(config.DOCUMENTS_DIR.glob("*.enc"))
         assert encrypted_path.read_bytes() != expected
 
@@ -1622,17 +1800,24 @@ def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tm
             "room": "101",
             "bed_number": 2,
             "amount_paise": 125050,
+            "entry_type": "payment",
             "hostel_name": "Test Hostel",
         }
     ]
 
-    checkout = client.delete(f"/api/residents/{resident['id']}", headers=headers)
+    checkout = client.post(
+        f"/api/residents/{resident['id']}/checkout",
+        json={"refund_amount": "0.00", "settlement_confirmed": True},
+        headers=headers,
+    )
     assert checkout.status_code == 200
     after_checkout = client.get("/api/dashboard").json()
     assert after_checkout["summary"]["occupied"] == 0
     assert after_checkout["summary"]["available"] == 4
     assert after_checkout["summary"]["paid_count"] == 0
     assert after_checkout["summary"]["received_this_month_paise"] == 125050
+
+
     assert next(room for room in after_checkout["rooms"] if room["id"] == "room-101")["beds"][1]["occupied"] is False
     assert next(room for room in after_checkout["rooms"] if room["id"] == "room-101")["beds"][1]["vacating"] is False
 
@@ -1660,6 +1845,59 @@ def test_full_checkin_payment_checkout_and_encrypted_backup(logged_in_client, tm
         assert b"123456789012" not in archive.read("hostel.sqlite3")
 
 
+def test_only_owner_can_download_resident_documents(logged_in_client):
+    client, csrf = logged_in_client
+    headers = {"X-CSRF-Token": csrf}
+    created = client.post(
+        "/api/residents",
+        data=resident_form(),
+        files=resident_uploads(),
+        headers=headers,
+    )
+    assert created.status_code == 201
+    resident = next(
+        row for row in client.get("/api/dashboard").json()["residents"]
+        if row["id"] == created.json()["id"]
+    )
+    document = resident["documents"][0]
+
+    owner_download = client.get(document["url"])
+    assert owner_download.status_code == 200
+    assert owner_download.headers["content-disposition"].endswith('.png"')
+
+    with database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO staff (id, owner_id, username, password_hash, role, created_at) "
+            "VALUES (?, ?, ?, ?, 'warden', ?)",
+            ("document-warden", "admin-id", "document-warden", hash_password("Warden-password1!"), "2026-01-01T00:00:00+00:00"),
+        )
+    warden_login = client.post(
+        "/api/session",
+        json={"username": "document-warden", "password": "Warden-password1!"},
+    )
+    assert warden_login.status_code == 200
+    assert client.get(document["url"]).status_code == 403
+    assert client.get(document["preview_url"]).status_code == 200
+
+
+def test_aadhaar_pdf_upload_limit_is_10_mib():
+    async def read_document(contents: bytes):
+        upload = UploadFile(
+            file=BytesIO(contents),
+            filename="aadhaar.pdf",
+            headers=Headers({"content-type": "application/pdf"}),
+        )
+        return await main_module.read_optional_aadhaar_document(upload, "Aadhaar document")
+
+    max_bytes = 10 * 1024 * 1024
+    valid_pdf = b"%PDF-1.7\n" + b"x" * (max_bytes - len(b"%PDF-1.7\n"))
+    assert asyncio.run(read_document(valid_pdf)) == (valid_pdf, "application/pdf")
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(read_document(valid_pdf + b"x"))
+    assert error.value.status_code == 413
+
+
 def test_add_resident_requires_only_checkin_essentials(logged_in_client):
     client, csrf = logged_in_client
     headers = {"X-CSRF-Token": csrf}
@@ -1683,12 +1921,36 @@ def test_add_resident_requires_only_checkin_essentials(logged_in_client):
     assert details["office_address"] == ""
     assert details["documents"] == []
     assert details["amount_due_paise"] == 0
+    assert details["advance_amount_paise"] == 0
+    assert details["refundable_amount_paise"] == 0
 
     for field in ("name", "mobile", "room", "bed_number", "joining_date", "payment_status"):
         missing_essential = dict(essentials)
         missing_essential.pop(field)
         response = client.post("/api/residents", data=missing_essential, headers=headers)
         assert response.status_code == 422, field
+
+
+def test_add_resident_saves_advance_and_refundable_amounts(logged_in_client):
+    client, csrf = logged_in_client
+    created = client.post(
+        "/api/residents",
+        data=resident_form(advance_amount="5000.25", refundable_amount="3000.75"),
+        files=resident_uploads(),
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert created.status_code == 201
+
+    details = client.get(f"/api/residents/{created.json()['id']}").json()
+    assert details["advance_amount_paise"] == 500025
+    assert details["refundable_amount_paise"] == 300075
+
+    invalid_amount = client.post(
+        "/api/residents",
+        data=resident_form(advance_amount="-1"),
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert invalid_amount.status_code == 422
 
 
 def test_add_resident_validates_optional_details_when_provided(logged_in_client):
@@ -1746,6 +2008,8 @@ def test_resident_profile_can_be_completed_securely_later(logged_in_client):
         )
 
     profile = {
+        "contact_email": "guest@example.com",
+        "family_member_name": "Asha Parent",
         "emergency_contact": "91234 56789",
         "emergency_contact_relationship": "Parent",
         "purpose_of_stay": "Other",
@@ -1764,6 +2028,12 @@ def test_resident_profile_can_be_completed_securely_later(logged_in_client):
         headers=headers,
     )
     assert invalid_aadhaar.status_code == 422
+    invalid_contact_email = client.patch(
+        f"/api/residents/{resident_id}/profile",
+        json={**profile, "contact_email": "not-an-email"},
+        headers=headers,
+    )
+    assert invalid_contact_email.status_code == 422
 
     saved = client.patch(
         f"/api/residents/{resident_id}/profile",
@@ -1772,6 +2042,8 @@ def test_resident_profile_can_be_completed_securely_later(logged_in_client):
     )
     assert saved.status_code == 200
     details = client.get(f"/api/residents/{resident_id}").json()
+    assert details["contact_email"] == "guest@example.com"
+    assert details["family_member_name"] == "Asha Parent"
     assert details["emergency_contact"] == "+919123456789"
     assert details["emergency_contact_relationship"] == "Parent"
     assert details["aadhaar_is_partial"] is True
@@ -1782,12 +2054,15 @@ def test_resident_profile_can_be_completed_securely_later(logged_in_client):
 
     with database.read_connection() as connection:
         stored_profile = connection.execute(
-            "SELECT emergency_contact_ciphertext, emergency_contact_relationship_ciphertext, "
+            "SELECT contact_email_ciphertext, family_member_name_ciphertext, "
+            "emergency_contact_ciphertext, emergency_contact_relationship_ciphertext, "
             "purpose_of_stay_ciphertext, office_address_ciphertext "
             "FROM residents WHERE id = ?",
             (resident_id,),
         ).fetchone()
     assert stored_profile["emergency_contact_ciphertext"] != "+919123456789"
+    assert stored_profile["contact_email_ciphertext"] != "guest@example.com"
+    assert stored_profile["family_member_name_ciphertext"] != "Asha Parent"
     assert stored_profile["emergency_contact_relationship_ciphertext"] != "Parent"
     assert stored_profile["purpose_of_stay_ciphertext"] != "Other: Internship"
     assert stored_profile["office_address_ciphertext"] != "12 Example Road"
@@ -2359,8 +2634,13 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     registration_page = client.get(invite.json()["path"])
     assert registration_page.status_code == 200
     assert 'data-photo-preview-for="guest-photo"' in registration_page.text
+    assert 'data-upload-size-warning-for="guest-photo" role="alert" hidden' in registration_page.text
+    assert 'data-upload-size-warning-for="aadhaar-photo" role="alert" hidden' in registration_page.text
+    assert 'name="contact_email" type="email"' in registration_page.text
+    assert 'name="family_member_name"' in registration_page.text
     assert 'name="emergency_contact"' in registration_page.text
     assert 'name="emergency_contact_relationship"' in registration_page.text
+    assert '<select id="guest-emergency-relationship" name="emergency_contact_relationship">' in registration_page.text
     assert 'name="purpose_of_stay"' in registration_page.text
     assert 'name="purpose_other"' in registration_page.text
     assert 'name="office_address"' in registration_page.text
@@ -2369,9 +2649,9 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     assert 'name="aadhaar" type="password" inputmode="numeric" pattern="[0-9 ]{12,14}" maxlength="14" autocomplete="off" required' in registration_page.text
     assert 'name="purpose_of_stay" required' in registration_page.text
     assert 'name="office_address" maxlength="300" autocomplete="street-address" placeholder="Workplace or college address" required' in registration_page.text
-    assert 'name="aadhaar_photo" type="file" accept="image/jpeg,image/png,image/webp" required' in registration_page.text
+    assert 'name="aadhaar_photo" type="file" accept="application/pdf,image/jpeg,image/png,image/webp" required' in registration_page.text
     assert registration_page.text.count("up to 10 MB.") == 2
-    assert 'src="/static/registration.js?v=20261213-registration-upload-10mb"' in registration_page.text
+    assert 'src="/static/registration.js?v=20261214-upload-size-alerts"' in registration_page.text
     assert "Encrypted backups may retain older copies." in registration_page.text
     assert "<details class=" in registration_page.text
     assert 'id="registration-terms-content"' in registration_page.text
@@ -2395,6 +2675,8 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     required_registration_data = {
         "name": "New Joiner",
         "mobile": "9876543210",
+        "contact_email": "guest@example.com",
+        "family_member_name": "Asha Parent",
         "emergency_contact": "91234 56789",
         "emergency_contact_relationship": "Parent",
         "aadhaar": "123456789012",
@@ -2409,6 +2691,7 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
         "aadhaar_photo": ("aadhaar.png", PERSON_PNG, "image/png"),
     }
     for required_field in (
+        "family_member_name",
         "emergency_contact",
         "emergency_contact_relationship",
         "aadhaar",
@@ -2476,11 +2759,23 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     )
     assert missing_other_details.status_code == 422
 
+    invalid_contact_email = client.post(
+        f"/api/join/{token}",
+        data={**required_registration_data, "contact_email": "not-an-email"},
+        files=registration_files,
+    )
+    assert invalid_contact_email.status_code == 422
+
+    pdf_registration_files = dict(registration_files)
+    aadhaar_pdf = b"%PDF-1.4\n% Haven Hostel test document\n"
+    pdf_registration_files["aadhaar_photo"] = ("aadhaar.pdf", aadhaar_pdf, "application/pdf")
     submitted = client.post(
         f"/api/join/{token}",
         data={
             "name": "New Joiner",
             "mobile": "98765 43210",
+            "contact_email": " Guest@Example.com ",
+            "family_member_name": "Asha Parent",
             "emergency_contact": "91234 56789",
             "emergency_contact_relationship": "Parent",
             "aadhaar": "123456789012",
@@ -2491,7 +2786,7 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
             "terms_accepted": "true",
             "terms_version": "hostel-rules-v2",
         },
-        files=registration_files,
+        files=pdf_registration_files,
     )
     assert submitted.status_code == 201
     assert client.post(
@@ -2504,6 +2799,8 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     application = workspace["applications"][0]
     assert application["name"] == "New Joiner"
     assert application["mobile"] == "+919876543210"
+    assert application["contact_email"] == "guest@example.com"
+    assert application["family_member_name"] == "Asha Parent"
     assert application["emergency_contact"] == "+919123456789"
     assert application["emergency_contact_relationship"] == "Parent"
     assert application["purpose_of_stay"] == "Other: Volunteer work"
@@ -2514,14 +2811,21 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     assert application["terms_version"] == "hostel-rules-v2"
     assert {document["kind"] for document in application["documents"]} == {"person_photo", "aadhaar_photo"}
     assert application["documents"][0]["kind"] == "person_photo"
+    assert application["documents"][1]["media_type"] == "application/pdf"
     application_preview = client.get(application["documents"][0]["preview_url"])
     assert application_preview.status_code == 200
     assert application_preview.content == PERSON_PNG
     assert application_preview.headers["content-disposition"].startswith("inline")
     assert application_preview.headers["cache-control"] == "no-store"
+    assert client.get(application["documents"][1]["preview_url"]).status_code == 415
+    application_download = client.get(application["documents"][1]["url"])
+    assert application_download.status_code == 200
+    assert application_download.content == aadhaar_pdf
+    assert application_download.headers["content-disposition"].endswith('.pdf"')
     with database.read_connection() as connection:
         stored_application = connection.execute(
-            "SELECT name_ciphertext, mobile_ciphertext, emergency_contact_ciphertext, "
+            "SELECT name_ciphertext, mobile_ciphertext, contact_email_ciphertext, "
+            "family_member_name_ciphertext, emergency_contact_ciphertext, "
             "emergency_contact_relationship_ciphertext, aadhaar_ciphertext, "
             "purpose_of_stay_ciphertext, office_address_ciphertext, terms_accepted_at, terms_version, "
             "terms_accepted_text "
@@ -2530,6 +2834,8 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
         ).fetchone()
     assert stored_application["name_ciphertext"] != "New Joiner"
     assert stored_application["mobile_ciphertext"] != "+919876543210"
+    assert stored_application["contact_email_ciphertext"] != "guest@example.com"
+    assert stored_application["family_member_name_ciphertext"] != "Asha Parent"
     assert stored_application["emergency_contact_ciphertext"] != "+919123456789"
     assert stored_application["emergency_contact_relationship_ciphertext"] != "Parent"
     assert stored_application["aadhaar_ciphertext"] != "123456789012"
@@ -2544,6 +2850,8 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
         "joining_date": "2026-11-13",
         "payment_status": "paid",
         "monthly_rent": 7000,
+        "advance_amount": 15000.25,
+        "refundable_amount": 10000.25,
     }
     invalid_approval = client.post(
         f"/api/registration-applications/{application['id']}/approve",
@@ -2561,6 +2869,8 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     dashboard = client.get("/api/dashboard").json()
     resident = next(item for item in dashboard["residents"] if item["id"] == approval.json()["resident_id"])
     assert resident["name"] == "New Joiner"
+    assert resident["contact_email"] == "guest@example.com"
+    assert resident["family_member_name"] == "Asha Parent"
     assert resident["emergency_contact"] == "+919123456789"
     assert resident["emergency_contact_relationship"] == "Parent"
     assert resident["purpose_of_stay"] == "Other: Volunteer work"
@@ -2568,6 +2878,8 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     assert resident["room"] == "101"
     assert resident["bed_number"] == 3
     assert resident["monthly_rent_paise"] == 700000
+    assert resident["advance_amount_paise"] == 1500025
+    assert resident["refundable_amount_paise"] == 1000025
     assert resident["whatsapp_opt_in"] is False
     assert resident["terms_accepted_at"] == application["terms_accepted_at"]
     assert [document["kind"] for document in resident["documents"]] == ["person_photo", "aadhaar_photo"]
@@ -2652,15 +2964,25 @@ def test_retention_cron_removes_expired_records_and_documents_but_keeps_backups(
     )
     assert checkin.status_code == 201
     resident_id = checkin.json()["id"]
-    assert client.delete(f"/api/residents/{resident_id}", headers=headers).status_code == 200
+    assert client.post(
+        f"/api/residents/{resident_id}/checkout",
+        json={"refund_amount": "0.00", "settlement_confirmed": True},
+        headers=headers,
+    ).status_code == 200
 
-    invite = client.post("/api/registration-invites", json={"hostel_id": "test-hostel"}, headers=headers)
+    invite = client.post(
+        "/api/registration-invites",
+        json={"hostel_id": "test-hostel"},
+        headers=headers,
+    )
+    assert invite.status_code == 201
     token = invite.json()["path"].split("/")[-1]
     application_response = client.post(
         f"/api/join/{token}",
         data={
             "name": "Expired Applicant",
             "mobile": "9876543210",
+            "family_member_name": "Applicant's Parent",
             "emergency_contact": "9123456789",
             "emergency_contact_relationship": "Parent",
             "aadhaar": "123456789012",
@@ -2675,7 +2997,7 @@ def test_retention_cron_removes_expired_records_and_documents_but_keeps_backups(
             "aadhaar_photo": ("aadhaar.png", PERSON_PNG, "image/png"),
         },
     )
-    assert application_response.status_code == 201
+    assert application_response.status_code == 201, application_response.text
     application_id = client.get("/api/registration-workspace").json()["applications"][0]["id"]
 
     expired_at = (datetime.now(timezone.utc) - timedelta(days=120)).isoformat()
@@ -2907,7 +3229,11 @@ def test_whatsapp_broadcast_sends_only_to_active_opted_in_guests(logged_in_clien
         )
         assert response.status_code == 201
         residents.append(response.json()["id"])
-    assert client.delete(f"/api/residents/{residents[2]}", headers=headers).status_code == 200
+    assert client.post(
+        f"/api/residents/{residents[2]}/checkout",
+        json={"refund_amount": "0.00", "settlement_confirmed": True},
+        headers=headers,
+    ).status_code == 200
 
     monkeypatch.setattr(config, "WHATSAPP_ACCESS_TOKEN", "test-token")
     monkeypatch.setattr(config, "WHATSAPP_PHONE_NUMBER_ID", "test-phone-id")
@@ -4401,6 +4727,32 @@ def test_admin_can_correct_room_number_without_losing_resident_assignment(logged
     assert dict(room) == {"id": "room-101", "floor_id": "test-floor-1", "room_number": "102"}
     assert stored_resident["room_id"] == "room-101"
     assert stored_resident["bed_number"] == 2
+    increased_capacity = client.patch(
+        "/api/rooms/room-101/beds",
+        json={"share_count": 6},
+        headers=headers,
+    )
+    assert increased_capacity.status_code == 200
+    assert increased_capacity.json()["previous_share_count"] == 4
+    assert increased_capacity.json()["share_count"] == 6
+    too_small_for_resident = client.patch(
+        "/api/rooms/room-101/beds",
+        json={"share_count": 1},
+        headers=headers,
+    )
+    assert too_small_for_resident.status_code == 409
+    assert "higher-numbered beds" in too_small_for_resident.json()["detail"]
+    reduced_capacity = client.patch(
+        "/api/rooms/room-101/beds",
+        json={"share_count": 2},
+        headers=headers,
+    )
+    assert reduced_capacity.status_code == 200
+    capacity_dashboard = client.get("/api/dashboard").json()
+    changed_room = next(room for room in capacity_dashboard["rooms"] if room["id"] == "room-101")
+    assert changed_room["share_count"] == 2
+    assert [bed["number"] for bed in changed_room["beds"]] == [1, 2]
+    assert capacity_dashboard["residents"][0]["bed_number"] == 2
 
 
 def test_admin_can_copy_existing_floor_layout_to_selected_empty_floor(logged_in_client):
@@ -4615,7 +4967,11 @@ def test_room_delete_requires_vacancy_and_retains_resident_history(logged_in_cli
     occupied_delete = client.delete("/api/rooms/room-101", headers=platform_headers)
     assert occupied_delete.status_code == 409
 
-    assert client.delete(f"/api/residents/{resident_id}", headers=headers).status_code == 200
+    assert client.post(
+        f"/api/residents/{resident_id}/checkout",
+        json={"refund_amount": "0.00", "settlement_confirmed": True},
+        headers=headers,
+    ).status_code == 200
     deleted = client.delete("/api/rooms/room-101", headers=platform_headers)
     assert deleted.status_code == 200
     assert deleted.json() == {"status": "deleted", "room_number": "101"}
@@ -4668,7 +5024,11 @@ def test_hostel_delete_requires_vacancy_and_archives_all_rooms(logged_in_client)
     occupied_delete = client.delete(f"/api/hostels/{hostel_id}", headers=platform_headers)
     assert occupied_delete.status_code == 409
 
-    assert client.delete(f"/api/residents/{resident_id}", headers=headers).status_code == 200
+    assert client.post(
+        f"/api/residents/{resident_id}/checkout",
+        json={"refund_amount": "0.00", "settlement_confirmed": True},
+        headers=headers,
+    ).status_code == 200
     deleted = client.delete(f"/api/hostels/{hostel_id}", headers=platform_headers)
     assert deleted.status_code == 200
     dashboard = client.get("/api/dashboard").json()

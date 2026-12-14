@@ -54,6 +54,8 @@ a { color: inherit; }
 .hostel-card-head { display: flex; justify-content: space-between; gap: 12px; }
 .hostel-card h3 { margin: 0; font-size: 19px; }
 .hostel-area { margin: 7px 0 0; color: var(--muted); font-size: 13px; }
+.hostel-photo-gallery { display: flex; gap: 9px; margin: 16px 0 4px; overflow-x: auto; overscroll-behavior-inline: contain; scroll-snap-type: x mandatory; }
+.hostel-photo-gallery img { width: 100%; max-width: 250px; height: 170px; flex: 0 0 72%; border-radius: 11px; background: #e9eee8; object-fit: cover; scroll-snap-align: start; }
 .distance-badge { height: fit-content; padding: 6px 9px; border-radius: 20px; color: var(--green-dark); background: #eaf1ec; font-size: 11px; font-weight: 700; white-space: nowrap; }
 .hostel-availability { margin: 17px 0 10px; font-size: 13px; font-weight: 700; }
 .room-options { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
