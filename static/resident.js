@@ -141,12 +141,24 @@
 
   $('#complaint-form').addEventListener('submit', async event => {
     event.preventDefault();
-    const button = event.currentTarget.querySelector('button[type="submit"]');
+    const form = event.currentTarget;
+    const button = form.querySelector('button[type="submit"]');
     button.disabled = true;
-    portalStatus.textContent = 'Sending complaint…';
+    portalStatus.textContent = 'Preparing complaint…';
     try {
-      await api('/api/resident/complaints', { method: 'POST', body: new FormData(event.currentTarget) });
-      event.currentTarget.reset();
+      const photoInput = form.elements.namedItem('photo');
+      const payload = new FormData(form);
+      const file = photoInput.files[0];
+      if (file) {
+        const prepared = await window.prepareImageForUpload(
+          file,
+          message => { portalStatus.textContent = message; },
+        );
+        payload.set('photo', prepared, prepared.name);
+      }
+      portalStatus.textContent = 'Sending complaint…';
+      await api('/api/resident/complaints', { method: 'POST', body: payload });
+      form.reset();
       await loadDashboard();
       portalStatus.textContent = 'Your complaint was sent to the owner.';
     } catch (error) {

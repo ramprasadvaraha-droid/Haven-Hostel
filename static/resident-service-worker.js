@@ -1,5 +1,13 @@
-const CACHE_NAME = 'haven-resident-shell-v2';
-const APP_SHELL = ['/resident/', '/static/resident.css', '/static/resident.js'];
+const CACHE_NAME = 'haven-resident-shell-v3';
+const APP_SHELL = [
+  '/resident/',
+  '/static/resident.css',
+  '/static/resident.js',
+  '/static/image-compression.js',
+  '/static/image-quality-worker.js',
+  '/static/vendor/browser-image-compression-2.0.2.js',
+  '/static/vendor/ssim-5.0.1.js',
+];
 
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(APP_SHELL)).then(() => self.skipWaiting()));

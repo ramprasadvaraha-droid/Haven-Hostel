@@ -10,47 +10,6 @@
   const purposeOther = form.querySelector('[name="purpose_other"]');
   const purposeOtherField = form.querySelector('#purpose-other-field');
   const maxPhotoBytes = 10 * 1024 * 1024;
-  const targetPhotoBytes = 1_700_000;
-
-  async function compressPhoto(file) {
-    if (file.type === 'application/pdf' || file.size <= targetPhotoBytes) return file;
-
-    let bitmap;
-    try {
-      bitmap = await createImageBitmap(file);
-    } catch {
-      throw new Error(`Could not prepare ${file.name} for upload. Please choose a different photo.`);
-    }
-
-    try {
-      let maxDimension = 2200;
-      for (let resizePass = 0; resizePass < 4; resizePass += 1) {
-        const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-        const context = canvas.getContext('2d');
-        if (!context) throw new Error('Photo processing is unavailable in this browser.');
-
-        context.fillStyle = '#fff';
-        context.fillRect(0, 0, canvas.width, canvas.height);
-        context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-
-        for (const quality of [0.88, 0.82, 0.76, 0.7, 0.64]) {
-          const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
-          if (blob?.size <= targetPhotoBytes) {
-            const name = `${file.name.replace(/\.[^.]+$/, '')}.jpg`;
-            return new File([blob], name, { type: 'image/jpeg', lastModified: file.lastModified });
-          }
-        }
-        maxDimension = Math.floor(maxDimension * 0.8);
-      }
-    } finally {
-      bitmap.close();
-    }
-
-    throw new Error(`Could not reduce ${file.name} enough to upload. Please choose a smaller photo.`);
-  }
 
   function updateConditionalFields() {
     const hasEmergencyContact = Boolean(emergencyContact.value.trim());
@@ -169,17 +128,17 @@
     const submitLabel = submit.textContent;
     message.hidden = true;
     try {
-      showMessage('Preparing photos for upload…');
-      const preparedPhotos = await Promise.all(photoInputs.map(async input => {
+      const preparedPhotos = [];
+      for (const input of photoInputs) {
         const file = input.files[0];
-        return file ? [input, await compressPhoto(file)] : null;
-      }));
+        if (!file || file.type === 'application/pdf') continue;
+        const prepared = await window.prepareImageForUpload(file, showMessage);
+        preparedPhotos.push([input, prepared]);
+      }
       const body = new FormData(form);
       for (const preparedPhoto of preparedPhotos) {
-        if (preparedPhoto) {
-          const [input, file] = preparedPhoto;
-          body.set(input.name, file, file.name);
-        }
+        const [input, file] = preparedPhoto;
+        body.set(input.name, file, file.name);
       }
       body.set('consent', 'true');
       showMessage('Submitting your registration…');

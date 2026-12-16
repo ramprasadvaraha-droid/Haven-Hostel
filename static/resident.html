@@ -7,6 +7,9 @@
   <meta name="description" content="View your hostel rent, room, notices, and resident services.">
   <link rel="manifest" href="/resident/manifest.webmanifest">
   <link rel="stylesheet" href="/static/resident.css">
+  <script src="/static/vendor/browser-image-compression-2.0.2.js" defer></script>
+  <script src="/static/vendor/ssim-5.0.1.js" defer></script>
+  <script src="/static/image-compression.js" defer></script>
   <script src="/static/resident.js" defer></script>
   <title>Resident portal | Haven Hostel</title>
 </head>
@@ -92,6 +95,7 @@
           <label>Photo (optional)
             <input name="photo" type="file" accept="image/jpeg,image/png,image/webp">
           </label>
+          <p class="muted">Photos are optimized on this device only if quality checks pass; otherwise the original is used.</p>
           <button class="primary-button" type="submit">Send complaint</button>
         </form>
         <h3 class="subheading">Your requests</h3>

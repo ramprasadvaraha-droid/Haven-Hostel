@@ -612,6 +612,9 @@
     .resident-request-status { color: var(--green-dark); font-size: 11px; text-transform: capitalize; }
     .registration-tools, .registration-link-row { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; padding: 14px; }
     .registration-tools .field { width: min(320px, 100%); }
+    .registration-whatsapp-consent { display: flex; align-items: flex-start; gap: 8px; max-width: 440px; color: var(--muted); font-size: 11px; line-height: 1.45; }
+    .registration-whatsapp-consent input { width: 15px; min-height: 15px; margin: 2px 0 0; flex: 0 0 auto; }
+    .registration-link-row .field-help { width: 100%; margin: 0; }
     .hostel-terms-editor { display: grid; grid-template-columns: minmax(0, 1fr); align-items: stretch; }
     .hostel-terms-editor .hostel-terms-field { display: grid; gap: 7px; width: 100%; }
     .hostel-terms-editor textarea { width: 100%; min-height: 360px; padding: 10px; border: 1px solid var(--line); border-radius: 5px; color: var(--ink); background: white; font: inherit; line-height: 1.55; resize: vertical; }

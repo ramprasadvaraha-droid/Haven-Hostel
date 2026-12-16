@@ -450,7 +450,23 @@ class PublicListingUpdateRequest(BaseModel):
 
 class RegistrationInviteRequest(BaseModel):
     hostel_id: str = Field(min_length=1, max_length=64)
-    expires_in_days: int = Field(default=7, ge=1, le=30)
+    whatsapp_number: str = Field(min_length=10, max_length=20, pattern=r"^\+?[0-9\s().-]{10,20}$")
+    whatsapp_consent: bool = False
+    expires_in_minutes: int = Field(default=10, ge=1, le=60)
+
+    @field_validator("whatsapp_number")
+    @classmethod
+    def normalize_whatsapp_number(cls, number: str) -> str:
+        digits = re.sub(r"\D", "", number)
+        if digits.startswith("00"):
+            digits = digits[2:]
+        if len(digits) == 10:
+            digits = f"91{digits}"
+        elif digits.startswith("0") and len(digits) == 11:
+            digits = f"91{digits[1:]}"
+        if not 10 <= len(digits) <= 15:
+            raise ValueError("Enter a WhatsApp number with 10 to 15 digits.")
+        return digits
 
 
 class HostelTermsRequest(BaseModel):
@@ -7725,14 +7741,26 @@ def registration_workspace(staff: dict[str, str] = Depends(require_admin_read)) 
 
 
 @app.post("/api/registration-invites", status_code=201)
-def create_registration_invite(
+async def create_registration_invite(
     payload: RegistrationInviteRequest,
     staff: dict[str, str] = Depends(require_admin),
 ) -> dict[str, str]:
+    if not payload.whatsapp_consent:
+        raise HTTPException(
+            status_code=422,
+            detail="Confirm that the joiner agreed to receive this one-time WhatsApp registration invitation.",
+        )
+    if not config.WHATSAPP_ACCESS_TOKEN or not config.WHATSAPP_PHONE_NUMBER_ID:
+        raise HTTPException(status_code=503, detail="WhatsApp Cloud API credentials are not configured.")
+    if not config.WHATSAPP_REGISTRATION_TEMPLATE or not config.WHATSAPP_REGISTRATION_LANGUAGE:
+        raise HTTPException(
+            status_code=503,
+            detail="Configure the approved WhatsApp registration template name and exact language before creating an invitation.",
+        )
     now = datetime.now(timezone.utc)
     token = new_token()
     invite_id = str(uuid.uuid4())
-    expires_at = (now + timedelta(days=payload.expires_in_days)).isoformat()
+    expires_at = (now + timedelta(minutes=payload.expires_in_minutes)).isoformat()
     with database.transaction() as connection:
         hostel = connection.execute(
             "SELECT id, name FROM hostels WHERE id = ? AND owner_id = ? AND active = 1",
@@ -7753,7 +7781,32 @@ def create_registration_invite(
             invite_id,
             {"hostel_id": hostel["id"], "expires_at": expires_at},
         )
-    return {"id": invite_id, "path": f"/register/{token}", "expires_at": expires_at}
+    path = f"/register/{token}"
+    link = f"{PUBLIC_SITE_URL}{path}"
+    delivery_status = "submitted"
+    delivery_error = ""
+    try:
+        await _send_whatsapp_template_message(
+            payload.whatsapp_number,
+            config.WHATSAPP_REGISTRATION_TEMPLATE,
+            config.WHATSAPP_REGISTRATION_LANGUAGE,
+            [hostel["name"], link],
+        )
+    except (httpx.HTTPError, HTTPException) as error:
+        delivery_status = "failed"
+        delivery_error = _whatsapp_delivery_failure_reason(error)
+        logger.warning(
+            "WhatsApp registration invitation delivery failed for invite %s: %s",
+            invite_id,
+            delivery_error,
+        )
+    return {
+        "id": invite_id,
+        "path": path,
+        "expires_at": expires_at,
+        "whatsapp_status": delivery_status,
+        "whatsapp_error": delivery_error,
+    }
 
 
 @app.post("/api/registration-invites/{invite_id}/revoke")

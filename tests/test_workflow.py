@@ -850,10 +850,13 @@ def test_landing_page_links_to_separate_auth_pages(logged_in_client):
     assert 'name="description"' in response.text
     assert response.headers["permissions-policy"] == "camera=(), microphone=(), geolocation=(self)"
     assert 'href="/static/app.css?v=20261214-hostel-photos"' in response.text
-    assert 'src="/static/app.js?v=20261214-hostel-photos"' in response.text
+    assert 'src="/static/app.js?v=20261216-adaptive-image-compression"' in response.text
     assert 'href="/guest/">Find a hostel</a>' in response.text
     assert 'href="/resident/">Resident portal</a>' in response.text
     assert 'href="/owner/app">Owner app</a>' in response.text
+    assert "Create &amp; send invitation" in response.text
+    assert "one-time WhatsApp registration invitation" in response.text
+    assert "expires after 10 minutes" in response.text
     assert 'id="landing-screen"' in response.text
     assert 'id="hostel-app"' in response.text
     assert 'id="platform-app"' in response.text
@@ -2621,16 +2624,95 @@ def test_roster_import_rejects_duplicate_capacity_cross_owner_and_full_aadhaar(l
     assert cross_owner.status_code == 404
 
 
+def enable_registration_whatsapp(monkeypatch: pytest.MonkeyPatch, sender=None):
+    monkeypatch.setattr(config, "WHATSAPP_ACCESS_TOKEN", "test-token")
+    monkeypatch.setattr(config, "WHATSAPP_PHONE_NUMBER_ID", "test-phone-id")
+    monkeypatch.setattr(config, "WHATSAPP_REGISTRATION_TEMPLATE", "registration_invite")
+    monkeypatch.setattr(config, "WHATSAPP_REGISTRATION_LANGUAGE", "en")
+
+    async def fake_send(*_args):
+        return None
+
+    monkeypatch.setattr(main_module, "_send_whatsapp_template_message", sender or fake_send)
+
+
+def test_registration_invite_requires_recipient_consent_and_approved_template(
+    logged_in_client,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    client, csrf = logged_in_client
+    headers = {"X-CSRF-Token": csrf}
+    enable_registration_whatsapp(monkeypatch)
+    monkeypatch.setattr(config, "WHATSAPP_REGISTRATION_TEMPLATE", "")
+    payload = {
+        "hostel_id": "test-hostel",
+        "whatsapp_number": "9876543210",
+        "whatsapp_consent": True,
+    }
+    missing_template = client.post("/api/registration-invites", json=payload, headers=headers)
+    assert missing_template.status_code == 503
+    assert "approved WhatsApp registration template" in missing_template.json()["detail"]
+
+    monkeypatch.setattr(config, "WHATSAPP_REGISTRATION_TEMPLATE", "registration_invite")
+    payload["whatsapp_consent"] = False
+    missing_consent = client.post("/api/registration-invites", json=payload, headers=headers)
+    assert missing_consent.status_code == 422
+    assert "joiner agreed" in missing_consent.json()["detail"]
+
+
+def test_registration_invite_keeps_link_when_whatsapp_send_fails(logged_in_client, monkeypatch: pytest.MonkeyPatch):
+    async def fail_send(*_args):
+        raise httpx.ConnectError("WhatsApp unavailable")
+
+    enable_registration_whatsapp(monkeypatch, fail_send)
+    client, csrf = logged_in_client
+    response = client.post(
+        "/api/registration-invites",
+        json={
+            "hostel_id": "test-hostel",
+            "whatsapp_number": "9876543210",
+            "whatsapp_consent": True,
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert response.status_code == 201
+    assert response.json()["whatsapp_status"] == "failed"
+    assert "ConnectError" in response.json()["whatsapp_error"]
+    assert client.get(response.json()["path"]).status_code == 200
+
+
 def test_joiner_registration_invite_review_and_approval(logged_in_client, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(main_module, "PUBLIC_REGISTRATION_SUBMIT_RATE_LIMIT", 50)
+    request_started_at = datetime.now(timezone.utc)
+    sent_messages = []
+
+    async def fake_send(to: str, template_name: str, language: str, parameters: list[str]) -> None:
+        sent_messages.append((to, template_name, language, parameters))
+
+    enable_registration_whatsapp(monkeypatch, fake_send)
     client, csrf = logged_in_client
     headers = {"X-CSRF-Token": csrf}
     invite = client.post(
         "/api/registration-invites",
-        json={"hostel_id": "test-hostel"},
+        json={
+            "hostel_id": "test-hostel",
+            "whatsapp_number": "9876543210",
+            "whatsapp_consent": True,
+        },
         headers=headers,
     )
     assert invite.status_code == 201
+    assert invite.json()["whatsapp_status"] == "submitted"
+    expires_at = datetime.fromisoformat(invite.json()["expires_at"])
+    assert timedelta(minutes=9, seconds=59) <= expires_at - request_started_at <= timedelta(minutes=10, seconds=1)
+    assert sent_messages == [
+        (
+            "919876543210",
+            "registration_invite",
+            "en",
+            ["Test Hostel", f"{main_module.PUBLIC_SITE_URL}{invite.json()['path']}"],
+        )
+    ]
     token = invite.json()["path"].split("/")[-1]
     registration_page = client.get(invite.json()["path"])
     assert registration_page.status_code == 200
@@ -2652,7 +2734,10 @@ def test_joiner_registration_invite_review_and_approval(logged_in_client, monkey
     assert 'name="office_address" maxlength="300" autocomplete="street-address" placeholder="Workplace or college address" required' in registration_page.text
     assert 'name="aadhaar_photo" type="file" accept="application/pdf,image/jpeg,image/png,image/webp" required' in registration_page.text
     assert registration_page.text.count("up to 10 MB.") == 2
-    assert 'src="/static/registration.js?v=20261214-upload-size-alerts"' in registration_page.text
+    assert 'src="/static/vendor/browser-image-compression-2.0.2.js"' in registration_page.text
+    assert 'src="/static/vendor/ssim-5.0.1.js"' in registration_page.text
+    assert 'src="/static/image-compression.js"' in registration_page.text
+    assert 'src="/static/registration.js?v=20261216-adaptive-image-compression"' in registration_page.text
     assert "Encrypted backups may retain older copies." in registration_page.text
     assert "<details class=" in registration_page.text
     assert 'id="registration-terms-content"' in registration_page.text
@@ -2963,6 +3048,7 @@ def test_retention_cron_removes_expired_records_and_documents_but_keeps_backups(
 ):
     client, csrf = logged_in_client
     headers = {"X-CSRF-Token": csrf}
+    enable_registration_whatsapp(monkeypatch)
     monkeypatch.setattr(config, "CRON_SECRET", "test-cron-secret")
 
     checkin = client.post(
@@ -2981,10 +3067,13 @@ def test_retention_cron_removes_expired_records_and_documents_but_keeps_backups(
 
     invite = client.post(
         "/api/registration-invites",
-        json={"hostel_id": "test-hostel"},
+        json={
+            "hostel_id": "test-hostel",
+            "whatsapp_number": "9876543210",
+            "whatsapp_consent": True,
+        },
         headers=headers,
     )
-    assert invite.status_code == 201
     token = invite.json()["path"].split("/")[-1]
     application_response = client.post(
         f"/api/join/{token}",
@@ -3449,12 +3538,17 @@ def test_scheduled_whatsapp_payment_reminders_run_every_other_day_until_paid(
     assert len(sent) == 2
 
 
-def test_joiner_registration_invite_can_be_revoked(logged_in_client):
+def test_joiner_registration_invite_can_be_revoked(logged_in_client, monkeypatch: pytest.MonkeyPatch):
     client, csrf = logged_in_client
+    enable_registration_whatsapp(monkeypatch)
     headers = {"X-CSRF-Token": csrf}
     invite = client.post(
         "/api/registration-invites",
-        json={"hostel_id": "test-hostel"},
+        json={
+            "hostel_id": "test-hostel",
+            "whatsapp_number": "9876543210",
+            "whatsapp_consent": True,
+        },
         headers=headers,
     )
     assert invite.status_code == 201

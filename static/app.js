@@ -737,7 +737,7 @@
         ? `<p class="field-help">Add missing resident photos later. Uploads are encrypted in the configured private document storage.</p>${missingDocuments.map(([kind, label]) => `
           <form class="resident-document-upload" data-resident-document-upload data-resident-id="${escapeHTML(resident.id)}">
             <input type="hidden" name="kind" value="${kind}">
-            <div class="field"><label>${label}<input type="file" name="document" accept="${kind === 'aadhaar_photo' ? 'application/pdf,' : ''}image/jpeg,image/png,image/webp" required></label><div class="field-help">JPEG, PNG, or WebP up to 10 MB${kind === 'aadhaar_photo' ? ', or PDF up to 10 MB' : ''}.</div><span class="field-help upload-size-warning" data-upload-size-warning role="alert" hidden></span></div>
+            <div class="field"><label>${label}<input type="file" name="document" accept="${kind === 'aadhaar_photo' ? 'application/pdf,' : ''}image/jpeg,image/png,image/webp" required></label><div class="field-help">JPEG, PNG, or WebP up to 10 MB${kind === 'aadhaar_photo' ? ', or PDF up to 10 MB' : ''}. Images are quality-checked locally; PDFs are unchanged.</div><span class="field-help upload-size-warning" data-upload-size-warning role="alert" hidden></span></div>
             <button class="secondary-button" type="submit">Upload ${label.toLowerCase()}</button>
             <span class="field-help" data-upload-status role="status"></span>
           </form>`).join('')}`
@@ -1375,7 +1375,7 @@
       ? workspace.invites.map(invite => {
         const active = !invite.used_at && !invite.revoked_at && Date.parse(invite.expires_at) > now;
         const status = invite.revoked_at ? 'Revoked' : invite.used_at ? 'Application submitted' : active ? 'Active' : 'Expired';
-        return `<article class="registration-card"><div class="registration-card-head"><div><h3 class="registration-card-title">${escapeHTML(invite.hostel_name)}</h3><div class="registration-card-meta">Expires ${escapeHTML(formatDate(invite.expires_at.slice(0, 10)))} · ${status}</div></div>${active ? `<button class="booking-cancel" type="button" data-revoke-registration-invite="${escapeHTML(invite.id)}">Revoke</button>` : ''}</div></article>`;
+        return `<article class="registration-card"><div class="registration-card-head"><div><h3 class="registration-card-title">${escapeHTML(invite.hostel_name)}</h3><div class="registration-card-meta">Expires ${escapeHTML(formatDateTime(invite.expires_at))} · ${status}</div></div>${active ? `<button class="booking-cancel" type="button" data-revoke-registration-invite="${escapeHTML(invite.id)}">Revoke</button>` : ''}</div></article>`;
       }).join('')
       : '<div class="table-empty">No registration links created yet.</div>';
 
@@ -1518,7 +1518,7 @@
       return `<section class="section hostel-photo-manager" data-hostel-photo-manager data-hostel-id="${escapeHTML(hostel.id)}">
         <div class="section-head"><div><h2 class="section-title">${escapeHTML(hostel.name)}</h2><div class="section-subtitle">${data.count} / ${HOSTEL_PHOTO_LIMIT} photos · ${formatFileSize(data.total_bytes)} / 100 MB</div></div></div>
         <div class="hostel-photo-upload">
-          <label>Choose photos<input type="file" accept="image/jpeg,image/png,image/webp" multiple data-hostel-photo-input ${atLimit ? 'disabled' : ''}><span class="field-help">JPEG, PNG, or WebP. Maximum 10 MB per photo.</span></label>
+          <label>Choose photos<input type="file" accept="image/jpeg,image/png,image/webp" multiple data-hostel-photo-input ${atLimit ? 'disabled' : ''}><span class="field-help">JPEG, PNG, or WebP. Maximum 10 MB per photo; images are optimized locally only when quality checks pass.</span></label>
           <button class="primary-button" type="button" data-hostel-photo-upload="${escapeHTML(hostel.id)}" disabled>Upload selected photos</button>
           <span class="hostel-photo-upload-status" data-hostel-photo-status role="alert"></span>
         </div>
@@ -1554,11 +1554,8 @@
       message = `Select no more than ${HOSTEL_PHOTO_LIMIT - data.count} additional photo${HOSTEL_PHOTO_LIMIT - data.count === 1 ? '' : 's'}.`;
     } else {
       const oversized = files.find(file => file.size > HOSTEL_PHOTO_SIZE_LIMIT);
-      const selectedBytes = files.reduce((total, file) => total + file.size, 0);
       if (oversized) {
         message = `${oversized.name} exceeds 10 MB. Choose a smaller photo.`;
-      } else if (data.total_bytes + selectedBytes > HOSTEL_PHOTO_TOTAL_LIMIT) {
-        message = 'The selected photos would exceed the 100 MB total limit.';
       }
     }
     status.textContent = message || (files.length ? `${files.length} photo${files.length === 1 ? '' : 's'} selected.` : '');
@@ -1827,6 +1824,7 @@
       }
     }
     const submit = joinForm.querySelector('button[type="submit"]');
+    const photoStatus = $('#join-photo-status');
     submit.disabled = true;
     $('#form-error').hidden = true;
     const payload = new FormData(joinForm);
@@ -1835,6 +1833,15 @@
       if (!joinForm.elements.namedItem(name).files.length) payload.delete(name);
     });
     try {
+      for (const name of ['person_photo', 'aadhaar_photo']) {
+        const file = joinForm.elements.namedItem(name).files[0];
+        if (!file || file.type === 'application/pdf') continue;
+        const prepared = await window.prepareImageForUpload(
+          file,
+          message => { photoStatus.textContent = message; },
+        );
+        payload.set(name, prepared, prepared.name);
+      }
       await apiRequest('/api/residents', { method: 'POST', body: payload });
       closeJoinModal();
       await refreshDashboard();
@@ -1843,6 +1850,7 @@
       $('#form-error').textContent = error.message;
       $('#form-error').hidden = false;
     } finally {
+      photoStatus.textContent = '';
       submit.disabled = false;
     }
   });
@@ -1930,9 +1938,16 @@
       submit.disabled = true;
       status.textContent = 'Uploading encrypted document…';
       try {
+        const file = documentInput.files[0];
+        const prepared = await window.prepareImageForUpload(
+          file,
+          message => { status.textContent = message; },
+        );
+        const payload = new FormData(form);
+        payload.set('document', prepared, prepared.name);
         await apiRequest(`/api/residents/${encodeURIComponent(residentId)}/documents`, {
           method: 'POST',
-          body: new FormData(form),
+          body: payload,
         });
       } catch (error) {
         status.textContent = error.message;
@@ -2726,12 +2741,25 @@
       const files = [...input.files];
       const hostelId = photoUploadButton.dataset.hostelPhotoUpload;
       const status = manager.querySelector('[data-hostel-photo-status]');
+      const currentTotalBytes = (hostelPhotosById.get(hostelId) || { total_bytes: 0 }).total_bytes;
       let uploaded = 0;
       let uploadError = '';
       photoUploadButton.disabled = true;
       input.disabled = true;
       try {
+        const preparedFiles = [];
         for (const file of files) {
+          const prepared = await window.prepareImageForUpload(
+            file,
+            message => { status.textContent = message; },
+          );
+          preparedFiles.push(prepared);
+        }
+        const preparedBytes = preparedFiles.reduce((total, file) => total + file.size, 0);
+        if (currentTotalBytes + preparedBytes > HOSTEL_PHOTO_TOTAL_LIMIT) {
+          throw new Error('The selected photos would exceed the 100 MB total limit after compression.');
+        }
+        for (const file of preparedFiles) {
           status.textContent = `Uploading photo ${uploaded + 1} of ${files.length}…`;
           const payload = new FormData();
           payload.append('photo', file, file.name);
@@ -3061,8 +3089,15 @@
     if (event.target.closest('#create-registration-invite')) {
       const submit = $('#create-registration-invite');
       const whatsappInput = $('#registration-whatsapp');
+      const consentInput = $('#registration-whatsapp-consent');
       whatsappInput.setCustomValidity('');
       if (!whatsappInput.reportValidity()) return;
+      if (!consentInput.checked) {
+        consentInput.setCustomValidity('Confirm that the joiner agreed to receive this WhatsApp invitation.');
+        consentInput.reportValidity();
+        return;
+      }
+      consentInput.setCustomValidity('');
       let recipient = whatsappInput.value.replace(/\D/g, '');
       if (recipient.startsWith('00')) recipient = recipient.slice(2);
       if (recipient.length === 10) recipient = `91${recipient}`;
@@ -3076,14 +3111,25 @@
       try {
         const invite = await apiRequest('/api/registration-invites', {
           method: 'POST',
-          body: JSON.stringify({ hostel_id: $('#registration-hostel-select').value, expires_in_days: 7 }),
+          body: JSON.stringify({
+            hostel_id: $('#registration-hostel-select').value,
+            whatsapp_number: recipient,
+            whatsapp_consent: consentInput.checked,
+            expires_in_minutes: 10,
+          }),
         });
         const link = new URL(invite.path, window.location.origin).toString();
         $('#registration-invite-url').value = link;
-        $('#registration-invite-whatsapp').href = `https://wa.me/${recipient}?text=${encodeURIComponent(`Please complete your Haven Hostel registration: ${link}`)}`;
+        $('#registration-invite-status').textContent = invite.whatsapp_status === 'submitted'
+          ? 'Registration invitation submitted to WhatsApp automatically.'
+          : `The registration link was created, but WhatsApp could not send it: ${invite.whatsapp_error}`;
         $('#registration-invite-result').hidden = false;
+        consentInput.checked = false;
+        whatsappInput.value = '';
         await refreshDashboard();
-        showToast('Single-use registration link created. Share it with the new joiner.');
+        showToast(invite.whatsapp_status === 'submitted'
+          ? 'Registration invitation submitted to WhatsApp.'
+          : 'Registration link created, but automatic WhatsApp sending failed.');
       } catch (error) {
         showToast(error.message);
       } finally {
