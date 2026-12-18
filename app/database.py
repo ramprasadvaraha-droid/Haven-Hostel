@@ -173,6 +173,7 @@ CREATE TABLE IF NOT EXISTS residents (
     mobile_ciphertext TEXT NOT NULL,
     resident_email_ciphertext TEXT,
     resident_email_hash TEXT,
+    password_hash TEXT,
     contact_email_ciphertext TEXT,
     family_member_name_ciphertext TEXT,
     emergency_contact_ciphertext TEXT,
@@ -244,6 +245,8 @@ CREATE TABLE IF NOT EXISTS resident_login_sessions (
     token_hash TEXT PRIMARY KEY,
     resident_id TEXT NOT NULL REFERENCES residents(id) ON DELETE CASCADE,
     csrf_token TEXT NOT NULL,
+    authentication_method TEXT NOT NULL DEFAULT 'email_code'
+        CHECK (authentication_method IN ('email_code', 'password')),
     expires_at TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -1296,6 +1299,19 @@ def initialize_database() -> None:
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (39, ?) ON CONFLICT DO NOTHING",
                     (now,),
                 )
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 40"
+            ).fetchone():
+                connection.execute("ALTER TABLE residents ADD COLUMN IF NOT EXISTS password_hash TEXT")
+                connection.execute(
+                    "ALTER TABLE resident_login_sessions ADD COLUMN IF NOT EXISTS "
+                    "authentication_method TEXT NOT NULL DEFAULT 'email_code' "
+                    "CHECK (authentication_method IN ('email_code', 'password'))"
+                )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (40, ?) ON CONFLICT DO NOTHING",
+                    (now,),
+                )
         return
     with read_connection() as connection:
         existing_tables = {
@@ -2195,6 +2211,27 @@ def initialize_database() -> None:
                 )
                 connection.execute(
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (39, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 40"
+            ).fetchone():
+                resident_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(residents)").fetchall()
+                }
+                if "password_hash" not in resident_columns:
+                    connection.execute("ALTER TABLE residents ADD COLUMN password_hash TEXT")
+                session_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(resident_login_sessions)").fetchall()
+                }
+                if "authentication_method" not in session_columns:
+                    connection.execute(
+                        "ALTER TABLE resident_login_sessions ADD COLUMN authentication_method "
+                        "TEXT NOT NULL DEFAULT 'email_code' "
+                        "CHECK (authentication_method IN ('email_code', 'password'))"
+                    )
+                connection.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (40, ?)",
                     (datetime.now(timezone.utc).isoformat(),),
                 )
             connection.execute(

@@ -33,15 +33,6 @@
   }
 
   async function initializeOwnerSignIn() {
-    const password = $('#owner-password');
-    const passwordToggle = $('#toggle-owner-password');
-    passwordToggle.addEventListener('click', () => {
-      const visible = password.type === 'password';
-      password.type = visible ? 'text' : 'password';
-      passwordToggle.setAttribute('aria-pressed', String(visible));
-      passwordToggle.setAttribute('aria-label', visible ? 'Hide password' : 'Show password');
-      passwordToggle.title = visible ? 'Hide password' : 'Show password';
-    });
     try {
       const session = await request('/api/session');
       if (session.user.onboarding_required) {

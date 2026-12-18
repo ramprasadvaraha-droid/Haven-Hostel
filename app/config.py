@@ -50,9 +50,12 @@ WHATSAPP_APP_SECRET = os.environ.get("WHATSAPP_APP_SECRET", "").strip()
 WHATSAPP_BUSINESS_NUMBER = os.environ.get("WHATSAPP_BUSINESS_NUMBER", "919963038969").strip().lstrip("+")
 WHATSAPP_API_VERSION = os.environ.get("WHATSAPP_API_VERSION", "v25.0").strip()
 HOSTEL_SMTP_HOST = os.environ.get("HOSTEL_SMTP_HOST", os.environ.get("SMTP_HOST", "")).strip()
-HOSTEL_SMTP_PORT = int(
-    os.environ.get("HOSTEL_SMTP_PORT", os.environ.get("SMTP_PORT", "587"))
-)
+try:
+    HOSTEL_SMTP_PORT = int(
+        os.environ.get("HOSTEL_SMTP_PORT", os.environ.get("SMTP_PORT", "587"))
+    )
+except (TypeError, ValueError):
+    HOSTEL_SMTP_PORT = 587
 HOSTEL_SMTP_USERNAME = os.environ.get(
     "HOSTEL_SMTP_USERNAME",
     os.environ.get("SMTP_USERNAME", ""),
@@ -72,6 +75,44 @@ HOSTEL_SMTP_USE_SSL = os.environ.get(
     "HOSTEL_SMTP_USE_SSL",
     os.environ.get("SMTP_USE_SSL", "false"),
 ).lower() == "true"
+
+
+def smtp_configuration_error() -> str | None:
+    if not HOSTEL_SMTP_HOST:
+        return "HOSTEL_SMTP_HOST is missing."
+    if not HOSTEL_SMTP_FROM:
+        return "HOSTEL_SMTP_FROM is missing."
+    if not 1 <= HOSTEL_SMTP_PORT <= 65535:
+        return "HOSTEL_SMTP_PORT must be between 1 and 65535."
+
+    oauth_values = (
+        HOSTEL_SMTP_OAUTH_CLIENT_ID,
+        HOSTEL_SMTP_OAUTH_CLIENT_SECRET,
+        HOSTEL_SMTP_OAUTH_REFRESH_TOKEN,
+    )
+    placeholder_values = (
+        "nee_gmail@gmail.com",
+        "nee_app_password",
+        "your-email@example.com",
+        "your-smtp-host",
+    )
+    if (
+        HOSTEL_SMTP_HOST.casefold() in placeholder_values
+        or HOSTEL_SMTP_USERNAME.casefold() in placeholder_values
+        or (
+            HOSTEL_SMTP_USERNAME
+            and not any(oauth_values)
+            and HOSTEL_SMTP_PASSWORD.casefold() in placeholder_values
+        )
+        or HOSTEL_SMTP_FROM.casefold() in placeholder_values
+    ):
+        return "SMTP contains placeholder values. Configure real credentials in the production environment."
+
+    if any(oauth_values) and not all(oauth_values):
+        return "All HOSTEL_SMTP_OAUTH_CLIENT_ID, HOSTEL_SMTP_OAUTH_CLIENT_SECRET, and HOSTEL_SMTP_OAUTH_REFRESH_TOKEN values are required."
+    if HOSTEL_SMTP_USERNAME and not any(oauth_values) and not HOSTEL_SMTP_PASSWORD:
+        return "HOSTEL_SMTP_PASSWORD is missing or SMTP OAuth is incomplete."
+    return None
 
 
 def encryption_key() -> bytes:

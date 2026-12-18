@@ -1,8 +1,10 @@
-const CACHE_NAME = 'haven-resident-shell-v3';
+const CACHE_NAME = 'haven-resident-shell-v5';
 const APP_SHELL = [
   '/resident/',
   '/static/resident.css',
+  '/static/password-visibility.css',
   '/static/resident.js',
+  '/static/password-visibility.js',
   '/static/image-compression.js',
   '/static/image-quality-worker.js',
   '/static/vendor/browser-image-compression-2.0.2.js',
