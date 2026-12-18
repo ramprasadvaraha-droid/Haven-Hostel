@@ -6,7 +6,10 @@
   const portalStatus = $('#portal-status');
   let csrfToken = '';
   let challengeId = '';
+  let otpRequestId = 0;
   let deferredInstallPrompt = null;
+  let residentHasPassword = false;
+  let residentAuthenticationMethod = 'email_code';
 
   function escapeHTML(value) {
     return String(value ?? '').replace(/[&<>"']/g, character => ({
@@ -40,6 +43,20 @@
   function setSignedIn(signedIn) {
     loginPanel.hidden = signedIn;
     portal.hidden = !signedIn;
+  }
+
+  function configurePasswordSettings(session) {
+    residentHasPassword = Boolean(session.has_password);
+    residentAuthenticationMethod = session.authentication_method || 'email_code';
+    const currentPasswordField = $('#resident-current-password-field');
+    currentPasswordField.hidden = !residentHasPassword || residentAuthenticationMethod !== 'password';
+    $('#resident-current-password').required = !currentPasswordField.hidden;
+    $('#resident-password-guidance').textContent = residentHasPassword
+      ? residentAuthenticationMethod === 'email_code'
+        ? 'Your email code was verified. You can set a new password here if you forgot the old one.'
+        : 'To change your password, enter your current password.'
+      : 'Create a password for faster sign-in next time. Email-code sign-in remains available for recovery.';
+    $('#resident-password-settings').open = residentAuthenticationMethod === 'email_code';
   }
 
   function clearPortalData() {
@@ -94,21 +111,55 @@
     setSignedIn(true);
   }
 
-  $('#email-form').addEventListener('submit', async event => {
+  $('#password-form').addEventListener('submit', async event => {
     event.preventDefault();
+    loginStatus.textContent = 'Signing in…';
+    try {
+      const payload = await api('/api/resident/login/password', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: $('#resident-email').value.trim(),
+          password: $('#resident-password').value,
+        }),
+      });
+      csrfToken = payload.csrf_token;
+      configurePasswordSettings(payload);
+      $('#resident-password').value = '';
+      loginStatus.textContent = '';
+      await loadDashboard();
+    } catch (error) {
+      loginStatus.textContent = error.message;
+    }
+  });
+
+  const requestEmailCodeButton = $('#use-email-code');
+  requestEmailCodeButton.addEventListener('click', async () => {
+    const emailInput = $('#resident-email');
+    if (!emailInput.reportValidity()) return;
+    if (requestEmailCodeButton.disabled) return;
+    const requestId = ++otpRequestId;
+    const requestedEmail = emailInput.value.trim();
+    requestEmailCodeButton.disabled = true;
     loginStatus.textContent = 'Sending a code…';
     try {
       const payload = await api('/api/resident/login/request', {
         method: 'POST',
-        body: JSON.stringify({ email: $('#resident-email').value.trim() }),
+        body: JSON.stringify({ email: requestedEmail }),
       });
+      if (requestId !== otpRequestId) return;
+      if (emailInput.value.trim() !== requestedEmail) {
+        loginStatus.textContent = 'The email changed while the code was being sent. Request a new code.';
+        return;
+      }
       challengeId = payload.challenge_id;
-      $('#email-form').hidden = true;
+      $('#password-form').hidden = true;
       $('#otp-form').hidden = false;
       loginStatus.textContent = payload.message;
       $('#resident-otp').focus();
     } catch (error) {
-      loginStatus.textContent = error.message;
+      if (requestId === otpRequestId) loginStatus.textContent = error.message;
+    } finally {
+      if (requestId === otpRequestId) requestEmailCodeButton.disabled = false;
     }
   });
 
@@ -121,6 +172,7 @@
         body: JSON.stringify({ challenge_id: challengeId, code: $('#resident-otp').value.trim() }),
       });
       csrfToken = payload.csrf_token;
+      configurePasswordSettings(payload);
       loginStatus.textContent = '';
       $('#otp-form').reset();
       await loadDashboard();
@@ -129,14 +181,47 @@
     }
   });
 
-  $('#change-email').addEventListener('click', () => {
+  $('#use-password').addEventListener('click', () => {
+    otpRequestId += 1;
+    requestEmailCodeButton.disabled = false;
     challengeId = '';
-    $('#email-form').hidden = false;
+    $('#password-form').hidden = false;
     $('#otp-form').hidden = true;
-    $('#resident-email').value = '';
     $('#resident-otp').value = '';
     loginStatus.textContent = '';
-    $('#resident-email').focus();
+    $('#resident-password').focus();
+  });
+
+  $('#resident-password-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const button = form.querySelector('button[type="submit"]');
+    const status = $('#resident-password-status');
+    const password = form.elements.namedItem('password').value;
+    const confirmation = form.elements.namedItem('password_confirmation').value;
+    if (password !== confirmation) {
+      status.textContent = 'The new passwords do not match.';
+      return;
+    }
+    button.disabled = true;
+    status.textContent = 'Saving password…';
+    try {
+      const result = await api('/api/resident/password', {
+        method: 'PUT',
+        body: JSON.stringify({
+          current_password: form.elements.namedItem('current_password').value,
+          password,
+        }),
+      });
+      configurePasswordSettings(result);
+      form.reset();
+      $('#resident-password-settings').open = true;
+      status.textContent = 'Password saved. You can sign in with your email and password.';
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
   });
 
   $('#complaint-form').addEventListener('submit', async event => {
@@ -202,9 +287,11 @@
     csrfToken = '';
     clearPortalData();
     setSignedIn(false);
-    $('#email-form').reset();
-    $('#email-form').hidden = false;
+    $('#password-form').reset();
+    $('#password-form').hidden = false;
     $('#otp-form').hidden = true;
+    $('#resident-password-form').reset();
+    $('#resident-password-status').textContent = '';
     loginStatus.textContent = logoutError || 'You have signed out.';
   });
 
@@ -229,6 +316,7 @@
   api('/api/resident/session')
     .then(async session => {
       csrfToken = session.csrf_token;
+      configurePasswordSettings(session);
       await loadDashboard();
     })
     .catch(() => setSignedIn(false));

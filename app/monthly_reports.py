@@ -40,14 +40,15 @@ def _money(paise: int) -> float:
     return paise / 100
 
 
-def _read_entries(connection, hostel_id: str, year: int):
+def _read_entries(connection, hostel_id: str, year: int, through_month: int):
+    cutoff = _month_end(year, through_month).isoformat()
     rows = connection.execute(
         "SELECT resident_ref, resident_name_ciphertext, resident_mobile_ciphertext, "
         "floor_number, room_number, bed_number, payment_due_date, entry_type, amount_paise, "
         "balance_delta_paise, effective_date, billing_period "
         "FROM resident_account_entries WHERE hostel_id = ? AND effective_date < ? "
         "ORDER BY effective_date, created_at, id",
-        (hostel_id, f"{year + 1:04d}-01-01"),
+        (hostel_id, cutoff),
     ).fetchall()
     grouped = defaultdict(list)
     for row in rows:
@@ -67,7 +68,7 @@ def build_annual_workbook(
     if not hostel:
         raise ValueError("Hostel not found.")
 
-    grouped = _read_entries(connection, hostel_id, year)
+    grouped = _read_entries(connection, hostel_id, year, through_month)
     workbook = Workbook()
     summary = workbook.active
     summary.title = "Annual Summary"
@@ -87,7 +88,7 @@ def build_annual_workbook(
     summary.append(summary_headers)
     month_sheets: list[tuple[str, list[int]]] = []
 
-    for month_index, month_name in enumerate(MONTHS, start=1):
+    for month_index, month_name in enumerate(MONTHS[:through_month], start=1):
         worksheet = workbook.create_sheet(month_name[:3])
         worksheet.append([f"{hostel['name']} Hostel - {month_name} {year}"])
         worksheet["A1"].font = TITLE_FONT
