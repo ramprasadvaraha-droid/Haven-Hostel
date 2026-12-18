@@ -1,83 +1,151 @@
+import hashlib
+import re
 import sqlite3
-from pathlib import Path
+import uuid
+from urllib.parse import urlsplit
 
 from app import config, database
-from app.storage import put_encrypted_blob
+from app.storage import put_encrypted_blob, read_encrypted_object
 
 
-TABLES = (
-    "staff",
-    "hostels",
-    "floors",
-    "rooms",
-    "residents",
-    "documents",
-    "audit_log",
-    "login_attempts",
+SCHEMA_TABLES = tuple(
+    dict.fromkeys(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", database.SCHEMA))
 )
+NON_TRANSFERRED_TABLES = frozenset(
+    {
+        "sessions",
+        "platform_sessions",
+        "platform_password_resets",
+        "staff_email_verifications",
+        "staff_password_resets",
+        "resident_login_challenges",
+        "resident_login_sessions",
+        "resident_login_rate_limits",
+        "booking_rate_limits",
+        "login_attempts",
+        "schema_migrations",
+    }
+)
+TABLES = tuple(table for table in SCHEMA_TABLES if table not in NON_TRANSFERRED_TABLES)
+DATA_TABLES = tuple(table for table in SCHEMA_TABLES if table != "schema_migrations")
+FILE_COLUMNS = {
+    "documents": ("encrypted_path",),
+    "hostel_photos": ("encrypted_path",),
+    "resident_complaint_photos": ("encrypted_path",),
+    "registration_applications": ("person_photo_path", "aadhaar_photo_path"),
+}
+
+
+def _assert_empty_target(connection, require_all_tables: bool = False) -> None:
+    existing_tables = {
+        row["table_name"]
+        for row in connection.execute(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'"
+        ).fetchall()
+    }
+    application_tables = set(SCHEMA_TABLES) & existing_tables
+    missing_tables = set(SCHEMA_TABLES) - application_tables
+    if require_all_tables and missing_tables:
+        raise RuntimeError("Postgres application schema is incomplete after initialization.")
+
+    nonempty_tables = [
+        table
+        for table in DATA_TABLES
+        if table in application_tables
+        and connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    ]
+    if nonempty_tables:
+        raise RuntimeError(
+            "The Postgres target contains application data; migration stopped without "
+            f"changing either database. Non-empty tables: {', '.join(nonempty_tables)}."
+        )
+
+
+def _validate_target_url() -> None:
+    parsed_url = urlsplit(config.DATABASE_URL)
+    if parsed_url.scheme not in {"postgres", "postgresql"} or not parsed_url.hostname:
+        raise RuntimeError("DATABASE_URL must be a direct Postgres connection string.")
+    if "-pooler" in parsed_url.hostname:
+        raise RuntimeError("Use a direct, non-pooler Postgres connection string for migration.")
+
+
+def _copy_encrypted_objects(source: sqlite3.Connection) -> dict[str, str]:
+    source_paths: set[str] = set()
+    for table, columns in FILE_COLUMNS.items():
+        for row in source.execute(
+            f"SELECT {', '.join(columns)} FROM {table}"
+        ).fetchall():
+            source_paths.update(str(row[column]) for column in columns if row[column])
+
+    migration_id = uuid.uuid4().hex
+    migrated_paths: dict[str, str] = {}
+    for source_path in sorted(source_paths):
+        digest = hashlib.sha256(source_path.encode("utf-8")).hexdigest()
+        encrypted_contents = read_encrypted_object(source_path)
+        migrated_paths[source_path] = put_encrypted_blob(
+            f"hostel-migration/{migration_id}/{digest}.enc",
+            encrypted_contents,
+        )
+    return migrated_paths
 
 
 def migrate() -> dict[str, int]:
     if not config.DATABASE_URL:
         raise RuntimeError("Set DATABASE_URL to the Neon Postgres connection string before migrating.")
-    if not config.BLOB_READ_WRITE_TOKEN:
-        raise RuntimeError("Set BLOB_READ_WRITE_TOKEN before migrating encrypted documents.")
+    _validate_target_url()
     if not config.DATABASE_PATH.is_file():
         raise RuntimeError(f"Local SQLite database not found at {config.DATABASE_PATH}.")
 
-    database.initialize_database()
-    with database.read_connection() as destination:
-        existing = {
-            table: destination.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in ("staff", "hostels", "residents")
-        }
-    if any(existing.values()):
-        raise RuntimeError("The Neon database is not empty. Migration stopped without changing either database.")
-
-    source = sqlite3.connect(config.DATABASE_PATH)
+    source = sqlite3.connect(f"{config.DATABASE_PATH.as_uri()}?mode=ro", uri=True)
     source.row_factory = sqlite3.Row
     try:
         source_tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        required_tables = set(TABLES) | {"schema_migrations"}
-        if not required_tables.issubset(source_tables):
+        if not set(SCHEMA_TABLES).issubset(source_tables):
             raise RuntimeError("The local database schema is incomplete; start the local app once to run migrations.")
         room_columns = {row[1] for row in source.execute("PRAGMA table_info(rooms)")}
         hostel_columns = {row[1] for row in source.execute("PRAGMA table_info(hostels)")}
         if "active" not in room_columns or "active" not in hostel_columns:
             raise RuntimeError("Run the latest local app migration before transferring data to Neon.")
 
-        source_documents = source.execute(
-            "SELECT id, encrypted_path FROM documents ORDER BY id"
-        ).fetchall()
-        migrated_document_paths: dict[str, str] = {}
-        for document in source_documents:
-            original_path = str(document["encrypted_path"])
-            filename = Path(original_path)
-            if filename.name != original_path or filename.suffix != ".enc":
-                raise RuntimeError("A local document path is invalid; migration stopped before importing records.")
-            document_path = config.DOCUMENTS_DIR / filename
-            if not document_path.is_file() or document_path.parent != config.DOCUMENTS_DIR:
-                raise RuntimeError("An encrypted document is missing; migration stopped before importing records.")
-            blob_path = f"resident-documents/migrated-{document['id']}.enc"
-            migrated_document_paths[document["id"]] = put_encrypted_blob(blob_path, document_path.read_bytes())
+        with database.read_connection() as destination:
+            _assert_empty_target(destination)
 
+        database.initialize_database()
+        migrated_file_paths = _copy_encrypted_objects(source)
         row_counts: dict[str, int] = {}
         with database.transaction() as destination:
+            destination.execute(
+                f"LOCK TABLE {', '.join(SCHEMA_TABLES)} IN SHARE ROW EXCLUSIVE MODE"
+            )
+            _assert_empty_target(destination, require_all_tables=True)
+
             for table in TABLES:
                 columns = [row[1] for row in source.execute(f"PRAGMA table_info({table})").fetchall()]
+                if not columns or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", column) for column in columns):
+                    raise RuntimeError(f"The local {table} table has invalid column names.")
                 placeholders = ", ".join("?" for _ in columns)
                 column_list = ", ".join(columns)
                 rows = source.execute(f"SELECT {column_list} FROM {table}").fetchall()
                 for row in rows:
                     values = [row[column] for column in columns]
-                    if table == "documents":
-                        path_index = columns.index("encrypted_path")
-                        values[path_index] = migrated_document_paths[row["id"]]
+                    for column in FILE_COLUMNS.get(table, ()):
+                        path_index = columns.index(column)
+                        if values[path_index]:
+                            values[path_index] = migrated_file_paths[str(values[path_index])]
+                    if table == "floors":
+                        active_index = columns.index("active")
+                        values[active_index] = bool(values[active_index])
                     destination.execute(
                         f"INSERT INTO {table} ({column_list}) VALUES ({placeholders})",
                         values,
                     )
                 row_counts[table] = len(rows)
+
+            for table, expected_count in row_counts.items():
+                actual_count = destination.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                if actual_count != expected_count:
+                    raise RuntimeError(f"Row-count verification failed for {table}.")
 
             max_audit_id = destination.execute("SELECT COALESCE(MAX(id), 0) FROM audit_log").fetchone()[0]
             if max_audit_id:
@@ -95,7 +163,10 @@ def main() -> None:
     print("Migration complete. Imported row counts:")
     for table, count in imported.items():
         print(f"  {table}: {count}")
-    print("Sessions were not transferred; staff must sign in again.")
+    print(
+        "Sessions, login codes, rate limits, login-attempt history, and source migration metadata "
+        "were not transferred; staff and residents must sign in again."
+    )
 
 
 if __name__ == "__main__":

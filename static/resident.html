@@ -7,9 +7,11 @@
   <meta name="description" content="View your hostel rent, room, notices, and resident services.">
   <link rel="manifest" href="/resident/manifest.webmanifest">
   <link rel="stylesheet" href="/static/resident.css">
+  <link rel="stylesheet" href="/static/password-visibility.css">
   <script src="/static/vendor/browser-image-compression-2.0.2.js" defer></script>
   <script src="/static/vendor/ssim-5.0.1.js" defer></script>
   <script src="/static/image-compression.js" defer></script>
+  <script src="/static/password-visibility.js" defer></script>
   <script src="/static/resident.js" defer></script>
   <title>Resident portal | Haven Hostel</title>
 </head>
@@ -29,17 +31,20 @@
     <section class="login-panel" id="login-panel" aria-labelledby="login-title">
       <p class="eyebrow">Your stay, in one place</p>
       <h1 id="login-title">Resident sign in</h1>
-      <p>Use the email address your hostel owner added to your resident record. We’ll send a one-time sign-in code to that email.</p>
-      <form id="email-form">
+      <p>Sign in with the email address your hostel owner added to your resident record and your password. First-time residents and anyone who forgot their password can verify by email code.</p>
+      <form id="password-form">
         <label for="resident-email">Registered email address</label>
         <input id="resident-email" name="email" type="email" autocomplete="email" required maxlength="254" placeholder="you@example.com">
-        <button class="primary-button" type="submit">Send email code</button>
+        <label for="resident-password">Password</label>
+        <input id="resident-password" name="password" type="password" autocomplete="current-password" required maxlength="200">
+        <button class="primary-button" type="submit">Sign in</button>
+        <button class="text-button" id="use-email-code" type="button">First time or forgot your password? Send an email code</button>
       </form>
       <form id="otp-form" hidden>
         <label for="resident-otp">6-digit verification code</label>
         <input id="resident-otp" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required>
-        <button class="primary-button" type="submit">Verify and sign in</button>
-        <button class="text-button" id="change-email" type="button">Use a different email</button>
+        <button class="primary-button" type="submit">Verify email code</button>
+        <button class="text-button" id="use-password" type="button">Return to password sign in</button>
       </form>
       <p class="form-status" id="login-status" role="status" aria-live="polite"></p>
       <p class="privacy-note">Your rent, room, and payment details are visible only after your email is verified.</p>
@@ -51,6 +56,27 @@
         <button class="text-button" id="resident-logout" type="button">Sign out</button>
       </div>
       <p class="form-status" id="portal-status" role="status" aria-live="polite"></p>
+      <details class="card" id="resident-password-settings">
+        <summary>Password settings</summary>
+        <p class="muted" id="resident-password-guidance"></p>
+        <form id="resident-password-form" class="portal-form">
+          <div class="resident-password-field" id="resident-current-password-field" hidden>
+            <label for="resident-current-password">Current password</label>
+            <input id="resident-current-password" name="current_password" type="password" autocomplete="current-password" maxlength="200">
+          </div>
+          <div class="resident-password-field">
+            <label for="resident-new-password">New password</label>
+            <input id="resident-new-password" name="password" type="password" autocomplete="new-password" minlength="8" maxlength="200" required>
+          </div>
+          <div class="resident-password-field">
+            <label for="resident-password-confirmation">Confirm new password</label>
+            <input id="resident-password-confirmation" name="password_confirmation" type="password" autocomplete="new-password" minlength="8" maxlength="200" required>
+          </div>
+          <p class="muted">Use at least 8 characters. Letters and numbers are fine; no special character is required.</p>
+          <button class="primary-button" type="submit">Save password</button>
+        </form>
+        <p class="form-status" id="resident-password-status" role="status" aria-live="polite"></p>
+      </details>
       <section class="overview-grid" aria-label="Rent and room overview">
         <article class="card rent-card">
           <p class="eyebrow">This month’s rent</p>

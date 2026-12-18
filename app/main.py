@@ -21,7 +21,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from email.message import EmailMessage
 from email.utils import parseaddr
 from io import BytesIO
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -55,7 +55,6 @@ from app.storage import (
     document_storage_ready,
     read_document,
     remove_encrypted_document,
-    remove_local_encrypted_document,
     save_encrypted_document,
 )
 from app.retention import purge_expired_records
@@ -130,6 +129,31 @@ class ResidentOtpRequest(BaseModel):
 class ResidentOtpVerifyRequest(BaseModel):
     challenge_id: str = Field(min_length=36, max_length=36, pattern=r"^[0-9a-fA-F-]{36}$")
     code: str = Field(min_length=6, max_length=6, pattern=r"^[0-9]{6}$")
+
+
+class ResidentContext(TypedDict):
+    id: str
+    owner_id: str
+    hostel_id: str
+    hostel_name: str
+    name: str
+    has_password: bool
+    authentication_method: Literal["email_code", "password"]
+
+
+class ResidentPasswordLoginRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=1, max_length=200)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email_address(cls, email: str) -> str:
+        return _normalize_owner_email(email)
+
+
+class ResidentPasswordSetRequest(BaseModel):
+    current_password: str = Field(default="", max_length=200)
+    password: str = Field(min_length=8, max_length=200)
 
 
 class ResidentComplaintRequest(BaseModel):
@@ -363,6 +387,18 @@ class PlatformHostelRequest(BaseModel):
     name: str = Field(min_length=2, max_length=100)
 
 
+class OwnerHostelRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, name: str) -> str:
+        normalized = name.strip()
+        if len(normalized) < 2:
+            raise ValueError("Enter a hostel name.")
+        return normalized
+
+
 class PlatformHostelSetupRequest(BaseModel):
     ac_type: Literal["ac", "mixed"]
     floor_types: list[Literal["basement", "ground", "penthouse"]] = Field(default_factory=list, max_length=3)
@@ -531,7 +567,6 @@ class ResidentProfileRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     email: str = Field(default="", max_length=254)
-    contact_email: str = Field(default="", max_length=254)
     family_member_name: str = Field(default="", max_length=80)
     emergency_contact: str = Field(max_length=20)
     emergency_contact_relationship: str = Field(max_length=80)
@@ -544,12 +579,6 @@ class ResidentProfileRequest(BaseModel):
     @classmethod
     def validate_resident_email(cls, email: str) -> str:
         return _normalize_owner_email(email) if email.strip() else ""
-
-    @field_validator("contact_email")
-    @classmethod
-    def validate_contact_email(cls, email: str) -> str:
-        return _normalize_owner_email(email) if email.strip() else ""
-
 
 class ResidentPlannedCheckoutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -591,6 +620,14 @@ templates = Jinja2Templates(directory=config.ROOT_DIR / "templates")
 logger = logging.getLogger(__name__)
 
 
+def _cleanup_uploaded_documents(paths: list[str]) -> None:
+    for path in paths:
+        try:
+            remove_encrypted_document(path)
+        except (OSError, RuntimeError, ValueError, httpx.HTTPError):
+            logger.exception("Could not remove an uploaded document after its database transaction failed.")
+
+
 def validate_vercel_configuration() -> None:
     if not config.VERCEL_DEPLOYMENT:
         return
@@ -612,6 +649,9 @@ def validate_vercel_configuration() -> None:
             "Vercel deployment requires configured persistent storage, encryption, cron, and secure-cookie "
             f"settings: {', '.join(missing_settings)}."
         )
+    smtp_error = config.smtp_configuration_error()
+    if smtp_error:
+        logger.warning("Vercel SMTP delivery is not ready: %s", smtp_error)
 
 
 @app.middleware("http")
@@ -1223,7 +1263,7 @@ def require_write(request: Request, staff: dict[str, str] = Depends(current_staf
     return staff
 
 
-def current_resident(request: Request) -> dict[str, str]:
+def current_resident(request: Request) -> ResidentContext:
     raw_token = request.cookies.get("resident_session", "")
     if not raw_token:
         raise HTTPException(status_code=401, detail="Sign in to continue.")
@@ -1231,8 +1271,9 @@ def current_resident(request: Request) -> dict[str, str]:
     now = datetime.now(timezone.utc).isoformat()
     with database.read_connection() as connection:
         row = connection.execute(
-            "SELECT resident.id, resident.owner_id, resident.name_ciphertext, "
-            "hostel.id AS hostel_id, hostel.name AS hostel_name, session.csrf_token, session.expires_at "
+            "SELECT resident.id, resident.owner_id, resident.name_ciphertext, resident.password_hash, "
+            "hostel.id AS hostel_id, hostel.name AS hostel_name, session.csrf_token, session.expires_at, "
+            "session.authentication_method "
             "FROM resident_login_sessions session "
             "JOIN residents resident ON resident.id = session.resident_id "
             "JOIN rooms room ON room.id = resident.room_id "
@@ -1251,13 +1292,15 @@ def current_resident(request: Request) -> dict[str, str]:
         "hostel_id": row["hostel_id"],
         "hostel_name": row["hostel_name"],
         "name": decrypt_text(row["name_ciphertext"]),
+        "has_password": bool(row["password_hash"]),
+        "authentication_method": row["authentication_method"],
     }
 
 
 def require_resident_write(
     request: Request,
-    resident: dict[str, str] = Depends(current_resident),
-) -> dict[str, str]:
+    resident: ResidentContext = Depends(current_resident),
+) -> ResidentContext:
     provided = request.headers.get("x-csrf-token", "")
     if not provided or not secrets.compare_digest(provided, request.state.resident_csrf_token):
         raise HTTPException(status_code=403, detail="Refresh your session before making changes.")
@@ -1546,11 +1589,12 @@ def reset_platform_password(payload: PlatformPasswordResetConfirmRequest) -> dic
     now_text = datetime.now(timezone.utc).isoformat()
     reset_succeeded = False
     reset_username = ""
+    lock_clause = " FOR UPDATE" if config.DATABASE_URL else ""
     with database.transaction() as connection:
         account = find_platform_account_by_username_or_recovery_email(connection, payload.username)
         reset = connection.execute(
             "SELECT id, code_hash, attempts FROM platform_password_resets "
-            "WHERE account_id = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+            "WHERE account_id = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1" + lock_clause,
             (account["id"], now_text),
         ).fetchone() if account else None
         if reset and reset["attempts"] < 5 and verify_password(reset["code_hash"], payload.code):
@@ -1589,8 +1633,9 @@ def find_platform_account_by_username_or_recovery_email(connection, identity: st
 
 
 def send_platform_password_reset_code(email_address: str, code: str) -> None:
-    if not config.HOSTEL_SMTP_HOST or not config.HOSTEL_SMTP_FROM:
-        raise RuntimeError("Employer password recovery email is not configured.")
+    smtp_error = config.smtp_configuration_error()
+    if smtp_error:
+        raise RuntimeError(f"Employer password recovery email is not configured: {smtp_error}")
     message = EmailMessage()
     message["Subject"] = "Your Haven Hostel password reset code"
     message["From"] = config.HOSTEL_SMTP_FROM
@@ -1613,15 +1658,17 @@ def send_platform_password_reset_code(email_address: str, code: str) -> None:
 
 
 def send_resident_login_code(email_address: str, code: str) -> None:
-    if not config.HOSTEL_SMTP_HOST or not config.HOSTEL_SMTP_FROM:
-        raise RuntimeError("Resident email sign-in is not configured.")
+    smtp_error = config.smtp_configuration_error()
+    if smtp_error:
+        raise RuntimeError(f"Resident email sign-in is not configured: {smtp_error}")
     message = EmailMessage()
-    message["Subject"] = "Your Haven Hostel resident sign-in code"
+    message["Subject"] = "Your Haven Hostel resident verification code"
     message["From"] = config.HOSTEL_SMTP_FROM
     message["To"] = email_address
     message.set_content(
-        f"Your Haven Hostel resident sign-in code is {code}. "
-        "It expires in 5 minutes. If you did not request this code, you can ignore this email."
+        f"Your Haven Hostel resident verification code is {code}. "
+        "Use it to sign in or set/reset your portal password. It expires in 5 minutes. "
+        "If you did not request this code, you can ignore this email."
     )
     smtp_class = smtplib.SMTP_SSL if config.HOSTEL_SMTP_USE_SSL else smtplib.SMTP
     smtp_options = {"timeout": 10}
@@ -1692,8 +1739,9 @@ def send_owner_account_code(
     code: str,
     purpose: Literal["email_verification", "password_reset"],
 ) -> None:
-    if not config.HOSTEL_SMTP_HOST or not config.HOSTEL_SMTP_FROM:
-        raise RuntimeError("Owner account email is not configured.")
+    smtp_error = config.smtp_configuration_error()
+    if smtp_error:
+        raise RuntimeError(f"Owner account email is not configured: {smtp_error}")
     if purpose == "email_verification":
         subject = "Verify your Haven Hostel email"
         message_text = (
@@ -1763,8 +1811,9 @@ def _send_monthly_report_email(
     report_year: int,
     attachment: bytes,
 ) -> None:
-    if not config.HOSTEL_SMTP_HOST or not config.HOSTEL_SMTP_FROM:
-        raise RuntimeError("Report email delivery is not configured.")
+    smtp_error = config.smtp_configuration_error()
+    if smtp_error:
+        raise RuntimeError(f"Report email delivery is not configured: {smtp_error}")
     filename = f"{hostel_name} Hostel Report - {report_year}.xlsx"
     message = EmailMessage()
     message["Subject"] = f"{hostel_name} Hostel Report - {report_year}"
@@ -2590,6 +2639,7 @@ def reset_owner_password(payload: OwnerPasswordResetConfirmRequest) -> dict[str,
     now_text = datetime.now(timezone.utc).isoformat()
     reset_succeeded = False
     reset_username = ""
+    lock_clause = " FOR UPDATE" if config.DATABASE_URL else ""
     with database.transaction() as connection:
         owner = connection.execute(
             "SELECT id, username FROM staff WHERE username = ? AND role = 'admin' AND active = 1",
@@ -2602,7 +2652,7 @@ def reset_owner_password(payload: OwnerPasswordResetConfirmRequest) -> dict[str,
             ).fetchone()
         reset = connection.execute(
             "SELECT id, code_hash, attempts FROM staff_password_resets "
-            "WHERE staff_id = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+            "WHERE staff_id = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1" + lock_clause,
             (owner["id"], now_text),
         ).fetchone() if owner else None
         if reset and reset["attempts"] < 5 and verify_password(reset["code_hash"], payload.code):
@@ -2823,9 +2873,6 @@ def serialize_resident(row: sqlite3.Row, documents: list[dict[str, str]]) -> dic
         "id": row["id"],
         "name": decrypt_text(row["name_ciphertext"]),
         "mobile": decrypt_text(row["mobile_ciphertext"]),
-        "contact_email": decrypt_text(row["contact_email_ciphertext"])
-        if row["contact_email_ciphertext"]
-        else "",
         "family_member_name": decrypt_text(row["family_member_name_ciphertext"])
         if row["family_member_name_ciphertext"]
         else "",
@@ -3518,11 +3565,6 @@ def update_resident_profile(
     if "family_member_name" in payload.model_fields_set:
         updates["family_member_name_ciphertext"] = encrypt_text(family_member_name) if family_member_name else None
         updated_fields.append("family_member_name")
-    if "contact_email" in payload.model_fields_set:
-        updates["contact_email_ciphertext"] = (
-            encrypt_text(payload.contact_email) if payload.contact_email else None
-        )
-        updated_fields.append("contact_email")
     resident_email_hash = None
     if "email" in payload.model_fields_set:
         resident_email = payload.email.strip()
@@ -3553,6 +3595,11 @@ def update_resident_profile(
                 "UPDATE resident_login_challenges SET consumed_at = ? "
                 "WHERE resident_id = ? AND consumed_at IS NULL",
                 (datetime.now(timezone.utc).isoformat(), resident_id),
+            )
+            updates["password_hash"] = None
+            connection.execute(
+                "DELETE FROM resident_login_sessions WHERE resident_id = ?",
+                (resident_id,),
             )
         assignments = ", ".join(f"{column} = ?" for column in updates)
         try:
@@ -3818,6 +3865,21 @@ def delete_platform_owner(
                 (owner_id,),
             ).fetchall()
         )
+        for application in connection.execute(
+            "SELECT application.person_photo_path, application.aadhaar_photo_path "
+            "FROM registration_applications application "
+            "JOIN hostels hostel ON hostel.id = application.hostel_id "
+            "WHERE hostel.owner_id = ?",
+            (owner_id,),
+        ).fetchall():
+            document_paths.extend(
+                path
+                for path in (
+                    application["person_photo_path"],
+                    application["aadhaar_photo_path"],
+                )
+                if path
+            )
         resident_ids = [
             row["id"]
             for row in connection.execute(
@@ -4555,6 +4617,34 @@ def create_hostel(
     account: dict[str, str] = Depends(require_platform_write),
 ) -> dict[str, str]:
     return platform_create_hostel(payload, account)
+
+
+@app.post("/api/owner/hostels", status_code=201)
+def owner_create_hostel(
+    payload: OwnerHostelRequest,
+    staff: dict[str, str] = Depends(require_admin),
+) -> dict[str, str]:
+    hostel_id = str(uuid.uuid4())
+    owner_id = staff["owner_id"]
+    name = payload.name
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        with database.transaction() as connection:
+            connection.execute(
+                "INSERT INTO hostels (id, owner_id, name, created_by, created_at) VALUES (?, ?, ?, ?, ?)",
+                (hostel_id, owner_id, name, staff["id"], now),
+            )
+            database.write_audit(
+                connection,
+                staff["id"],
+                "hostel.create",
+                "hostel",
+                hostel_id,
+                {"name": name},
+            )
+    except sqlite3.IntegrityError as error:
+        raise HTTPException(status_code=409, detail="A hostel with that name already exists.") from error
+    return {"id": hostel_id, "owner_id": owner_id, "name": name}
 
 
 @app.put("/api/hostels/{hostel_id}/setup")
@@ -6020,6 +6110,77 @@ def request_resident_login_code(
     }
 
 
+@app.post("/api/resident/login/password")
+def login_resident_with_password(
+    payload: ResidentPasswordLoginRequest,
+    request: Request,
+    response: Response,
+) -> dict[str, object]:
+    email_hash = _resident_email_hash(payload.email)
+    now = datetime.now(timezone.utc)
+    _consume_resident_login_rate_limit("email", email_hash, 5, now)
+    _consume_resident_login_rate_limit(
+        "ip",
+        _public_request_ip_hash(request, "resident-auth-ip"),
+        20,
+        now,
+    )
+    with database.read_connection() as connection:
+        resident = connection.execute(
+            "SELECT resident.id, resident.password_hash FROM residents resident "
+            "JOIN rooms room ON room.id = resident.room_id "
+            "JOIN floors floor ON floor.id = room.floor_id "
+            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE resident.checked_out_at IS NULL AND resident.retention_purging_at IS NULL "
+            "AND hostel.active = 1 AND resident.resident_email_hash = ?",
+            (email_hash,),
+        ).fetchone()
+    if not resident or not resident["password_hash"]:
+        password_hasher.hash(payload.password)
+        raise HTTPException(status_code=401, detail="Email or password is incorrect.")
+    if not verify_password(resident["password_hash"], payload.password):
+        raise HTTPException(status_code=401, detail="Email or password is incorrect.")
+
+    now_text = now.isoformat()
+    session_token = new_token()
+    csrf_token = new_token()
+    with database.transaction() as connection:
+        active_resident = connection.execute(
+            "SELECT resident.password_hash FROM residents resident "
+            "JOIN rooms room ON room.id = resident.room_id "
+            "JOIN floors floor ON floor.id = room.floor_id "
+            "JOIN hostels hostel ON hostel.id = floor.hostel_id "
+            "WHERE resident.id = ? AND resident.resident_email_hash = ? "
+            "AND resident.checked_out_at IS NULL AND resident.retention_purging_at IS NULL "
+            "AND hostel.active = 1",
+            (resident["id"], email_hash),
+        ).fetchone()
+        if not active_resident or active_resident["password_hash"] != resident["password_hash"]:
+            raise HTTPException(status_code=401, detail="Email or password is incorrect.")
+        connection.execute(
+            "INSERT INTO resident_login_sessions "
+            "(token_hash, resident_id, csrf_token, authentication_method, expires_at, created_at) "
+            "VALUES (?, ?, ?, 'password', ?, ?)",
+            (
+                hash_session_token(session_token),
+                resident["id"],
+                encrypt_csrf_token(csrf_token),
+                (now + timedelta(hours=config.SESSION_HOURS)).isoformat(),
+                now_text,
+            ),
+        )
+    response.set_cookie(
+        "resident_session",
+        session_token,
+        max_age=config.SESSION_HOURS * 60 * 60,
+        httponly=True,
+        secure=config.COOKIE_SECURE,
+        samesite="lax",
+        path="/",
+    )
+    return {"csrf_token": csrf_token, "has_password": True, "authentication_method": "password"}
+
+
 @app.post("/api/resident/login/verify")
 def verify_resident_login_code(
     payload: ResidentOtpVerifyRequest,
@@ -6030,6 +6191,7 @@ def verify_resident_login_code(
     session_token = None
     csrf_token = None
     resident_name = ""
+    has_password = False
     with database.transaction() as connection:
         challenge = connection.execute(
             "SELECT resident_id, code_hash, attempts, expires_at, consumed_at "
@@ -6047,7 +6209,7 @@ def verify_resident_login_code(
             )
             if secrets.compare_digest(challenge["code_hash"], expected_hash):
                 resident = connection.execute(
-                    "SELECT resident.name_ciphertext FROM residents resident "
+                    "SELECT resident.name_ciphertext, resident.password_hash FROM residents resident "
                     "JOIN rooms room ON room.id = resident.room_id "
                     "JOIN floors floor ON floor.id = room.floor_id "
                     "JOIN hostels hostel ON hostel.id = floor.hostel_id "
@@ -6065,8 +6227,8 @@ def verify_resident_login_code(
                     csrf_token = new_token()
                     connection.execute(
                         "INSERT INTO resident_login_sessions "
-                        "(token_hash, resident_id, csrf_token, expires_at, created_at) "
-                        "VALUES (?, ?, ?, ?, ?)",
+                        "(token_hash, resident_id, csrf_token, authentication_method, expires_at, created_at) "
+                        "VALUES (?, ?, ?, 'email_code', ?, ?)",
                         (
                             hash_session_token(session_token),
                             challenge["resident_id"],
@@ -6076,6 +6238,7 @@ def verify_resident_login_code(
                         ),
                     )
                     resident_name = decrypt_text(resident["name_ciphertext"])
+                    has_password = bool(resident["password_hash"])
             else:
                 attempts = challenge["attempts"] + 1
                 connection.execute(
@@ -6095,17 +6258,90 @@ def verify_resident_login_code(
         samesite="lax",
         path="/",
     )
-    return {"resident": {"name": resident_name}, "csrf_token": csrf_token}
+    return {
+        "resident": {"name": resident_name},
+        "csrf_token": csrf_token,
+        "has_password": has_password,
+        "authentication_method": "email_code",
+    }
+
+
+@app.put("/api/resident/password")
+def set_resident_password(
+    payload: ResidentPasswordSetRequest,
+    request: Request,
+    resident: ResidentContext = Depends(require_resident_write),
+) -> dict[str, object]:
+    with database.read_connection() as connection:
+        resident_row = connection.execute(
+            "SELECT password_hash FROM residents WHERE id = ? AND checked_out_at IS NULL "
+            "AND retention_purging_at IS NULL",
+            (resident["id"],),
+        ).fetchone()
+    if not resident_row:
+        raise HTTPException(status_code=404, detail="Active resident account not found.")
+    current_password_hash = resident_row["password_hash"]
+    if current_password_hash and resident["authentication_method"] == "password":
+        if not payload.current_password or not verify_password(current_password_hash, payload.current_password):
+            raise HTTPException(status_code=400, detail="Current password is incorrect.")
+    elif resident["authentication_method"] not in {"email_code", "password"}:
+        raise HTTPException(status_code=401, detail="Sign in again before changing your password.")
+
+    new_password_hash = hash_password(payload.password)
+    raw_session_token = request.cookies.get("resident_session", "")
+    session_hash = hash_session_token(raw_session_token)
+    with database.transaction() as connection:
+        current = connection.execute(
+            "SELECT password_hash FROM residents WHERE id = ? AND checked_out_at IS NULL "
+            "AND retention_purging_at IS NULL",
+            (resident["id"],),
+        ).fetchone()
+        session = connection.execute(
+            "SELECT authentication_method FROM resident_login_sessions "
+            "WHERE token_hash = ? AND resident_id = ?",
+            (session_hash, resident["id"]),
+        ).fetchone()
+        if (
+            not current
+            or current["password_hash"] != current_password_hash
+            or not session
+            or session["authentication_method"] != resident["authentication_method"]
+        ):
+            raise HTTPException(status_code=409, detail="Your account changed. Sign in again and retry.")
+        connection.execute(
+            "UPDATE residents SET password_hash = ? WHERE id = ?",
+            (new_password_hash, resident["id"]),
+        )
+        connection.execute(
+            "UPDATE resident_login_sessions SET authentication_method = 'password' WHERE token_hash = ?",
+            (session_hash,),
+        )
+        connection.execute(
+            "DELETE FROM resident_login_sessions WHERE resident_id = ? AND token_hash <> ?",
+            (resident["id"], session_hash),
+        )
+        connection.execute(
+            "UPDATE resident_login_challenges SET consumed_at = ? "
+            "WHERE resident_id = ? AND consumed_at IS NULL",
+            (datetime.now(timezone.utc).isoformat(), resident["id"]),
+        )
+    return {
+        "ok": True,
+        "has_password": True,
+        "authentication_method": "password",
+    }
 
 
 @app.get("/api/resident/session")
 def resident_session(
     request: Request,
-    resident: dict[str, str] = Depends(current_resident),
+    resident: ResidentContext = Depends(current_resident),
 ) -> dict[str, object]:
     return {
         "resident": {"name": resident["name"], "hostel_name": resident["hostel_name"]},
         "csrf_token": request.state.resident_csrf_token,
+        "has_password": resident["has_password"],
+        "authentication_method": resident["authentication_method"],
     }
 
 
@@ -6113,7 +6349,7 @@ def resident_session(
 def resident_logout(
     request: Request,
     response: Response,
-    resident: dict[str, str] = Depends(require_resident_write),
+    resident: ResidentContext = Depends(require_resident_write),
 ) -> dict[str, bool]:
     raw_token = request.cookies.get("resident_session", "")
     with database.transaction() as connection:
@@ -6133,7 +6369,7 @@ def resident_logout(
 
 @app.get("/api/resident/dashboard")
 def resident_dashboard(
-    resident: dict[str, str] = Depends(current_resident),
+    resident: ResidentContext = Depends(current_resident),
 ) -> dict[str, object]:
     today = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
     with database.read_connection() as connection:
@@ -6248,7 +6484,7 @@ def resident_dashboard(
 @app.get("/api/resident/receipts/{entry_id}")
 def download_resident_receipt(
     entry_id: str,
-    resident: dict[str, str] = Depends(current_resident),
+    resident: ResidentContext = Depends(current_resident),
 ) -> Response:
     with database.read_connection() as connection:
         entry = connection.execute(
@@ -6294,7 +6530,7 @@ async def create_resident_complaint(
     subject: str = Form(min_length=3, max_length=120),
     description: str = Form(min_length=5, max_length=2000),
     photo: UploadFile | None = File(default=None),
-    resident: dict[str, str] = Depends(require_resident_write),
+    resident: ResidentContext = Depends(require_resident_write),
 ) -> dict[str, str]:
     image = await read_optional_image(photo, "Complaint photo")
     encrypted_path = await asyncio.to_thread(save_encrypted_document, image[0]) if image else None
@@ -6336,7 +6572,7 @@ async def create_resident_complaint(
 @app.get("/api/resident/complaints/{complaint_id}/photo")
 def resident_complaint_photo(
     complaint_id: str,
-    resident: dict[str, str] = Depends(current_resident),
+    resident: ResidentContext = Depends(current_resident),
 ) -> Response:
     with database.read_connection() as connection:
         photo = connection.execute(
@@ -6361,7 +6597,7 @@ def resident_complaint_photo(
 @app.post("/api/resident/vacate-requests", status_code=201)
 def create_resident_vacate_request(
     payload: ResidentVacateRequest,
-    resident: dict[str, str] = Depends(require_resident_write),
+    resident: ResidentContext = Depends(require_resident_write),
 ) -> dict[str, str]:
     today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
     if payload.planned_checkout_date <= today:
@@ -7694,9 +7930,6 @@ def registration_workspace(staff: dict[str, str] = Depends(require_admin_read)) 
                 "id": row["id"],
                 "name": decrypt_text(row["name_ciphertext"]),
                 "mobile": decrypt_text(row["mobile_ciphertext"]),
-                "contact_email": decrypt_text(row["contact_email_ciphertext"])
-                if row["contact_email_ciphertext"]
-                else "",
                 "family_member_name": decrypt_text(row["family_member_name_ciphertext"])
                 if row["family_member_name_ciphertext"]
                 else "",
@@ -7737,6 +7970,22 @@ def registration_workspace(staff: dict[str, str] = Depends(require_admin_read)) 
             for row in invite_rows
         ],
         "applications": applications,
+        "whatsapp_ready": bool(
+            config.WHATSAPP_ACCESS_TOKEN
+            and config.WHATSAPP_PHONE_NUMBER_ID
+            and config.WHATSAPP_REGISTRATION_TEMPLATE
+            and config.WHATSAPP_REGISTRATION_LANGUAGE
+        ),
+        "whatsapp_configuration_message": (
+            ""
+            if (
+                config.WHATSAPP_ACCESS_TOKEN
+                and config.WHATSAPP_PHONE_NUMBER_ID
+                and config.WHATSAPP_REGISTRATION_TEMPLATE
+                and config.WHATSAPP_REGISTRATION_LANGUAGE
+            )
+            else "Automatic WhatsApp sending is unavailable until WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_REGISTRATION_TEMPLATE, and WHATSAPP_REGISTRATION_LANGUAGE are configured."
+        ),
     }
 
 
@@ -7871,7 +8120,6 @@ async def submit_join_registration(
     token: str,
     name: str = Form(min_length=1, max_length=80),
     mobile: str = Form(min_length=10, max_length=20),
-    contact_email: str = Form(default="", max_length=254),
     family_member_name: str = Form(min_length=1, max_length=80),
     emergency_contact: str = Form(..., max_length=20),
     emergency_contact_relationship: str = Form(..., max_length=80),
@@ -7889,7 +8137,6 @@ async def submit_join_registration(
     invite = active_registration_invite(token)
     name, mobile = name.strip(), mobile.strip()
     family_member_name = family_member_name.strip()
-    contact_email = _normalize_optional_email(contact_email)
     emergency_contact = emergency_contact.strip()
     emergency_contact_relationship = emergency_contact_relationship.strip()
     purpose_of_stay, purpose_other = purpose_of_stay.strip(), purpose_other.strip()
@@ -7978,7 +8225,7 @@ async def submit_join_registration(
                     invite["hostel_id"],
                     encrypt_text(name),
                     encrypt_text(normalized_mobile),
-                    encrypt_text(contact_email) if contact_email else None,
+                    None,
                     encrypt_text(family_member_name),
                     encrypt_text(normalized_emergency_contact) if normalized_emergency_contact else None,
                     encrypt_text(emergency_contact_relationship) if emergency_contact_relationship else None,
@@ -8009,8 +8256,9 @@ async def submit_join_registration(
                 },
             )
     except Exception:
-        for encrypted_path, _ in stored_documents.values():
-            remove_local_encrypted_document(encrypted_path)
+        _cleanup_uploaded_documents(
+            [path for path, _ in stored_documents.values()]
+        )
         raise
     return {"status": "submitted"}
 
@@ -8272,7 +8520,7 @@ def approve_registration_application(
 async def create_resident(
     name: str = Form(min_length=1, max_length=80),
     mobile: str = Form(min_length=10, max_length=20),
-    contact_email: str = Form(default="", max_length=254),
+    email: str = Form(default="", max_length=254),
     family_member_name: str = Form(default="", max_length=80),
     emergency_contact: str = Form(default="", max_length=20),
     emergency_contact_relationship: str = Form(default="", max_length=80),
@@ -8294,7 +8542,8 @@ async def create_resident(
     staff: dict[str, str] = Depends(require_write),
 ) -> dict[str, str]:
     name, mobile = name.strip(), mobile.strip()
-    contact_email = _normalize_optional_email(contact_email)
+    resident_email = _normalize_optional_email(email)
+    resident_email_hash = _resident_email_hash(resident_email) if resident_email else None
     family_member_name = family_member_name.strip()
     emergency_contact = emergency_contact.strip()
     emergency_contact_relationship = emergency_contact_relationship.strip()
@@ -8339,6 +8588,14 @@ async def create_resident(
                 contents, media_type = image
                 stored_documents.append((save_encrypted_document(contents), kind, media_type))
         with database.transaction() as connection:
+            if resident_email_hash and connection.execute(
+                "SELECT 1 FROM residents WHERE resident_email_hash = ? AND checked_out_at IS NULL LIMIT 1",
+                (resident_email_hash,),
+            ).fetchone():
+                raise HTTPException(
+                    status_code=409,
+                    detail="That email address is already linked to another active resident.",
+                )
             room_record = connection.execute(
                 "SELECT room.room_number, room.share_count, room.monthly_rent_paise, "
                 "floor.floor_number, hostel.name AS hostel_name "
@@ -8365,20 +8622,21 @@ async def create_resident(
                 else None
             )
             connection.execute(
-                "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, contact_email_ciphertext, "
-                "family_member_name_ciphertext, emergency_contact_ciphertext, "
+                "INSERT INTO residents (id, owner_id, name_ciphertext, mobile_ciphertext, "
+                "resident_email_ciphertext, resident_email_hash, family_member_name_ciphertext, emergency_contact_ciphertext, "
                 "emergency_contact_relationship_ciphertext, "
                 "aadhaar_ciphertext, purpose_of_stay_ciphertext, office_address_ciphertext, room_id, bed_number, "
                 "joining_date, payment_due_date, next_rent_charge_date, payment_status, amount_due_paise, monthly_rent_paise, "
                 "advance_amount_paise, refundable_amount_paise, "
                 "whatsapp_opt_in, created_by, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     resident_id,
                     staff["owner_id"],
                     encrypt_text(name),
                     encrypt_text(normalized_mobile),
-                    encrypt_text(contact_email) if contact_email else None,
+                    encrypt_text(resident_email) if resident_email else None,
+                    resident_email_hash,
                     encrypt_text(family_member_name) if family_member_name else None,
                     encrypt_text(normalized_emergency_contact) if normalized_emergency_contact else None,
                     encrypt_text(emergency_contact_relationship) if emergency_contact_relationship else None,
@@ -8465,14 +8723,17 @@ async def create_resident(
                 },
             )
     except sqlite3.IntegrityError as error:
-        for encrypted_path, _, _ in stored_documents:
-            remove_local_encrypted_document(encrypted_path)
+        _cleanup_uploaded_documents([path for path, _, _ in stored_documents])
         if "residents.room_id, residents.bed_number" in str(error):
             raise HTTPException(status_code=409, detail="That bed is already occupied. Choose another bed.") from error
+        if "active_resident_email_hash" in str(error):
+            raise HTTPException(
+                status_code=409,
+                detail="That email address is already linked to another active resident.",
+            ) from error
         raise HTTPException(status_code=409, detail="This resident could not be registered.") from error
     except Exception:
-        for encrypted_path, _, _ in stored_documents:
-            remove_local_encrypted_document(encrypted_path)
+        _cleanup_uploaded_documents([path for path, _, _ in stored_documents])
         raise
     return {"id": resident_id}
 

@@ -542,7 +542,7 @@
     $('#room-layout-description').textContent = canManage
       ? 'Add floors in a batch, then select a floor to view its rooms. On an empty floor, copy the room layout from a floor that is already set up.'
       : 'The structure is read-only. Ask an admin to add or remove floors and rooms; you can manage residents here.';
-    $('#hostel-create-wrap').hidden = true;
+    $('#hostel-create-wrap').hidden = !canManage;
     $('#hostel-structure').innerHTML = state.hostels.length
       ? state.hostels.map(hostel => {
         const hostelRooms = hostel.floors.reduce((total, floor) => total + floor.rooms.length, 0);
@@ -658,7 +658,6 @@
     const details = [
       ['Full name', resident.name],
       ['Mobile number', resident.mobile],
-      ['Guest email', resident.contact_email || 'Not recorded'],
       ['Resident portal email', resident.email || 'Not set'],
       ['Family member', familyContact],
       ['Aadhaar number', resident.aadhaar_is_partial
@@ -695,8 +694,7 @@
       : `<form class="resident-profile-form" data-resident-profile data-resident-id="${escapeHTML(resident.id)}">
           <div class="resident-profile-heading"><h3>Complete optional details</h3><span>Save now or come back later.</span></div>
           <div class="form-grid">
-            <div class="field full"><label for="profile-resident-email">Resident email for portal sign-in</label><input id="profile-resident-email" name="email" type="email" autocomplete="email" maxlength="254" value="${escapeHTML(resident.email || '')}" placeholder="resident@example.com"><div class="field-help">Sign-in codes go to this email. Leave blank to disable resident portal access.</div></div>
-            <div class="field"><label for="profile-contact-email">Guest email</label><input id="profile-contact-email" name="contact_email" type="email" autocomplete="email" maxlength="254" value="${escapeHTML(resident.contact_email || '')}" placeholder="guest@example.com"></div>
+            <div class="field full"><label for="profile-resident-email">Resident portal email</label><input id="profile-resident-email" name="email" type="email" autocomplete="email" maxlength="254" value="${escapeHTML(resident.email || '')}" placeholder="resident@example.com"><div class="field-help">Used for resident password sign-in and email-code setup or recovery. Leave blank to disable resident portal access.</div></div>
             <div class="field"><label for="profile-family-member-name">Family member name</label><input id="profile-family-member-name" name="family_member_name" maxlength="80" value="${escapeHTML(resident.family_member_name || '')}" placeholder="Full name"></div>
             <div class="field"><label for="profile-emergency-contact">Family member contact number</label><input id="profile-emergency-contact" name="emergency_contact" type="tel" inputmode="tel" minlength="10" maxlength="20" value="${escapeHTML(resident.emergency_contact || '')}" placeholder="Optional"></div>
             <div class="field"><label for="profile-emergency-relationship">Relationship to guest</label><select id="profile-emergency-relationship" name="emergency_contact_relationship">${familyRelationshipOptions(resident.emergency_contact_relationship || '')}</select></div>
@@ -1367,7 +1365,13 @@
       ? state.hostels.map(hostel => `<option value="${escapeHTML(hostel.id)}">${escapeHTML(hostel.name)}</option>`).join('')
       : '<option value="">No active hostels</option>';
     if (state.hostels.some(hostel => hostel.id === previousHostel)) hostelSelect.value = previousHostel;
-    $('#create-registration-invite').disabled = !state.hostels.length;
+    const configurationMessage = $('#registration-whatsapp-status');
+    const whatsappReady = !workspace || workspace.whatsapp_ready !== false;
+    configurationMessage.hidden = !workspace || whatsappReady;
+    if (workspace && !whatsappReady) {
+      configurationMessage.textContent = workspace.whatsapp_configuration_message || 'Automatic WhatsApp sending is not configured.';
+    }
+    $('#create-registration-invite').disabled = !state.hostels.length || (workspace && !whatsappReady);
     if (!workspace) return;
 
     const now = Date.now();
@@ -1408,9 +1412,14 @@
           application.emergency_contact_relationship,
           application.emergency_contact,
         ].filter(Boolean).map(escapeHTML).join(' · ');
-        return `<article class="registration-card"><div class="registration-card-head"><div><h3 class="registration-card-title">${escapeHTML(application.name)}</h3><div class="registration-card-meta">${escapeHTML(application.mobile)}${application.contact_email ? `<br>Guest email: ${escapeHTML(application.contact_email)}` : ''}${application.aadhaar_last4 ? ` · Aadhaar ending ${escapeHTML(application.aadhaar_last4)}` : ''}${familyContact ? `<br>Family member: ${familyContact}` : ''}${application.purpose_of_stay ? `<br>Purpose of stay: ${escapeHTML(application.purpose_of_stay)}` : ''}${application.office_address ? `<br>Workplace/college address: ${escapeHTML(application.office_address)}` : ''}<br>${escapeHTML(application.hostel_name)} · Submitted ${escapeHTML(submitted)} · WhatsApp updates ${application.whatsapp_opt_in ? 'opted in' : 'not opted in'}<br>Rules &amp; regulations: ${termsAccepted}<br>${documents}</div></div>${photoPreview}</div>${approveForm}</article>`;
+        return `<article class="registration-card"><div class="registration-card-head"><div><h3 class="registration-card-title">${escapeHTML(application.name)}</h3><div class="registration-card-meta">${escapeHTML(application.mobile)}${application.aadhaar_last4 ? ` · Aadhaar ending ${escapeHTML(application.aadhaar_last4)}` : ''}${familyContact ? `<br>Family member: ${familyContact}` : ''}${application.purpose_of_stay ? `<br>Purpose of stay: ${escapeHTML(application.purpose_of_stay)}` : ''}${application.office_address ? `<br>Workplace/college address: ${escapeHTML(application.office_address)}` : ''}<br>${escapeHTML(application.hostel_name)} · Submitted ${escapeHTML(submitted)} · WhatsApp updates ${application.whatsapp_opt_in ? 'opted in' : 'not opted in'}<br>Rules &amp; regulations: ${termsAccepted}<br>${documents}</div></div>${photoPreview}</div>${approveForm}</article>`;
       }).join('')
       : '<div class="table-empty">No pending applications.</div>';
+  }
+
+  async function refreshRegistrationWorkspace() {
+    state.registrations = await apiRequest('/api/registration-workspace');
+    renderRegistrationWorkspace();
   }
 
   function renderQrHostels() {
@@ -2363,7 +2372,7 @@
       submit.disabled = true;
       try {
         const payload = new FormData(form);
-        await apiRequest('/api/hostels', {
+        await apiRequest('/api/owner/hostels', {
           method: 'POST',
           body: JSON.stringify({ name: payload.get('name') }),
         });
@@ -3126,7 +3135,7 @@
         $('#registration-invite-result').hidden = false;
         consentInput.checked = false;
         whatsappInput.value = '';
-        await refreshDashboard();
+        await refreshRegistrationWorkspace();
         showToast(invite.whatsapp_status === 'submitted'
           ? 'Registration invitation submitted to WhatsApp.'
           : 'Registration link created, but automatic WhatsApp sending failed.');
@@ -3157,7 +3166,7 @@
           method: 'POST',
           body: JSON.stringify({}),
         });
-        await refreshDashboard();
+        await refreshRegistrationWorkspace();
         showToast('Registration link revoked.');
       } catch (error) {
         showToast(error.message);
